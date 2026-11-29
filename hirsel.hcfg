@@ -5,10 +5,14 @@ pkg_v1.Package(
     sources: [
         ("h2.hirsel", "h2"),
         ("frame.hirsel", "frame"),
+        ("hpack_tables.hirsel", "hpack"),
+        ("hpack.hirsel", "hpack"),
     ],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
     tests: Some(Tests(
         sources: [
+            ("laws/vectors.hirsel", "laws"),
+            ("laws/hpack_laws.hirsel", "laws"),
             ("laws/frame_laws.hirsel", "laws"),
         ],
         root_limit: Some(67108864),

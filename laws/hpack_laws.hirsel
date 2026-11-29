@@ -1,0 +1,261 @@
+// A2-A4: HPACK refusals, the decompression bomb, and encode/decode agreement.
+fn refusal(label: String, block: Bytes, want: hpack.HpackError) -> Result[(), String] {
+    let mut d = result.unwrap(hpack.decoder(4096, 16384))
+    refused_by(label, mut d, block, want)
+}
+
+fn refused_by(label: String, mut d: hpack.Decoder, block: Bytes, want: hpack.HpackError) -> Result[
+    (), String] {
+    let mut out = result.unwrap(hpack.fields(1024, 16))
+    match hpack.decode(mut d, block, 0, list.len(block), 65536, mut out) {
+        Error(e) => if e == want {
+            Ok(())
+        } else {
+            fail(label, "refused with the wrong error")
+        },
+        Ok(_) => fail(label, "accepted"),
+    }
+}
+
+@test
+pub fn hpack_refuses_desyncing_blocks() -> Result[(), String] {
+    // RFC 7541 §6.1: index 0 is not used; §2.3.3: an index past both tables is an error.
+    refusal("index 0", b"\x80", Index)?
+    refusal("index 62 on an empty dynamic table", b"\xbe", Index)?
+    refusal("literal name index 62 on an empty dynamic table", b"\x7e\x01a", Index)?
+    // §4.2: a size update follows no field of the block, and is at most the allowed size.
+    refusal("size update after a field", b"\x82\x20", SizeUpdateMisplaced)?
+    refusal("size update to 4097 above the default 4096", b"\x3f\xe2\x1f", SizeUpdateTooLarge)?
+    // §4.2: after a smaller SETTINGS_HEADER_TABLE_SIZE is acknowledged, the next block must
+    // open with a size update.
+    let mut d = result.unwrap(hpack.decoder(4096, 16384))
+    hpack.allow(mut d, 1024)
+    refused_by("field before the owed size update", mut d, b"\x82", SizeUpdateMissing)?
+    d = result.unwrap(hpack.decoder(4096, 16384))
+    hpack.allow(mut d, 1024)
+    refused_by("empty block owing a size update", mut d, b"", SizeUpdateMissing)?
+    d = result.unwrap(hpack.decoder(4096, 16384))
+    hpack.allow(mut d, 1024)
+    refused_by("owed size update above the new allowance", mut d, b"\x3f\xe2\x07\x82",
+        SizeUpdateTooLarge)?
+    d = result.unwrap(hpack.decoder(4096, 16384))
+    hpack.allow(mut d, 1024)
+    let mut out = result.unwrap(hpack.fields(1024, 16))
+    let paid = b"\x3f\xe1\x07\x82"
+    if hpack.decode(mut d, paid, 0, 4, 65536, mut out) != Ok(Whole) {
+        return fail("size update to 1024 then :method GET", "refused")
+    }
+    // §5.1, §5.2: the block ends inside an instruction.
+    refusal("integer continuation cut off", b"\xff", Truncated)?
+    refusal("string shorter than its length", b"\x40\x0a\x63", Truncated)?
+    refusal("indexed name without its value", b"\x41", Truncated)?
+    refusal("integer past 64 bits", b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01", Integer)?
+    // §5.2: an EOS code in a string, padding longer than 7 bits, padding not all ones.
+    refusal("Huffman EOS", b"\x00\x84\xff\xff\xff\xff\x00", Huffman)?
+    refusal("Huffman padding of 11 bits", b"\x00\x82\x1f\xff\x00", Huffman)?
+    refusal("Huffman zero padding", b"\x00\x81\x18\x00", Huffman)
+}
+
+/// One literal with incremental indexing of name "b" and 4000 bytes of "x", then n
+/// references to it (dynamic index 62).
+fn bomb(n: u64) -> Bytes {
+    let mut b: Bytes = list.new()
+    list.append(mut b, b"\x40\x01b\x7f\xa1\x1e")
+    let mut x: Bytes = list.new()
+    list.fill(mut x, 4000, 0x78)
+    list.append(mut b, x)
+    for _ in 0u64 .. n {
+        list.push(mut b, 0xbe)
+    }
+    take b
+}
+
+@test
+pub fn hpack_bomb_stops_storing_and_stays_in_sync() -> Result[(), String] {
+    let block = bomb(4096)
+    let next = b"\xbe\x40\x01c\x01d"
+    let list_max: u64 = 16384
+    let mut d = result.unwrap(hpack.decoder(4096, list.len(block)))
+    let mut out = result.unwrap(hpack.fields(list_max, list_max / hpack.FIELD_OVERHEAD))
+    // Everything the decode stores fits storage reserved before it: no allocation at all.
+    let r = result.unwrap(bound bytes 0 {
+        hpack.decode(mut d, block, 0, list.len(block), list_max, mut out)
+    })
+    if r != Ok(Over(4097 * 4033)) {
+        return fail("bomb", "not Over with the list's whole size")
+    }
+    if hpack.size(out) > list_max || hpack.count(out) != 4 {
+        return fail("bomb", "out holds other than the four fields that fit")
+    }
+    // A second decoder fed the same blocks with no practical limit is the oracle for the
+    // table after the refusal.
+    let mut wide = result.unwrap(hpack.decoder(4096, list.len(block)))
+    let mut wide_out = result.unwrap(hpack.fields(0, 0))
+    if hpack.decode(mut wide, block, 0, list.len(block), 4611686018427387904, mut wide_out) != Ok(
+        Whole) {
+        return fail("bomb oracle", "refused")
+    }
+    let _ = hpack.decode(mut d, next, 0, list.len(next), list_max, mut out)
+    let _ = hpack.decode(mut wide, next, 0, list.len(next), list_max, mut wide_out)
+    if !same_fields(out, wide_out) || hpack.count(out) != 2 {
+        return fail("block after bomb", "decoded against a different table")
+    }
+    let mut a = result.unwrap(hpack.fields(0, 0))
+    let mut b = result.unwrap(hpack.fields(0, 0))
+    if hpack.decoder_table(d, mut a) != hpack.decoder_table(wide, mut b) || !same_fields(a, b) {
+        return fail("block after bomb", "tables differ")
+    }
+    Ok(())
+}
+
+// A4. A script drives an encoder and a decoder as two peers: blocks in wire order, and
+// SETTINGS_HEADER_TABLE_SIZE changes that the encoder sees (limit) before the decoder
+// sees their ACK (allow), as RFC 9113 §6.5.3 orders them.
+type Field {
+    name: Bytes,
+    value: Bytes,
+    sensitive: bool
+}
+
+type Op = Block(List[Field]) | Settings(u64)
+
+type Script {
+    encoder_storage: u64,
+    decoder_storage: u64,
+    ops: List[Op]
+}
+
+fn draw_bytes(mut s: std.prop.Source, max: u64) -> Bytes {
+    let n = std.prop.below(mut s, max + 1)
+    let mut b: Bytes = list.new()
+    for _ in 0u64 .. n {
+        // A small alphabet makes repeats, and so indexed references, common.
+        let c: u8 = int.narrow(std.prop.below(mut s, 4))
+        list.push(mut b, 0x61 + c)
+    }
+    take b
+}
+
+fn draw_name(mut s: std.prop.Source) -> Bytes {
+    match std.prop.below(mut s, 4) {
+        0 => b":method",
+        1 => b"content-type",
+        2 => b"cache-control",
+        _ => draw_bytes(mut s, 6),
+    }
+}
+
+fn draw_field(mut s: std.prop.Source) -> Field {
+    let name = draw_name(mut s)
+    let value = if std.prop.below(mut s, 16) == 0 {
+        // Sometimes larger than small tables, so the entry clears the table.
+        let mut v: Bytes = list.new()
+        list.fill(mut v, 32 + std.prop.below(mut s, 600), 0x7a)
+        take v
+    } else {
+        draw_bytes(mut s, 12)
+    }
+    Field(name: take name, value: take value, sensitive: std.prop.below(mut s, 8) == 0)
+}
+
+fn draw_script(mut s: std.prop.Source) -> Script {
+    let sizes: Inline[u64, 6] =[0, 31, 32, 100, 256, 4096]
+    let encoder_storage = if std.prop.below(mut s, 2) == 0 {
+        sizes[std.prop.below(mut s, 6)]
+    } else {
+        std.prop.below(mut s, 8193)
+    }
+    let decoder_storage = 4096 + std.prop.below(mut s, 4097)
+    let mut ops: List[Op] = list.new()
+    for _ in 0u64 .. 1 + std.prop.below(mut s, 12) {
+        if std.prop.below(mut s, 4) == 0 {
+            let n = if std.prop.below(mut s, 2) == 0 {
+                sizes[std.prop.below(mut s, 6)]
+            } else {
+                std.prop.below(mut s, decoder_storage + 1)
+            }
+            list.push(mut ops, Settings(n))
+        } else {
+            let mut fs: List[Field] = list.new()
+            for _ in 0u64 .. std.prop.below(mut s, 7) {
+                list.push(mut fs, draw_field(mut s))
+            }
+            list.push(mut ops, Block(take fs))
+        }
+    }
+    Script(encoder_storage, decoder_storage, ops: take ops)
+}
+
+fn show_script(sc: Script, mut out: String) {
+    string.push(mut out, "encoder ")
+    string.push_u64(mut out, sc.encoder_storage)
+    string.push(mut out, " decoder ")
+    string.push_u64(mut out, sc.decoder_storage)
+    for op in sc.ops {
+        match op {
+            Settings(n) => {
+                string.push(mut out, "; settings ")
+                string.push_u64(mut out, n)
+            },
+            Block(fs) => {
+                string.push(mut out, "; block of ")
+                string.push_u64(mut out, list.len(fs))
+            },
+        }
+    }
+}
+
+fn round_trip(sc: Script) -> Result[(), String] {
+    let mut e = result.unwrap(hpack.encoder(sc.encoder_storage))
+    let mut d = result.unwrap(hpack.decoder(sc.decoder_storage, 65536))
+    let mut block: Bytes = list.new()
+    let mut f = result.unwrap(hpack.fields(0, 0))
+    let mut got = result.unwrap(hpack.fields(0, 0))
+    let mut et = result.unwrap(hpack.fields(0, 0))
+    let mut dt = result.unwrap(hpack.fields(0, 0))
+    for op in sc.ops {
+        match op {
+            Settings(n) => {
+                hpack.limit(mut e, n)
+                hpack.allow(mut d, n)
+            },
+            Block(fs) => {
+                hpack.clear(mut f)
+                for x in fs {
+                    hpack.push(mut f, x.name, x.value, x.sensitive)
+                }
+                list.clear(mut block)
+                hpack.encode(mut e, f, mut block)
+                match hpack.decode(mut d, block, 0, list.len(block), 1048576, mut got) {
+                    Ok(Whole) => {},
+                    Ok(Over(_)) => return Error(string.from("decode reported over")),
+                    Error(_) => return Error(string.from("decoder refused the encoder's block")),
+                }
+                if !same_fields(f, got) {
+                    return Error(string.from("decode(encode(f)) differs from f"))
+                }
+                for i in 0u64 .. hpack.count(f) {
+                    if hpack.sensitive(f, i) != hpack.sensitive(got, i) {
+                        return Error(string.from("never-indexed flag lost"))
+                    }
+                }
+                let es = hpack.encoder_table(e, mut et)
+                let ds = hpack.decoder_table(d, mut dt)
+                if es != ds || !same_fields(et, dt) {
+                    return Error(string.from("encoder and decoder tables differ"))
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+@test
+pub fn hpack_encode_decode_agree_under_table_changes() -> Result[(), String] {
+    let mut c = std.prop.config()
+    c.cases = 300
+    match std.prop.check(c, std.prop.make(draw_script, show_script), round_trip) {
+        Ok(()) => Ok(()),
+        Error(()) => Error(string.from("decode(encode(f)) or table agreement falsified")),
+    }
+}

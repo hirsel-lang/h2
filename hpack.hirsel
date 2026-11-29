@@ -1,0 +1,629 @@
+// RFC 7541 HPACK over std.field_coding's prefixed integers and Huffman coding. Both
+// dynamic tables are bounded rings reserved at construction; decoding and encoding never
+// allocate engine storage afterwards.
+// ---------------------------------------------------------------------------------------
+// Fields: one flat field list.
+/// A field list: one byte buffer holding name ‖ value per field, and per field the end of
+/// its name, the end of its value and whether it is sensitive (never indexed).
+pub opaque type Fields: send {
+    buf: Bytes,
+    spans: List[Span]
+}
+
+type Span: key {
+    name_end: u64,
+    value_end: u64,
+    sensitive: bool
+}
+
+/// RFC 7541 §4.1: a field's size is its name and value lengths plus 32.
+pub const FIELD_OVERHEAD: u64 = 32
+
+/// An empty list with room for bytes name and value bytes and count fields.
+pub fn fields(byte_room: u64, n_fields: u64) -> Result[Fields, Capacity] {
+    let mut buf: Bytes = list.new()
+    list.try_reserve(mut buf, byte_room)?
+    let mut spans: List[Span] = list.new()
+    list.try_reserve(mut spans, n_fields)?
+    Ok(Fields(buf: take buf, spans: take spans))
+}
+
+/// The logical charge of fields(bytes, count).
+pub fn fields_charge(byte_room: u64, n_fields: u64) -> u64 {
+    option.unwrap(charge.seq(1, byte_room)) + option.unwrap(charge.seq(bytes[Span], n_fields))
+}
+
+pub fn clear(mut f: Fields) {
+    list.clear(mut f.buf)
+    list.clear(mut f.spans)
+}
+
+/// Appends one field. Grows the caller's Fields when it is full.
+pub fn push(mut f: Fields, nm: Bytes, val: Bytes, secret: bool) {
+    list.append(mut f.buf, nm)
+    let name_end = list.len(f.buf)
+    list.append(mut f.buf, val)
+    list.push(mut f.spans, Span(name_end, value_end: list.len(f.buf), sensitive: secret))
+}
+
+pub fn count(f: Fields) -> u64 {
+    list.len(f.spans)
+}
+
+fn start(f: Fields, i: u64) -> u64 {
+    if i == 0 {
+        0
+    } else {
+        f.spans[i - 1].value_end
+    }
+}
+
+pub fn name(f: Fields, i: u64) -> View[Bytes] in f {
+    list.slice(f.buf, start(f, i), f.spans[i].name_end)
+}
+
+pub fn value(f: Fields, i: u64) -> View[Bytes] in f {
+    list.slice(f.buf, f.spans[i].name_end, f.spans[i].value_end)
+}
+
+pub fn sensitive(f: Fields, i: u64) -> bool {
+    f.spans[i].sensitive
+}
+
+/// RFC 7541 §4.1 / RFC 9113 §10.5.1: the sum over fields of name + value + 32.
+pub fn size(f: Fields) -> u64 {
+    list.len(f.buf) + FIELD_OVERHEAD * list.len(f.spans)
+}
+
+/// The index of the first field named name.
+pub fn find(f: Fields, nm: Bytes) -> Option[u64] {
+    for i in 0u64 .. list.len(f.spans) {
+        if list.slice(f.buf, start(f, i), f.spans[i].name_end) == nm {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------------------
+// The static table.
+pub const STATIC_COUNT: u64 = 61
+
+fn static_bounds(i: u64) -> (u64, u64, u64, u64) {
+    let (name_at, name_len, val_at, value_len) = STATIC_ENTRIES[i - 1]
+    let a: u64 = int.widen(name_at)
+    let b: u64 = int.widen(name_len)
+    let c: u64 = int.widen(val_at)
+    let d: u64 = int.widen(value_len)
+    (a, a + b, c, c + d)
+}
+
+fn static_span_eq(a: u64, b: u64, x: Bytes) -> bool {
+    let t = string.as_bytes(STATIC_TEXT)
+    if list.len(x) != b - a {
+        return false
+    }
+    for k in 0u64 .. b - a {
+        if t[a + k] != x[k] {
+            return false
+        }
+    }
+    true
+}
+
+fn append_static_name(i: u64, mut out: Bytes) {
+    let (a, b, _, _) = static_bounds(i)
+    list.append(mut out, list.slice(string.as_bytes(STATIC_TEXT), a, b))
+}
+
+fn append_static_value(i: u64, mut out: Bytes) {
+    let (_, _, c, d) = static_bounds(i)
+    list.append(mut out, list.slice(string.as_bytes(STATIC_TEXT), c, d))
+}
+
+// ---------------------------------------------------------------------------------------
+// The dynamic table (RFC 7541 §2.3.2, §4): a byte ring holding name ‖ value per entry and
+// an index ring of entries, oldest at head. Bytes held never exceed the table size, which
+// never exceeds the reserved ring, so an insertion that has evicted enough always fits.
+type Entry: key {
+    at: u32,
+    name_len: u32,
+    value_len: u32
+}
+
+type Table: send {
+    ring: Bytes,
+    entries: List[Entry],
+    head: u64,
+    count: u64,
+    next: u64,
+    size: u64,
+    max: u64
+}
+
+fn table(storage: u64, max: u64) -> Result[Table, Capacity] {
+    let mut ring: Bytes = list.new()
+    list.try_reserve(mut ring, storage)?
+    list.fill(mut ring, storage, 0)
+    let slots = storage / FIELD_OVERHEAD
+    let mut entries: List[Entry] = list.new()
+    list.try_reserve(mut entries, slots)?
+    list.fill(mut entries, slots, Entry(at: 0, name_len: 0, value_len: 0))
+    Ok(Table(ring: take ring, entries: take entries, head: 0, count: 0, next: 0, size: 0, max))
+}
+
+fn table_charge(storage: u64) -> u64 {
+    option.unwrap(charge.seq(1, storage)) + option.unwrap(charge.seq(bytes[Entry], storage /
+        FIELD_OVERHEAD))
+}
+
+fn entry_size(e: Entry) -> u64 {
+    let n: u64 = int.widen(e.name_len)
+    let v: u64 = int.widen(e.value_len)
+    n + v + FIELD_OVERHEAD
+}
+
+fn evict_oldest(mut t: Table) {
+    let e = t.entries[t.head]
+    t.size -= entry_size(e)
+    t.head = (t.head + 1) % list.len(t.entries)
+    t.count -= 1
+}
+
+fn set_max(mut t: Table, max: u64) {
+    t.max = max
+    while t.size > t.max {
+        evict_oldest(mut t)
+    }
+}
+
+/// The entry at dynamic index d, 0 the newest. Requires d < t.count.
+fn entry(t: Table, d: u64) -> Entry {
+    let n = list.len(t.entries)
+    t.entries[(t.head + t.count - 1 - d) % n]
+}
+
+fn ring_append(t: Table, at: u64, len: u64, mut out: Bytes) {
+    let r = list.len(t.ring)
+    if at + len <= r {
+        list.append(mut out, list.slice(t.ring, at, at + len))
+    } else {
+        list.append(mut out, list.slice(t.ring, at, r))
+        list.append(mut out, list.slice(t.ring, 0, at + len - r))
+    }
+}
+
+fn ring_equal(t: Table, at: u64, len: u64, b: Bytes) -> bool {
+    if list.len(b) != len {
+        return false
+    }
+    let r = list.len(t.ring)
+    if at + len <= r {
+        return list.slice(t.ring, at, at + len) == b
+    }
+    let first = r - at
+    list.slice(t.ring, at, r) == list.slice(b, 0, first) && list.slice(t.ring, 0, len - first) ==
+        list.slice(b, first, len)
+}
+
+fn ring_write(mut t: Table, at: u64, b: Bytes) -> u64 {
+    let r = list.len(t.ring)
+    let len = list.len(b)
+    if at + len <= r {
+        list.copy_from_slice(mut t.ring, at, b)
+    } else {
+        let first = r - at
+        list.copy_from_slice(mut t.ring, at, list.slice(b, 0, first))
+        list.copy_from_slice(mut t.ring, 0, list.slice(b, first, len))
+    }
+    if r == 0 {
+        0
+    } else {
+        (at + len) % r
+    }
+}
+
+/// RFC 7541 §4.4: evict oldest-first until the entry fits; an entry larger than the table
+/// empties it and is not inserted.
+fn insert(mut t: Table, nm: Bytes, val: Bytes) {
+    let esize = list.len(nm) + list.len(val) + FIELD_OVERHEAD
+    if esize > t.max {
+        while t.count > 0 {
+            evict_oldest(mut t)
+        }
+        return
+    }
+    while t.size + esize > t.max {
+        evict_oldest(mut t)
+    }
+    let at = t.next
+    let mid = ring_write(mut t, at, nm)
+    let next = ring_write(mut t, mid, val)
+    t.next = next
+    let slot = (t.head + t.count) % list.len(t.entries)
+    let _ = list.set(mut t.entries, slot, Entry(at: int.narrow(at), name_len: int.narrow(list.len(
+        nm)), value_len: int.narrow(list.len(val))))
+    t.count += 1
+    t.size += esize
+}
+
+fn value_at(t: Table, e: Entry) -> u64 {
+    let r = list.len(t.ring)
+    let a: u64 = int.widen(e.at)
+    let n: u64 = int.widen(e.name_len)
+    (a + n) % r
+}
+
+// ---------------------------------------------------------------------------------------
+// Decoding.
+pub type HpackError: key = Index | Integer | Huffman | Truncated | SizeUpdateTooLarge
+    | SizeUpdateMisplaced | SizeUpdateMissing
+
+/// Whole: every field is in out. Over(size): the decoded list's size passed list_max; out
+/// holds the fields that fit before it, and the block was still decoded to its end.
+pub type Fit: key = Whole | Over(u64)
+
+/// An HPACK decoder: the dynamic table, the size the peer may use, and a scratch buffer
+/// that holds one field's decoded name and value.
+pub opaque type Decoder: send {
+    table: Table,
+    allowed: u64,
+    must_update: bool,
+    scratch: Bytes
+}
+
+/// The decoded length bound of one block of block_max bytes: Huffman's shortest code is
+/// 5 bits, so a block decodes to at most block_max × 8 / 5 bytes of strings, plus one
+/// name copied from a table of table_max bytes.
+fn scratch_len(table_max: u64, block_max: u64) -> u64 {
+    (block_max * 8 + 4) / 5 + table_max
+}
+
+/// A decoder with table storage for table_max bytes, for blocks of at most block_max
+/// bytes. The table size and the size the peer may set both start at the RFC 7541 §4.2 /
+/// RFC 9113 §6.5.2 default of 4096, or at table_max when that is smaller: the storage is the
+/// hard bound, so a caller that lets the peer use the default reserves at least 4096.
+pub fn decoder(table_max: u64, block_max: u64) -> Result[Decoder, Capacity] {
+    let table_start = if table_max < 4096 {
+        table_max
+    } else {
+        4096
+    }
+    let t = table(table_max, table_start)?
+    let mut scratch: Bytes = list.new()
+    list.try_reserve(mut scratch, scratch_len(table_max, block_max))?
+    Ok(Decoder(table: take t, allowed: table_start, must_update: false, scratch: take scratch))
+}
+
+/// The logical charge of decoder(table_max, block_max).
+pub fn decoder_charge(table_max: u64, block_max: u64) -> u64 {
+    table_charge(table_max) + option.unwrap(charge.seq(1, scratch_len(table_max, block_max)))
+}
+
+/// Our SETTINGS_HEADER_TABLE_SIZE of max was acknowledged: the peer may now set the table
+/// to max, or to the storage when that is smaller. When the result is below the table's
+/// current maximum, the next block must open with a size update to at most it (RFC 7541
+/// §4.2).
+pub fn allow(mut d: Decoder, max: u64) {
+    let storage = list.len(d.table.ring)
+    d.allowed = if max < storage {
+        max
+    } else {
+        storage
+    }
+    if d.allowed < d.table.max {
+        d.must_update = true
+    }
+}
+
+fn need(r: Result[Option[u64], std.field_coding.CodingError]) -> Result[u64, HpackError] {
+    match r {
+        Ok(Some(n)) => Ok(n),
+        Ok(None) => Error(Truncated),
+        Error(_) => Error(Integer),
+    }
+}
+
+/// A string literal (RFC 7541 §5.2) appended to scratch.
+fn read_string(input: Bytes, mut at: u64, end: u64, mut scratch: Bytes) -> Result[(), HpackError] {
+    if at >= end {
+        return Error(Truncated)
+    }
+    let huffman = input[at] & 0x80 != 0
+    let len = need(std.field_coding.read_prefixed(input, mut at, end, 7))?
+    if len > end - at {
+        return Error(Truncated)
+    }
+    if huffman {
+        match std.field_coding.huffman_decode(input, at, at + len, 18446744073709551615,
+            mut scratch) {
+            Ok(()) => {},
+            Error(_) => return Error(Huffman),
+        }
+    } else {
+        list.append(mut scratch, list.slice(input, at, at + len))
+    }
+    at += len
+    Ok(())
+}
+
+/// Appends the name of entry i (1-based, static then dynamic) to scratch.
+fn index_name(t: Table, i: u64, mut scratch: Bytes) -> Result[(), HpackError] {
+    if i == 0 {
+        return Error(Index)
+    }
+    if i <= STATIC_COUNT {
+        append_static_name(i, mut scratch)
+        return Ok(())
+    }
+    if i - STATIC_COUNT > t.count {
+        return Error(Index)
+    }
+    let e = entry(t, i - STATIC_COUNT - 1)
+    ring_append(t, int.widen(e.at), int.widen(e.name_len), mut scratch)
+    Ok(())
+}
+
+fn index_value(t: Table, i: u64, mut scratch: Bytes) {
+    if i <= STATIC_COUNT {
+        append_static_value(i, mut scratch)
+        return
+    }
+    let e = entry(t, i - STATIC_COUNT - 1)
+    ring_append(t, value_at(t, e), int.widen(e.value_len), mut scratch)
+}
+
+/// Decodes the block input[at..end) onto out (cleared first). Every instruction is executed
+/// to the end of the block whatever list_max, so the table stays in sync with the peer's
+/// encoder; fields past list_max are not stored and the result is Over(total size).
+pub fn decode(mut d: Decoder, input: Bytes, at: u64, end: u64, list_max: u64, mut out: Fields) ->
+    Result[Fit, HpackError] {
+    clear(mut out)
+    let mut i = at
+    let mut fields_seen = false
+    let mut total: u64 = 0
+    let mut over = false
+    while i < end {
+        let b = input[i]
+        if b & 0xe0 == 0x20 {
+            // Dynamic table size update: 001 max(5).
+            if fields_seen {
+                return Error(SizeUpdateMisplaced)
+            }
+            let n = need(std.field_coding.read_prefixed(input, mut i, end, 5))?
+            if n > d.allowed {
+                return Error(SizeUpdateTooLarge)
+            }
+            set_max(mut d.table, n)
+            d.must_update = false
+            continue
+        }
+        if d.must_update {
+            return Error(SizeUpdateMissing)
+        }
+        fields_seen = true
+        list.clear(mut d.scratch)
+        let mut indexing = false
+        let mut never = false
+        let name_end: u64 = if b & 0x80 != 0 {
+            // Indexed field: 1 index(7).
+            let index = need(std.field_coding.read_prefixed(input, mut i, end, 7))?
+            index_name(d.table, index, mut d.scratch)?
+            let name_end = list.len(d.scratch)
+            index_value(d.table, index, mut d.scratch)
+            name_end
+        } else {
+            let bits: u64 = if b & 0x40 != 0 {
+                indexing = true
+                6
+            } else {
+                never = b & 0x10 != 0
+                4
+            }
+            let index = need(std.field_coding.read_prefixed(input, mut i, end, bits))?
+            if index == 0 {
+                read_string(input, mut i, end, mut d.scratch)?
+            } else {
+                index_name(d.table, index, mut d.scratch)?
+            }
+            let name_end = list.len(d.scratch)
+            read_string(input, mut i, end, mut d.scratch)?
+            name_end
+        }
+        let value_end = list.len(d.scratch)
+        let esize = value_end + FIELD_OVERHEAD
+        total += esize
+        if !over && total <= list_max {
+            push(mut out, list.slice(d.scratch, 0, name_end), list.slice(d.scratch, name_end,
+                value_end), never)
+        } else {
+            over = true
+        }
+        if indexing {
+            insert(mut d.table, list.slice(d.scratch, 0, name_end), list.slice(d.scratch, name_end,
+                value_end))
+        }
+    }
+    if d.must_update {
+        // An empty block still owes the update.
+        return Error(SizeUpdateMissing)
+    }
+    if over {
+        Ok(Over(total))
+    } else {
+        Ok(Whole)
+    }
+}
+
+/// The decoder's dynamic table as (name, value) pairs, newest first, and its size and
+/// maximum: the observable state RFC 7541 Appendix C prints after each block.
+pub fn decoder_table(d: Decoder, mut out: Fields) -> (u64, u64) {
+    table_fields(d.table, mut out)
+}
+
+fn table_fields(t: Table, mut out: Fields) -> (u64, u64) {
+    clear(mut out)
+    let mut n: Bytes = list.new()
+    let mut v: Bytes = list.new()
+    for d in 0u64 .. t.count {
+        let e = entry(t, d)
+        list.clear(mut n)
+        list.clear(mut v)
+        ring_append(t, int.widen(e.at), int.widen(e.name_len), mut n)
+        ring_append(t, value_at(t, e), int.widen(e.value_len), mut v)
+        push(mut out, n, v, false)
+    }
+    (t.size, t.max)
+}
+
+// ---------------------------------------------------------------------------------------
+// Encoding.
+/// An HPACK encoder. effective is min(peer maximum, table storage); signaled is the
+/// maximum the peer's decoder last learned from us, and low the smallest effective value
+/// since then.
+pub opaque type Encoder: send {
+    table: Table,
+    storage: u64,
+    effective: u64,
+    low: u64,
+    signaled: u64
+}
+
+/// An encoder with table storage of table_max bytes. The peer's decoder starts at 4096.
+pub fn encoder(table_max: u64) -> Result[Encoder, Capacity] {
+    let effective = if table_max < 4096 {
+        table_max
+    } else {
+        4096
+    }
+    let t = table(table_max, 4096)?
+    let mut e = Encoder(table: take t, storage: table_max, effective, low: effective,
+        signaled: 4096)
+    set_max(mut e.table, effective)
+    Ok(take e)
+}
+
+/// The logical charge of encoder(table_max).
+pub fn encoder_charge(table_max: u64) -> u64 {
+    table_charge(table_max)
+}
+
+/// The peer's SETTINGS_HEADER_TABLE_SIZE is peer_max.
+pub fn limit(mut e: Encoder, peer_max: u64) {
+    let effective = if peer_max < e.storage {
+        peer_max
+    } else {
+        e.storage
+    }
+    e.effective = effective
+    if effective < e.low {
+        e.low = effective
+    }
+}
+
+/// Huffman unless it is longer than the raw string: on a tie RFC 7541 Appendix C.4 and C.6
+/// encode with Huffman (C.6.2 ":status: 307" is 0x83 64 0e ff, not 0x03 "307").
+fn write_string(s: Bytes, mut out: Bytes) {
+    let h = std.field_coding.huffman_len(s)
+    if h <= list.len(s) && list.len(s) > 0 {
+        std.field_coding.write_prefixed(h, 7, 0x80, mut out)
+        std.field_coding.huffman_encode(s, mut out)
+    } else {
+        std.field_coding.write_prefixed(list.len(s), 7, 0, mut out)
+        list.append(mut out, s)
+    }
+}
+
+/// (exact index, name index), 1-based over static then dynamic entries; static first.
+fn find_entry(t: Table, nm: Bytes, val: Bytes) -> (Option[u64], Option[u64]) {
+    let mut by_name: Option[u64] = None
+    for i in 1u64 .. STATIC_COUNT + 1 {
+        let (a, b, c, d) = static_bounds(i)
+        if static_span_eq(a, b, nm) {
+            if static_span_eq(c, d, val) {
+                return (Some(i), Some(i))
+            }
+            if let None = by_name {
+                by_name = Some(i)
+            }
+        }
+    }
+    for d in 0u64 .. t.count {
+        let e = entry(t, d)
+        if ring_equal(t, int.widen(e.at), int.widen(e.name_len), nm) {
+            if ring_equal(t, value_at(t, e), int.widen(e.value_len), val) {
+                return (Some(STATIC_COUNT + 1 + d), by_name)
+            }
+            if let None = by_name {
+                by_name = Some(STATIC_COUNT + 1 + d)
+            }
+        }
+    }
+    (None, by_name)
+}
+
+/// The size update(s) owed before the next block (RFC 7541 §4.2): the minimum reached and
+/// then the final value when the size dipped and rose, else the final value.
+fn write_updates(mut e: Encoder, mut out: Bytes) {
+    if e.low < e.effective && e.low < e.signaled {
+        std.field_coding.write_prefixed(e.low, 5, 0x20, mut out)
+        set_max(mut e.table, e.low)
+        e.signaled = e.low
+    }
+    if e.effective != e.signaled {
+        std.field_coding.write_prefixed(e.effective, 5, 0x20, mut out)
+        e.signaled = e.effective
+    }
+    set_max(mut e.table, e.effective)
+    e.low = e.effective
+}
+
+/// Appends f as one header block. Policy, per field in order: sensitive is a literal never
+/// indexed, with an indexed name when one matches; an exact match is indexed; an entry
+/// that fits the table is a literal with incremental indexing; anything else a literal
+/// without indexing. Strings are Huffman-coded exactly when that is strictly shorter.
+pub fn encode(mut e: Encoder, f: Fields, mut out: Bytes) {
+    write_updates(mut e, mut out)
+    for i in 0u64 .. count(f) {
+        let n = name(f, i)
+        let v = value(f, i)
+        let (exact, by_name) = find_entry(e.table, n, v)
+        if sensitive(f, i) {
+            match by_name {
+                Some(k) => std.field_coding.write_prefixed(k, 4, 0x10, mut out),
+                None => {
+                    list.push(mut out, 0x10)
+                    write_string(n, mut out)
+                },
+            }
+            write_string(v, mut out)
+            continue
+        }
+        if let Some(k) = exact {
+            std.field_coding.write_prefixed(k, 7, 0x80, mut out)
+            continue
+        }
+        let fits = list.len(n) + list.len(v) + FIELD_OVERHEAD <= e.table.max
+        let (bits, flags): (u64, u8) = if fits {
+            (6, 0x40)
+        } else {
+            (4, 0x00)
+        }
+        match by_name {
+            Some(k) => std.field_coding.write_prefixed(k, bits, flags, mut out),
+            None => {
+                list.push(mut out, flags)
+                write_string(n, mut out)
+            },
+        }
+        write_string(v, mut out)
+        if fits {
+            insert(mut e.table, n, v)
+        }
+    }
+}
+
+/// The encoder's dynamic table, as decoder_table reports it.
+pub fn encoder_table(e: Encoder, mut out: Fields) -> (u64, u64) {
+    table_fields(e.table, mut out)
+}

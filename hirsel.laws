@@ -1,3 +1,11 @@
 hirsel.laws 1
 hirsel.ai/h2@1/laws/frame_encoders_match_rfc9113_layouts src=887b2186ea904ba7 sig=49bfc4aecf54df84 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
 hirsel.ai/h2@1/laws/frame_header_drops_the_reserved_bit src=5a2874ee0bd362f6 sig=c75253091767a4d3 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/hpack_bomb_stops_storing_and_stays_in_sync src=b37bf12788456df5 sig=4a21f0a71b50dae7 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/hpack_encode_decode_agree_under_table_changes src=2e02971888122bcf sig=f5836339a46e32e1 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/hpack_refuses_desyncing_blocks src=4bb55222969d1d4d sig=46ce2acc982ef3ff run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/rfc7541_c2_literal_fields_decode src=2a6ea3e4b36b7217 sig=c16dc67a201c5406 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/rfc7541_c3_requests_without_huffman_decode src=4a3a954b71755c7c sig=c16dc67a201c5406 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/rfc7541_c4_requests_with_huffman_decode_and_encode src=72d5fefff92f23a0 sig=a10991fc3ac11b8c run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/rfc7541_c5_responses_without_huffman_decode src=c3fe032b4ecf01f1 sig=c16dc67a201c5406 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/rfc7541_c6_responses_with_huffman_decode_and_encode src=b48e15a30e6c9b30 sig=a10991fc3ac11b8c run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
