@@ -1,0 +1,3 @@
+hirsel.laws 1
+hirsel.ai/h2@1/laws/frame_encoders_match_rfc9113_layouts src=887b2186ea904ba7 sig=49bfc4aecf54df84 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/frame_header_drops_the_reserved_bit src=5a2874ee0bd362f6 sig=c75253091767a4d3 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending

@@ -1,0 +1,173 @@
+// RFC 9113 §4.1 and §6: the stateless frame codec. Validity that depends on connection
+// state (lengths, stream ids, padding) is checked by engine, so this module has no error
+// type. The encoders never emit padding, PRIORITY, PUSH_PROMISE or HEADERS priority fields.
+pub const DATA: u8 = 0
+
+pub const HEADERS: u8 = 1
+
+pub const PRIORITY: u8 = 2
+
+pub const RST_STREAM: u8 = 3
+
+pub const SETTINGS: u8 = 4
+
+pub const PUSH_PROMISE: u8 = 5
+
+pub const PING: u8 = 6
+
+pub const GOAWAY: u8 = 7
+
+pub const WINDOW_UPDATE: u8 = 8
+
+pub const CONTINUATION: u8 = 9
+
+pub const END_STREAM: u8 = 0x1
+
+pub const ACK: u8 = 0x1
+
+pub const END_HEADERS: u8 = 0x4
+
+pub const PADDED: u8 = 0x8
+
+pub const PRIORITY_FLAG: u8 = 0x20
+
+pub const HEADER_LEN: u64 = 9
+
+/// The client connection preface, RFC 9113 §3.4: 24 bytes.
+pub const PREFACE: String = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+/// SETTINGS identifiers, RFC 9113 §6.5.2.
+pub const SETTINGS_HEADER_TABLE_SIZE: u16 = 0x1
+
+pub const SETTINGS_ENABLE_PUSH: u16 = 0x2
+
+pub const SETTINGS_MAX_CONCURRENT_STREAMS: u16 = 0x3
+
+pub const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x4
+
+pub const SETTINGS_MAX_FRAME_SIZE: u16 = 0x5
+
+pub const SETTINGS_MAX_HEADER_LIST_SIZE: u16 = 0x6
+
+/// A frame header. The stream id's reserved bit is dropped on read and never written.
+pub type Header: key {
+    length: u32,
+    kind: u8,
+    flags: u8,
+    stream: u32
+}
+
+/// The header at b[at..at + 9). Requires at + 9 <= len(b).
+pub fn read_header(b: Bytes, at: u64) -> Header {
+    let l0: u32 = int.widen(b[at])
+    let l1: u32 = int.widen(b[at + 1])
+    let l2: u32 = int.widen(b[at + 2])
+    let raw: u32 = list.word_be(b, at + 5)
+    Header(length: (l0 << 16) | (l1 << 8) | l2, kind: b[at + 3], flags: b[at + 4], stream: raw &
+        0x7fffffff)
+}
+
+/// Appends h. h.length is below 2^24 and h.stream below 2^31.
+pub fn write_header(h: Header, mut out: Bytes) {
+    list.push(mut out, int.narrow((h.length >> 16) & 0xff))
+    list.push(mut out, int.narrow((h.length >> 8) & 0xff))
+    list.push(mut out, int.narrow(h.length & 0xff))
+    list.push(mut out, h.kind)
+    list.push(mut out, h.flags)
+    list.put_word_be(mut out, h.stream & 0x7fffffff)
+}
+
+fn header(length: u64, kind: u8, flags: u8, stream: u32, mut out: Bytes) {
+    write_header(Header(length: int.narrow(length), kind, flags, stream), mut out)
+}
+
+/// One DATA frame carrying b[lo..hi), unpadded.
+pub fn write_data(stream: u32, b: Bytes, lo: u64, hi: u64, end_stream: bool, mut out: Bytes) {
+    let flags: u8 = if end_stream {
+        END_STREAM
+    } else {
+        0
+    }
+    header(hi - lo, DATA, flags, stream, mut out)
+    list.append(mut out, list.slice(b, lo, hi))
+}
+
+/// A header block as HEADERS followed by as many CONTINUATION frames as max_frame needs,
+/// END_HEADERS on the last. END_STREAM, when asked, is on the HEADERS frame (RFC 9113
+/// §6.2). An empty block is one empty HEADERS frame. max_frame is at least 1.
+pub fn write_block(stream: u32, block: Bytes, max_frame: u64, end_stream: bool, mut out: Bytes) {
+    let total = list.len(block)
+    let mut at: u64 = 0
+    let mut first = true
+    loop {
+        let n = if total - at > max_frame {
+            max_frame
+        } else {
+            total - at
+        }
+        let last = at + n == total
+        let mut flags: u8 = 0
+        if last {
+            flags = flags | END_HEADERS
+        }
+        if first && end_stream {
+            flags = flags | END_STREAM
+        }
+        let kind: u8 = if first {
+            HEADERS
+        } else {
+            CONTINUATION
+        }
+        header(n, kind, flags, stream, mut out)
+        list.append(mut out, list.slice(block, at, at + n))
+        at += n
+        first = false
+        if last {
+            break
+        }
+    }
+}
+
+pub fn write_rst_stream(stream: u32, code: u32, mut out: Bytes) {
+    header(4, RST_STREAM, 0, stream, mut out)
+    list.put_word_be(mut out, code)
+}
+
+/// A SETTINGS frame with the given (identifier, value) entries in order.
+pub fn write_settings(s: List[(u16, u32)], mut out: Bytes) {
+    header(6 * list.len(s), SETTINGS, 0, 0, mut out)
+    for (id, value) in s {
+        list.put_word_be(mut out, id)
+        list.put_word_be(mut out, value)
+    }
+}
+
+pub fn write_settings_ack(mut out: Bytes) {
+    header(0, SETTINGS, ACK, 0, mut out)
+}
+
+pub fn write_ping(ack: bool, ping_data: Inline[u8, 8], mut out: Bytes) {
+    let flags: u8 = if ack {
+        ACK
+    } else {
+        0
+    }
+    header(8, PING, flags, 0, mut out)
+    for b in ping_data {
+        list.push(mut out, b)
+    }
+}
+
+/// GOAWAY with last_stream (below 2^31), code and debug data.
+pub fn write_goaway(last_stream: u32, code: u32, debug: Bytes, mut out: Bytes) {
+    header(8 + list.len(debug), GOAWAY, 0, 0, mut out)
+    list.put_word_be(mut out, last_stream & 0x7fffffff)
+    list.put_word_be(mut out, code)
+    list.append(mut out, debug)
+}
+
+/// WINDOW_UPDATE with increment 1 to 2^31 - 1.
+pub fn write_window_update(stream: u32, increment: u32, mut out: Bytes) {
+    header(4, WINDOW_UPDATE, 0, stream, mut out)
+    list.put_word_be(mut out, increment & 0x7fffffff)
+}

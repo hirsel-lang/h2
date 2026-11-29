@@ -1,0 +1,90 @@
+// A5: every frame encoder against bytes written by hand from the RFC 9113 §4.1 and §6
+// layouts, and every output walked back by frame.read_header to exactly its end.
+/// A law failure naming the case.
+pub fn fail(label: String, what: String) -> Result[(), String] {
+    let mut s = string.from(label)
+    string.push(mut s, ": ")
+    string.push(mut s, what)
+    Error(take s)
+}
+
+/// Walks out frame by frame with read_header: the frames must tile it exactly and the
+/// count must be frames.
+fn walks(out: Bytes, frames: u64) -> bool {
+    let mut at: u64 = 0
+    let mut n: u64 = 0
+    while at + frame.HEADER_LEN <= list.len(out) {
+        let h = frame.read_header(out, at)
+        let len: u64 = int.widen(h.length)
+        at += frame.HEADER_LEN + len
+        n += 1
+    }
+    at == list.len(out) && n == frames
+}
+
+fn expect(label: String, out: Bytes, frames: u64, want: Bytes) -> Result[(), String] {
+    if out != want {
+        return fail(label, "bytes differ from the RFC 9113 layout")
+    }
+    if !walks(out, frames) {
+        return fail(label, "read_header does not walk the output")
+    }
+    Ok(())
+}
+
+@test
+pub fn frame_encoders_match_rfc9113_layouts() -> Result[(), String] {
+    let mut out: Bytes = list.new()
+    frame.write_data(1, b"xhelloy", 1, 6, true, mut out)
+    expect("DATA", out, 1, b"\x00\x00\x05\x00\x01\x00\x00\x00\x01hello")?
+    out = list.new()
+    frame.write_block(3, b"abcde", 2, true, mut out)
+    expect("HEADERS+CONTINUATION", out, 3,
+        b"\x00\x00\x02\x01\x01\x00\x00\x00\x03ab\x00\x00\x02\x09\x00\x00\x00\x00\x03cd\x00\x00\x01\x09\x04\x00\x00\x00\x03e")?
+    out = list.new()
+    frame.write_block(5, b"", 16384, false, mut out)
+    expect("empty HEADERS", out, 1, b"\x00\x00\x00\x01\x04\x00\x00\x00\x05")?
+    out = list.new()
+    frame.write_block(7, b"abcd", 4, true, mut out)
+    expect("HEADERS at exactly max_frame", out, 1, b"\x00\x00\x04\x01\x05\x00\x00\x00\x07abcd")?
+    out = list.new()
+    frame.write_rst_stream(5, 8, mut out)
+    expect("RST_STREAM", out, 1, b"\x00\x00\x04\x03\x00\x00\x00\x00\x05\x00\x00\x00\x08")?
+    let mut s: List[(u16, u32)] = list.new()
+    list.push(mut s, (frame.SETTINGS_HEADER_TABLE_SIZE, 0))
+    list.push(mut s, (frame.SETTINGS_MAX_CONCURRENT_STREAMS, 100))
+    out = list.new()
+    frame.write_settings(s, mut out)
+    expect("SETTINGS", out, 1,
+        b"\x00\x00\x0c\x04\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x03\x00\x00\x00\x64")?
+    out = list.new()
+    frame.write_settings_ack(mut out)
+    expect("SETTINGS ACK", out, 1, b"\x00\x00\x00\x04\x01\x00\x00\x00\x00")?
+    let ping_data: Inline[u8, 8] =[1, 2, 3, 4, 5, 6, 7, 8]
+    out = list.new()
+    frame.write_ping(true, ping_data, mut out)
+    expect("PING ACK", out, 1,
+        b"\x00\x00\x08\x06\x01\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08")?
+    out = list.new()
+    frame.write_goaway(7, 1, b"hi", mut out)
+    expect("GOAWAY", out, 1,
+        b"\x00\x00\x0a\x07\x00\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x01hi")?
+    out = list.new()
+    frame.write_window_update(9, 65536, mut out)
+    expect("WINDOW_UPDATE", out, 1, b"\x00\x00\x04\x08\x00\x00\x00\x00\x09\x00\x01\x00\x00")
+}
+
+@test
+pub fn frame_header_drops_the_reserved_bit() -> Result[(), String] {
+    // RFC 9113 §4.1: the reserved bit MUST be ignored on receipt and unset when sending.
+    let h = frame.read_header(b"\x01\x40\x07\x09\xff\x80\x00\x00\x01", 0)
+    if h != frame.Header(length: 0x014007, kind: 9, flags: 0xff, stream: 1) {
+        return fail("read_header", "24-bit length, type, flags or stream id")
+    }
+    let mut out: Bytes = list.new()
+    frame.write_header(frame.Header(length: 1, kind: 0, flags: 0, stream: 0x80000003), mut out)
+    if out != b"\x00\x00\x01\x00\x00\x00\x00\x00\x03" {
+        return fail("write_header", "reserved bit written")
+    }
+    Ok(())
+}

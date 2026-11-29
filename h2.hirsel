@@ -1,0 +1,176 @@
+// Root types of hirsel.ai/h2: roles, RFC 9113 §7 error codes, the peer's SETTINGS
+// (§6.5.2) and the engine's construction limits. Everything here is pure data.
+/// Which end of the connection an engine plays.
+pub type Role: key = Client | Server
+
+/// RFC 9113 §7 error codes. Unknown codes are kept, never an error (§7, last paragraph).
+pub type Code: key = NoError | Protocol | Internal | FlowControl | SettingsTimeout | StreamClosed
+    | FrameSize | RefusedStream | Cancel | Compression | Connect | EnhanceYourCalm
+    | InadequateSecurity | Http11Required | Unknown(u32)
+
+/// The 32-bit wire value of c: 0x0 to 0xd, and n for Unknown(n).
+pub fn code_wire(c: Code) -> u32 {
+    match c {
+        NoError => 0x0,
+        Protocol => 0x1,
+        Internal => 0x2,
+        FlowControl => 0x3,
+        SettingsTimeout => 0x4,
+        StreamClosed => 0x5,
+        FrameSize => 0x6,
+        RefusedStream => 0x7,
+        Cancel => 0x8,
+        Compression => 0x9,
+        Connect => 0xa,
+        EnhanceYourCalm => 0xb,
+        InadequateSecurity => 0xc,
+        Http11Required => 0xd,
+        Unknown(n) => n,
+    }
+}
+
+/// The code for a wire value; total, so an unknown code is Unknown(n).
+pub fn code_of(n: u32) -> Code {
+    match n {
+        0x0 => NoError,
+        0x1 => Protocol,
+        0x2 => Internal,
+        0x3 => FlowControl,
+        0x4 => SettingsTimeout,
+        0x5 => StreamClosed,
+        0x6 => FrameSize,
+        0x7 => RefusedStream,
+        0x8 => Cancel,
+        0x9 => Compression,
+        0xa => Connect,
+        0xb => EnhanceYourCalm,
+        0xc => InadequateSecurity,
+        0xd => Http11Required,
+        _ => Unknown(n),
+    }
+}
+
+/// The peer's settings as last applied, RFC 9113 §6.5.2.
+pub type Settings: key {
+    header_table_size: u32,
+    enable_push: bool,
+    max_concurrent_streams: Option[u32],
+    initial_window_size: u32,
+    max_frame_size: u32,
+    max_header_list_size: Option[u32]
+}
+
+/// The RFC 9113 §6.5.2 initial values: 4096, push enabled, no stream limit, 65535, 16384,
+/// no header list limit.
+pub fn initial_settings() -> Settings {
+    Settings(header_table_size: 4096, enable_push: true, max_concurrent_streams: None,
+        initial_window_size: 65535, max_frame_size: 16384, max_header_list_size: None)
+}
+
+/// Everything an engine advertises and everything it will ever hold. engine.new reserves
+/// storage from these numbers once; nothing a peer sends changes an allocation.
+pub type Limits: key {
+    /// Advertised SETTINGS_HEADER_TABLE_SIZE.
+    header_table_size: u64,
+    /// Advertised SETTINGS_MAX_CONCURRENT_STREAMS: peer-initiated streams.
+    max_concurrent_streams: u64,
+    /// Advertised SETTINGS_INITIAL_WINDOW_SIZE: each stream's receive window.
+    initial_window_size: u64,
+    /// Our connection receive window.
+    connection_window: u64,
+    /// Advertised SETTINGS_MAX_FRAME_SIZE.
+    max_frame_size: u64,
+    /// Advertised SETTINGS_MAX_HEADER_LIST_SIZE.
+    max_header_list_size: u64,
+    /// Encoded header block bytes buffered (HEADERS plus CONTINUATION).
+    header_block_max: u64,
+    /// CONTINUATION frames allowed in one header block.
+    continuation_max: u64,
+    /// Our HPACK encoder's dynamic table.
+    encoder_table_max: u64,
+    /// Streams we open concurrently.
+    local_streams_max: u64,
+    /// Stream ids remembered as closed by a signal the peer has seen.
+    peer_closed_memory: u64,
+    /// Engine-made frames appended by receive since the last drained.
+    reaction_max: u64,
+    /// Nuisance frames allowed per tick window.
+    nuisance_max: u64,
+    /// GOAWAY debug bytes retained.
+    goaway_debug_max: u64
+}
+
+/// The defaults: 4096, 100, 65535, 1048576, 16384, 16384, 16384, 8, 4096, 100, 64, 128, 400,
+/// 256.
+pub fn limits() -> Limits {
+    Limits(header_table_size: 4096, max_concurrent_streams: 100, initial_window_size: 65535,
+        connection_window: 1048576, max_frame_size: 16384, max_header_list_size: 16384,
+        header_block_max: 16384, continuation_max: 8, encoder_table_max: 4096,
+        local_streams_max: 100, peer_closed_memory: 64, reaction_max: 128, nuisance_max: 400,
+        goaway_debug_max: 256)
+}
+
+pub type LimitField: key = HeaderTableSize | MaxConcurrentStreams | InitialWindowSize
+    | ConnectionWindow | MaxFrameSize | MaxHeaderListSize | HeaderBlockMax | ContinuationMax
+    | EncoderTableMax | LocalStreamsMax | PeerClosedMemory | ReactionMax | NuisanceMax
+    | GoawayDebugMax
+
+/// 2^31 - 1: the largest flow-control window and stream id.
+pub const WINDOW_MAX: u64 = 2147483647
+
+const U32_MAX: u64 = 4294967295
+
+/// The largest value of every storage-sizing limit: 2^30 keeps engine.reservation exact
+/// in u64 for every field at once.
+pub const STORAGE_MAX: u64 = 1073741824
+
+/// The first field outside its range, checked in declaration order, or Ok. Nothing is
+/// clamped. Advertised values fit their SETTINGS fields; windows are 2^31 - 1 at most and the
+/// connection window at least the RFC's initial 65535; max_frame_size is 16384 to 16777215;
+/// continuation_max is at most 255; reaction_max and nuisance_max are at least 1; sizing
+/// fields are at most STORAGE_MAX and header_block_max at least 1.
+pub fn check_limits(l: Limits) -> Result[(), LimitField] {
+    if l.header_table_size > STORAGE_MAX {
+        return Error(HeaderTableSize)
+    }
+    if l.max_concurrent_streams > STORAGE_MAX {
+        return Error(MaxConcurrentStreams)
+    }
+    if l.initial_window_size > WINDOW_MAX {
+        return Error(InitialWindowSize)
+    }
+    if l.connection_window < 65535 || l.connection_window > WINDOW_MAX {
+        return Error(ConnectionWindow)
+    }
+    if l.max_frame_size < 16384 || l.max_frame_size > 16777215 {
+        return Error(MaxFrameSize)
+    }
+    if l.max_header_list_size > STORAGE_MAX {
+        return Error(MaxHeaderListSize)
+    }
+    if l.header_block_max < 1 || l.header_block_max > STORAGE_MAX {
+        return Error(HeaderBlockMax)
+    }
+    if l.continuation_max > 255 {
+        return Error(ContinuationMax)
+    }
+    if l.encoder_table_max > STORAGE_MAX {
+        return Error(EncoderTableMax)
+    }
+    if l.local_streams_max > STORAGE_MAX {
+        return Error(LocalStreamsMax)
+    }
+    if l.peer_closed_memory > STORAGE_MAX {
+        return Error(PeerClosedMemory)
+    }
+    if l.reaction_max < 1 || l.reaction_max > U32_MAX {
+        return Error(ReactionMax)
+    }
+    if l.nuisance_max < 1 || l.nuisance_max > U32_MAX {
+        return Error(NuisanceMax)
+    }
+    if l.goaway_debug_max > STORAGE_MAX {
+        return Error(GoawayDebugMax)
+    }
+    Ok(())
+}
