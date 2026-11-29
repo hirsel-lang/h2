@@ -274,6 +274,23 @@ fn remembered(c: Connection, id: u32) -> bool {
     false
 }
 
+/// Marks an id we reset in the peer-closed ring (stream ids are 31 bits).
+const RESET_TAG: u32 = 0x80000000
+
+/// A peer-initiated id we reset (RST_STREAM sent) and still remember. RFC 9113 §5.1: frames
+/// the peer sent before seeing that RST_STREAM must be ignored, HEADERS included.
+fn reset_remembered(c: Connection, id: u32) -> bool {
+    remembered(c, id | RESET_TAG)
+}
+
+/// Records that we reset the peer-initiated id. It shares the ring with peer-closed ids, so
+/// it is forgotten oldest-first like them.
+fn remember_reset(mut c: Connection, id: u32) {
+    if peer_initiated(c, id) {
+        remember(mut c, id | RESET_TAG)
+    }
+}
+
 /// Records id as closed by a signal the peer has seen; the oldest is forgotten.
 fn remember(mut c: Connection, id: u32) {
     let n = list.len(c.memory)
@@ -374,6 +391,7 @@ fn stream_error(mut c: Connection, id: u32, why: StreamReason, mut out: Bytes) -
     if let Some(i) = find(c, id) {
         drop_slot(mut c, i)
     }
+    remember_reset(mut c, id)
     react(mut c, mut out)?
     Ok(StreamError(stream: id, code, why))
 }
@@ -1055,6 +1073,10 @@ fn block_without_record(mut c: Connection, id: u32, end_stream: bool, self_depen
         if remembered(c, id) {
             return Error(conn_error(mut c, ClosedStream, mut out))
         }
+        if reset_remembered(c, id) {
+            nuisance(mut c, mut out)?
+            return Ok(Ignored)
+        }
         return Error(conn_error(mut c, StreamIdRegressed, mut out))
     }
     c.peer_last = id
@@ -1527,6 +1549,7 @@ pub fn reset(mut c: Connection, stream: u32, code: h2.Code, mut out: Bytes) -> R
     frame.write_rst_stream(stream, h2.code_wire(code), mut out)
     c.streams[i].state = Closed
     drop_slot(mut c, i)
+    remember_reset(mut c, stream)
     Ok(())
 }
 

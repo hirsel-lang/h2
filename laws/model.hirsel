@@ -1,7 +1,12 @@
 // A8: the stream-state reference of RFC 9113 §5.1, written from the RFC text and the
 // H2-DESIGN §3.5 frame × state table, not from engine.hirsel. Server role, two peer streams
-// (ids 1 and 3), a peer-closed memory of one id.
+// (ids 1 and 3), a peer-closed memory of one id. The memory also holds the ids we reset:
+// RFC 9113 §5.1 has an endpoint that sent RST_STREAM ignore the frames that follow on that
+// stream, HEADERS included, while a closed id it did not reset stays strict.
 type St: key = Idle | Open | HalfLocal | HalfRemote | Closed
+
+/// The remembered stream: closed by a signal the peer has seen, or reset by us.
+type Mem: key = Seen(u64) | Ours(u64)
 
 type Obs: key = Quiet | Head | Trailers | Delivered | Reset | Ignored | StreamErr(u32) | ConnErr(
     u32) | Sent | Refused
@@ -14,7 +19,7 @@ type Ref: key {
     /// Highest peer-opened id; 0 before any.
     peer_last: u32,
     /// The one remembered stream, by index.
-    mem: Option[u64],
+    mem: Option[Mem],
     dead: bool,
     last: Obs
 }
@@ -31,7 +36,7 @@ fn stream_id(k: u64) -> u32 {
     }
 }
 
-type Class: key = CIdle | CLive(St) | CMem | COther
+type Class: key = CIdle | CLive(St) | CMem | COurs | COther
 
 fn classify(s: Ref, k: u64) -> Class {
     match s.st[k] {
@@ -40,10 +45,10 @@ fn classify(s: Ref, k: u64) -> Class {
         } else {
             COther
         },
-        Closed => if s.mem == Some(k) {
-            CMem
-        } else {
-            COther
+        Closed => match s.mem {
+            Some(Seen(j)) if j == k => CMem,
+            Some(Ours(j)) if j == k => COurs,
+            _ => COther,
         },
         live => CLive(live),
     }
@@ -52,12 +57,13 @@ fn classify(s: Ref, k: u64) -> Class {
 /// The stream closes by a signal the peer has certainly seen: record it.
 fn closed_seen(mut s: Ref, k: u64) {
     s.st[k] = Closed
-    s.mem = Some(k)
+    s.mem = Some(Seen(k))
 }
 
-/// The stream closes by our RST_STREAM: not recorded.
+/// The stream closes by our RST_STREAM: recorded as ours.
 fn closed_by_us(mut s: Ref, k: u64) {
     s.st[k] = Closed
+    s.mem = Some(Ours(k))
 }
 
 /// The peer ended its side.
@@ -107,6 +113,9 @@ fn ref_step(state: Ref, a: Act) -> Ref {
                 stream_err(mut s, k, CODE_PROTOCOL)
             },
             CMem => conn_err(mut s, CODE_STREAM_CLOSED),
+            COurs => {
+                s.last = Ignored
+            },
             COther => conn_err(mut s, CODE_PROTOCOL),
         },
         PeerData(k, end) => match classify(s, k) {
@@ -119,7 +128,12 @@ fn ref_step(state: Ref, a: Act) -> Ref {
                 s.last = Delivered
             },
             CMem => {
+                // Our RST_STREAM(STREAM_CLOSED) makes it ours.
+                s.mem = Some(Ours(k))
                 s.last = StreamErr(CODE_STREAM_CLOSED)
+            },
+            COurs => {
+                s.last = Ignored
             },
             COther => {
                 s.last = Ignored
@@ -220,7 +234,8 @@ fn reference() -> std.model.Model[Ref, Act] {
     list.push(mut always, std.model.Always(label: string.from("remembered is closed"), holds: fn(
         prev: Ref, a: Act, next: Ref) -> bool {
         match next.mem {
-            Some(k) => next.st[k] == Closed,
+            Some(Seen(k)) => next.st[k] == Closed,
+            Some(Ours(k)) => next.st[k] == Closed,
             None => true,
         }
     }))
@@ -244,7 +259,7 @@ fn reference() -> std.model.Model[Ref, Act] {
     }))
     list.push(mut sometimes, std.model.Sometimes(label: string.from("minimal processing"),
         holds: fn(s: Ref) -> bool {
-        s.last == Ignored && s.st[0] == Closed && s.mem != Some(0)
+        s.last == Ignored && s.st[0] == Closed && s.mem != Some(Seen(0))
     }))
     std.model.Model(init: take init, start: Start, actions: ref_actions, step: ref_step, done: fn(
         s: Ref) -> bool {

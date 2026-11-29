@@ -9,6 +9,7 @@ pkg_v1.Package(
         ("hpack.hirsel", "hpack"),
         ("message.hirsel", "engine"),
         ("engine.hirsel", "engine"),
+        ("conn.hirsel", "conn"),
     ],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
     tests: Some(Tests(
@@ -19,9 +20,10 @@ pkg_v1.Package(
             ("laws/engine_laws.hirsel", "laws"),
             ("laws/model.hirsel", "laws"),
             ("laws/h2spec_twin.hirsel", "laws"),
+            ("laws/conn_laws.hirsel", "conn"),
         ],
         root_limit: Some(67108864),
-        grants: [],
+        grants: [Tasks],
         runs: [],
     )),
 )
