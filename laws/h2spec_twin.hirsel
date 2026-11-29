@@ -1,0 +1,1909 @@
+// The harness of the h2spec twin (A6) and of fragmentation invariance (A7): a scripted
+// h2spec client writing frames into a Server engine, a minimal handler that answers every
+// finished request, and checks that read the server's output the way h2spec's verifiers
+// (spec/verifier.go at af83a65f) read the socket.
+/// The response body the handler writes; h2spec's flow-control cases need at least 5 bytes.
+const BODY_LEN: u64 = 18
+
+fn body() -> Bytes {
+    b"twin response body"
+}
+
+pub type Twin {
+    enc: hpack.Encoder,
+    c: engine.Connection,
+    out: Bytes,
+    sent: Bytes,
+    trace: String,
+    cursor: u64,
+    dead: bool,
+    status: hpack.Fields,
+    bodies: List[(u32, u64)],
+    run: bool,
+    run_stream: u32,
+    run_len: u64,
+    run_hash: u64
+}
+
+pub fn twin() -> Twin {
+    let mut c = result.unwrap(engine.new(Server, h2.limits()))
+    let mut out: Bytes = list.new()
+    engine.start(mut c, mut out)
+    Twin(enc: result.unwrap(hpack.encoder(4096)), c: take c, out: take out, sent: list.new(),
+        trace: string.from(""), cursor: 0, dead: false, status: text_fields(b":status: 200\n"),
+        bodies: list.new(), run: false, run_stream: 0, run_len: 0, run_hash: 0)
+}
+
+// ---------------------------------------------------------------------------------------
+// Feeding the server.
+/// Feeds b to the server until it needs more input or fails, answering events.
+pub fn feed(mut t: Twin, b: Bytes) {
+    if t.dead {
+        return
+    }
+    let mut at: u64 = 0
+    loop {
+        match engine.receive(mut t.c, b, mut at, mut t.out) {
+            Ok(NeedMore) => return,
+            Ok(ev) => on_event(mut t, b, ev),
+            Error(e) => {
+                flush_run(mut t)
+                string.push(mut t.trace, "conn-error ")
+                string.push_u64(mut t.trace, int.widen(h2.code_wire(e.code)))
+                string.push(mut t.trace, "\n")
+                t.dead = true
+                return
+            },
+        }
+    }
+}
+
+/// Sends client bytes: recorded for A7 and fed at once, as h2spec writes to the socket.
+pub fn send(mut t: Twin, b: Bytes) {
+    list.append(mut t.sent, b)
+    feed(mut t, b)
+}
+
+fn mix(h: u64, b: Bytes, lo: u64, hi: u64) -> u64 {
+    let mut x = h
+    for i in lo .. hi {
+        let v: u64 = int.widen(b[i])
+        x = (x * 31 + v + 1) % 1000000007
+    }
+    x
+}
+
+/// Ends the current run of Data events: one trace line for the run, and the bytes
+/// consumed, so the credit the engine returns does not depend on how input was split.
+fn flush_run(mut t: Twin) {
+    if !t.run {
+        return
+    }
+    t.run = false
+    string.push(mut t.trace, "data ")
+    string.push_u64(mut t.trace, int.widen(t.run_stream))
+    string.push(mut t.trace, " ")
+    string.push_u64(mut t.trace, t.run_len)
+    string.push(mut t.trace, " ")
+    string.push_u64(mut t.trace, t.run_hash)
+    string.push(mut t.trace, "\n")
+    engine.consumed(mut t.c, t.run_stream, t.run_len, mut t.out)
+}
+
+fn line(mut t: Twin, what: String, n: u64) {
+    flush_run(mut t)
+    string.push(mut t.trace, what)
+    string.push(mut t.trace, " ")
+    string.push_u64(mut t.trace, n)
+    string.push(mut t.trace, "\n")
+}
+
+fn on_event(mut t: Twin, b: Bytes, ev: engine.Event) {
+    match ev {
+        Data(stream, lo, hi, end_stream) => {
+            if t.run && t.run_stream != stream {
+                flush_run(mut t)
+            }
+            if !t.run {
+                t.run = true
+                t.run_stream = stream
+                t.run_len = 0
+                t.run_hash = 0
+            }
+            t.run_len += hi - lo
+            t.run_hash = mix(t.run_hash, b, lo, hi)
+            if end_stream {
+                flush_run(mut t)
+                line(mut t, "end", int.widen(stream))
+                respond(mut t, stream)
+            }
+        },
+        Head(stream, end_stream) => {
+            let size = hpack.size(engine.fields(t.c))
+            line(mut t, "head", int.widen(stream))
+            line(mut t, "head-size", size)
+            if end_stream {
+                line(mut t, "end", int.widen(stream))
+                respond(mut t, stream)
+            }
+        },
+        Trailers(stream) => {
+            line(mut t, "trailers", int.widen(stream))
+            respond(mut t, stream)
+        },
+        Informational(stream) => line(mut t, "informational", int.widen(stream)),
+        Writable(stream) => {
+            line(mut t, "writable", int.widen(stream))
+            pump_all(mut t, stream)
+        },
+        PeerReset(stream, code) => line(mut t, "peer-reset", (int.widen(stream) : u64) * 65536 +
+            int.widen(h2.code_wire(code))),
+        StreamError(stream, code, ..) => line(mut t, "stream-error", (int.widen(stream) : u64) *
+            65536 + int.widen(h2.code_wire(code))),
+        Pong(_) => line(mut t, "pong", 0),
+        GoAway(last_stream, ..) => line(mut t, "goaway", int.widen(last_stream)),
+        Unprocessed(stream) => line(mut t, "unprocessed", int.widen(stream)),
+        PeerSettings => line(mut t, "peer-settings", 0),
+        SettingsAcked => line(mut t, "settings-acked", 0),
+        Ignored => line(mut t, "ignored", 0),
+        NeedMore => {},
+    }
+}
+
+/// The handler: a 200 head, then the body as far as the send windows allow.
+fn respond(mut t: Twin, stream: u32) {
+    match engine.send_headers(mut t.c, stream, t.status, false, mut t.out) {
+        Ok(()) => {
+            list.push(mut t.bodies, (stream, 0))
+            pump_all(mut t, stream)
+        },
+        Error(_) => line(mut t, "respond-refused", int.widen(stream)),
+    }
+}
+
+/// Continues the bodies of stream, or of every stream for 0.
+fn pump_all(mut t: Twin, stream: u32) {
+    let mut i: u64 = 0
+    while i < list.len(t.bodies) {
+        let (s, done) = t.bodies[i]
+        if stream != 0 && s != stream {
+            i += 1
+            continue
+        }
+        match engine.send_data(mut t.c, s, body(), done, BODY_LEN, true, 1048576, mut t.out) {
+            Ok(n) => {
+                if done + n == BODY_LEN {
+                    list.remove(mut t.bodies, i)
+                    continue
+                }
+                t.bodies[i] = (s, done + n)
+            },
+            Error(_) => {
+                list.remove(mut t.bodies, i)
+                continue
+            },
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The client: h2spec's Conn writers (spec/connection.go), byte for byte.
+pub fn raw(mut b: Bytes, kind: u8, flags: u8, stream: u32, payload: Bytes) {
+    frame.write_header(frame.Header(length: int.narrow(list.len(payload)), kind, flags, stream),
+        mut b)
+    list.append(mut b, payload)
+}
+
+pub fn send_frame(mut t: Twin, kind: u8, flags: u8, stream: u32, payload: Bytes) {
+    let mut b: Bytes = list.new()
+    raw(mut b, kind, flags, stream, payload)
+    send(mut t, b)
+}
+
+/// h2spec's CommonHeaders for a cleartext target 127.0.0.1:8080, path "/", as
+/// "name: value" lines, with :method set to method.
+pub fn common(method: String) -> String {
+    let mut s = string.from(":method: ")
+    string.push(mut s, method)
+    string.push(mut s, "\n:scheme: http\n:path: /\n:authority: 127.0.0.1:8080\n")
+    take s
+}
+
+/// h2spec's DummyHeaders(c, n) with the default max-header-length 4000.
+pub fn dummies(n: u64) -> String {
+    let mut s = string.from("")
+    for i in 0u64 .. n {
+        string.push(mut s, "x-dummy")
+        string.push_u64(mut s, i)
+        string.push(mut s, ": ")
+        for _ in 0u64 .. 4000 {
+            string.push(mut s, "x")
+        }
+        string.push(mut s, "\n")
+    }
+    take s
+}
+
+/// conn.EncodeHeaders: the client encoder's block for the lines of text.
+pub fn encode(mut t: Twin, text: String) -> Bytes {
+    let f = text_fields(string.as_bytes(text))
+    let mut b: Bytes = list.new()
+    hpack.encode(mut t.enc, f, mut b)
+    take b
+}
+
+fn flag(on: bool, bit: u8) -> u8 {
+    if on {
+        bit
+    } else {
+        0
+    }
+}
+
+/// WriteHeaders with no padding and no priority.
+pub fn headers_block(mut t: Twin, stream: u32, block: Bytes, end_stream: bool, end_headers: bool) {
+    let flags = flag(end_stream, frame.END_STREAM) | flag(end_headers, frame.END_HEADERS)
+    send_frame(mut t, frame.HEADERS, flags, stream, block)
+}
+
+pub fn headers(mut t: Twin, stream: u32, text: String, end_stream: bool, end_headers: bool) {
+    let block = encode(mut t, text)
+    headers_block(mut t, stream, block, end_stream, end_headers)
+}
+
+/// WriteHeaders with PadLength pad (zero padding).
+pub fn headers_padded(mut t: Twin, stream: u32, text: String, pad: u8) {
+    let block = encode(mut t, text)
+    let mut p: Bytes = list.new()
+    list.push(mut p, pad)
+    list.append(mut p, block)
+    for _ in 0u8 .. pad {
+        list.push(mut p, 0)
+    }
+    send_frame(mut t, frame.HEADERS, frame.END_STREAM | frame.END_HEADERS | frame.PADDED, stream, p)
+}
+
+fn priority_fields(mut p: Bytes, dependency: u32, exclusive: bool, weight: u8) {
+    let e: u32 = if exclusive {
+        0x80000000
+    } else {
+        0
+    }
+    list.put_word_be(mut p, dependency | e)
+    list.push(mut p, weight)
+}
+
+/// WriteHeaders with a PriorityParam.
+pub fn headers_priority(mut t: Twin, stream: u32, text: String, dependency: u32, exclusive: bool,
+    weight: u8) {
+    let block = encode(mut t, text)
+    let mut p: Bytes = list.new()
+    priority_fields(mut p, dependency, exclusive, weight)
+    list.append(mut p, block)
+    send_frame(mut t, frame.HEADERS, frame.END_STREAM | frame.END_HEADERS | frame.PRIORITY_FLAG,
+        stream, p)
+}
+
+pub fn continuation(mut t: Twin, stream: u32, end_headers: bool, block: Bytes) {
+    send_frame(mut t, frame.CONTINUATION, flag(end_headers, frame.END_HEADERS), stream, block)
+}
+
+pub fn data(mut t: Twin, stream: u32, end_stream: bool, payload: Bytes) {
+    send_frame(mut t, frame.DATA, flag(end_stream, frame.END_STREAM), stream, payload)
+}
+
+pub fn data_padded(mut t: Twin, stream: u32, end_stream: bool, payload: Bytes, pad: Bytes) {
+    let mut p: Bytes = list.new()
+    list.push(mut p, int.narrow(list.len(pad)))
+    list.append(mut p, payload)
+    list.append(mut p, pad)
+    send_frame(mut t, frame.DATA, flag(end_stream, frame.END_STREAM) | frame.PADDED, stream, p)
+}
+
+pub fn priority(mut t: Twin, stream: u32, dependency: u32, exclusive: bool, weight: u8) {
+    let mut p: Bytes = list.new()
+    priority_fields(mut p, dependency, exclusive, weight)
+    send_frame(mut t, frame.PRIORITY, 0, stream, p)
+}
+
+pub fn rst(mut t: Twin, stream: u32, code: u32) {
+    let mut b: Bytes = list.new()
+    frame.write_rst_stream(stream, code, mut b)
+    send(mut t, b)
+}
+
+/// s with one more (id, value) pair.
+pub fn with_setting(take s: List[(u16, u32)], id: u16, value: u32) -> List[(u16, u32)] {
+    let mut r = take s
+    list.push(mut r, (id, value))
+    take r
+}
+
+pub fn settings(mut t: Twin, s: List[(u16, u32)]) {
+    let mut b: Bytes = list.new()
+    frame.write_settings(s, mut b)
+    send(mut t, b)
+}
+
+pub fn ping(mut t: Twin, ack: bool, ping_data: Inline[u8, 8]) {
+    let mut b: Bytes = list.new()
+    frame.write_ping(ack, ping_data, mut b)
+    send(mut t, b)
+}
+
+pub fn goaway(mut t: Twin, last: u32, code: u32, debug: Bytes) {
+    let mut b: Bytes = list.new()
+    frame.write_goaway(last, code, debug, mut b)
+    send(mut t, b)
+}
+
+pub fn window_update(mut t: Twin, stream: u32, increment: u32) {
+    let mut b: Bytes = list.new()
+    frame.write_header(frame.Header(length: 4, kind: frame.WINDOW_UPDATE, flags: 0, stream), mut b)
+    list.put_word_be(mut b, increment)
+    send(mut t, b)
+}
+
+/// The client half of conn.Handshake (spec/connection.go handshakeAsClient): preface,
+/// SETTINGS with INITIAL_WINDOW_SIZE 65535, and the ACK of the server's SETTINGS. h2spec
+/// reads every frame up to both SETTINGS, so its checks start after them.
+pub fn handshake(mut t: Twin) {
+    send(mut t, string.as_bytes(frame.PREFACE))
+    settings(mut t, with_setting(list.new(), frame.SETTINGS_INITIAL_WINDOW_SIZE, 65535))
+    let mut b: Bytes = list.new()
+    frame.write_settings_ack(mut b)
+    send(mut t, b)
+    t.cursor = list.len(t.out)
+}
+
+pub fn zeros() -> Inline[u8, 8] {
+    [0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// "h2spec" padded with zero bytes, as h2spec's [8]byte literals are.
+pub fn h2spec_bytes() -> Inline[u8, 8] {
+    [0x68, 0x32, 0x73, 0x70, 0x65, 0x63, 0, 0]
+}
+
+// ---------------------------------------------------------------------------------------
+// Checks: h2spec's verifiers over the server's frames from the cursor on.
+pub const NO_ERROR: u32 = 0x1
+
+pub const PROTOCOL: u32 = 0x2
+
+pub const FLOW_CONTROL: u32 = 0x8
+
+pub const STREAM_CLOSED: u32 = 0x20
+
+pub const FRAME_SIZE: u32 = 0x40
+
+pub const REFUSED_STREAM: u32 = 0x80
+
+pub const COMPRESSION: u32 = 0x200
+
+fn listed(mask: u32, code: u32) -> bool {
+    code < 32 && (mask >> code) & 1 == 1
+}
+
+/// The frame at the cursor and its payload offset, the cursor moved past it.
+fn next_frame(mut t: Twin) -> Option[(frame.Header, u64)] {
+    if t.cursor + 9 > list.len(t.out) {
+        return None
+    }
+    let h = frame.read_header(t.out, t.cursor)
+    let at = t.cursor + 9
+    t.cursor = at + int.widen(h.length)
+    Some((h, at))
+}
+
+/// conn.WaitEventByType: the next frame of kind.
+fn next_of(mut t: Twin, kind: u8) -> Option[(frame.Header, u64)] {
+    while let Some((h, at)) = next_frame(mut t) {
+        if h.kind == kind {
+            return Some((h, at))
+        }
+    }
+    None
+}
+
+fn word(t: Twin, at: u64) -> u32 {
+    list.word_be(t.out, at)
+}
+
+/// VerifyConnectionError, made exact: a GOAWAY with a listed code, and the engine dead.
+/// (h2spec itself also passes on a bare close; the twin holds the engine to the code.)
+pub fn conn_error(mut t: Twin, codes: u32) -> Result[(), String] {
+    while let Some((h, at)) = next_frame(mut t) {
+        if h.kind == frame.GOAWAY && listed(codes, word(t, at + 4)) {
+            if !t.dead {
+                return Error(string.from("GOAWAY written but the connection lives"))
+            }
+            return Ok(())
+        }
+    }
+    Error(string.from("no GOAWAY with a listed code"))
+}
+
+/// VerifyStreamError: RST_STREAM or GOAWAY with a listed code, or the connection closed
+/// (h2spec passes on close whatever GOAWAY preceded it).
+pub fn stream_error(mut t: Twin, codes: u32) -> Result[(), String] {
+    while let Some((h, at)) = next_frame(mut t) {
+        if h.kind == frame.RST_STREAM && listed(codes, word(t, at)) {
+            return Ok(())
+        }
+        if h.kind == frame.GOAWAY && listed(codes, word(t, at + 4)) {
+            return Ok(())
+        }
+    }
+    if t.dead {
+        return Ok(())
+    }
+    Error(string.from("no RST_STREAM or GOAWAY with a listed code, and no close"))
+}
+
+/// VerifyConnectionClose: the engine failed the connection (L8 then closes it).
+pub fn closed(t: Twin) -> Result[(), String] {
+    if t.dead {
+        Ok(())
+    } else {
+        Error(string.from("connection not failed"))
+    }
+}
+
+/// VerifyHeadersFrame: the next HEADERS frame is on stream.
+pub fn headers_on(mut t: Twin, stream: u32) -> Result[(), String] {
+    match next_of(mut t, frame.HEADERS) {
+        Some((h, _)) => if h.stream == stream {
+            Ok(())
+        } else {
+            Error(string.from("HEADERS on another stream"))
+        },
+        None => Error(string.from("no HEADERS frame")),
+    }
+}
+
+/// VerifySettingsFrameWithAck: the next SETTINGS frame is an ACK.
+pub fn settings_ack(mut t: Twin) -> Result[(), String] {
+    match next_of(mut t, frame.SETTINGS) {
+        Some((h, _)) => if h.flags & frame.ACK != 0 {
+            Ok(())
+        } else {
+            Error(string.from("SETTINGS without ACK"))
+        },
+        None => Error(string.from("no SETTINGS frame")),
+    }
+}
+
+fn is_ping_ack(t: Twin, h: frame.Header, at: u64, ping_data: Inline[u8, 8]) -> bool {
+    if h.kind != frame.PING || h.flags & frame.ACK == 0 || h.length != 8 {
+        return false
+    }
+    for i in 0u64 .. 8 {
+        if t.out[at + i] != ping_data[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// VerifyPingFrameWithAck: the next PING frame is an ACK carrying ping_data.
+pub fn ping_ack(mut t: Twin, ping_data: Inline[u8, 8]) -> Result[(), String] {
+    match next_of(mut t, frame.PING) {
+        Some((h, at)) => if is_ping_ack(t, h, at, ping_data) {
+            Ok(())
+        } else {
+            Error(string.from("PING is not the ACK of ours"))
+        },
+        None => Error(string.from("no PING frame")),
+    }
+}
+
+/// VerifyPingFrameOrConnectionClose.
+pub fn ping_or_closed(mut t: Twin, ping_data: Inline[u8, 8]) -> Result[(), String] {
+    while let Some((h, at)) = next_frame(mut t) {
+        if is_ping_ack(t, h, at, ping_data) {
+            return Ok(())
+        }
+    }
+    if t.dead {
+        return Ok(())
+    }
+    Error(string.from("neither the PING ACK nor a close"))
+}
+
+/// VerifyEventType for a frame type.
+pub fn frame_of(mut t: Twin, kind: u8) -> Result[(), String] {
+    match next_of(mut t, kind) {
+        Some(_) => Ok(()),
+        None => Error(string.from("no frame of the type")),
+    }
+}
+
+/// VerifyStreamClose: END_STREAM on DATA or HEADERS, or RST_STREAM(NO_ERROR).
+pub fn stream_closed(mut t: Twin) -> Result[(), String] {
+    while let Some((h, at)) = next_frame(mut t) {
+        let ends = (h.kind == frame.DATA || h.kind == frame.HEADERS) && h.flags &
+            frame.END_STREAM != 0
+        if ends || (h.kind == frame.RST_STREAM && word(t, at) == 0) {
+            return Ok(())
+        }
+    }
+    Error(string.from("stream not closed"))
+}
+
+/// The next DATA frame carries n bytes (6.5.3/1, 6.9.1/1, 6.9.2/1-2).
+pub fn data_length(mut t: Twin, n: u32) -> Result[(), String] {
+    match next_of(mut t, frame.DATA) {
+        Some((h, _)) => if h.length == n {
+            Ok(())
+        } else {
+            Error(string.from("DATA of another length"))
+        },
+        None => Error(string.from("no DATA frame")),
+    }
+}
+
+/// The first frame is a non-ACK SETTINGS (generic/1, http2/3.5/1).
+pub fn server_settings(mut t: Twin) -> Result[(), String] {
+    match next_frame(mut t) {
+        Some((h, _)) => if h.kind == frame.SETTINGS && h.flags & frame.ACK == 0 {
+            Ok(())
+        } else {
+            Error(string.from("first frame is not SETTINGS"))
+        },
+        None => Error(string.from("no frame")),
+    }
+}
+
+/// WaitEventByType(GOAWAY) with code (6.9.1/2; 5.4.1/2 names PROTOCOL_ERROR).
+pub fn goaway_code(mut t: Twin, code: u32) -> Result[(), String] {
+    match next_of(mut t, frame.GOAWAY) {
+        Some((_, at)) => if word(t, at + 4) == code {
+            Ok(())
+        } else {
+            Error(string.from("GOAWAY with another code"))
+        },
+        None => Error(string.from("no GOAWAY")),
+    }
+}
+
+/// WaitEventByType(RST_STREAM) on stream with code (6.9.1/3).
+pub fn rst_code(mut t: Twin, stream: u32, code: u32) -> Result[(), String] {
+    match next_of(mut t, frame.RST_STREAM) {
+        Some((h, at)) => if h.stream == stream && word(t, at) == code {
+            Ok(())
+        } else {
+            Error(string.from("RST_STREAM on another stream or with another code"))
+        },
+        None => Error(string.from("no RST_STREAM")),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Running rows.
+pub type Mode: key = Live | Splits | Collect
+
+/// Rows run, and with Collect each row's client bytes.
+pub type Runs {
+    count: u64,
+    corpus: List[Bytes]
+}
+
+/// Runs one twin row. Live: the row's own checks. Splits (A7): the row's client bytes are
+/// fed again whole, split at every position (around every frame boundary for inputs over
+/// 2 KiB), and one byte at a time; each run's trace and output must equal the live run's.
+pub fn row(mode: Mode, id: String, run_body: scoped fn(mut Twin) -> Result[(), String],
+    mut runs: Runs) -> Result[(), String] {
+    runs.count += 1
+    let mut t = twin()
+    if let Error(e) = run_body(mut t) {
+        return fail(id, e)
+    }
+    if mode == Live {
+        return Ok(())
+    }
+    if mode == Collect {
+        let mut b: Bytes = list.new()
+        list.append(mut b, t.sent)
+        list.push(mut runs.corpus, take b)
+        return Ok(())
+    }
+    flush_run(mut t)
+    let n = list.len(t.sent)
+    let mut whole = twin()
+    feed(mut whole, t.sent)
+    same(id, t, mut whole, "fed whole")?
+    let mut bytewise = twin()
+    for i in 0u64 .. n {
+        feed(mut bytewise, list.slice(t.sent, i, i + 1))
+    }
+    same(id, t, mut bytewise, "fed one byte at a time")?
+    let cuts = cut_points(t.sent)
+    for p in cuts {
+        let mut r = twin()
+        feed(mut r, list.slice(t.sent, 0, p))
+        feed(mut r, list.slice(t.sent, p, n))
+        same(id, t, mut r, "split once")?
+    }
+    Ok(())
+}
+
+fn same(id: String, live: Twin, mut r: Twin, how: String) -> Result[(), String] {
+    flush_run(mut r)
+    if r.trace != live.trace {
+        let mut why = string.from(how)
+        string.push(mut why, ": events differ\nlive:\n")
+        string.push(mut why, live.trace)
+        string.push(mut why, "replay:\n")
+        string.push(mut why, r.trace)
+        return fail(id, why)
+    }
+    if r.out != live.out {
+        let mut why = string.from(how)
+        string.push(mut why, ": output bytes differ")
+        return fail(id, why)
+    }
+    Ok(())
+}
+
+/// Every position for inputs up to 2048 bytes; otherwise the positions within 12 bytes of
+/// a frame boundary of the client input.
+fn cut_points(input: Bytes) -> List[u64] {
+    let n = list.len(input)
+    let mut cuts: List[u64] = list.new()
+    if n <= 2048 {
+        for p in 1u64 .. n {
+            list.push(mut cuts, p)
+        }
+        return take cuts
+    }
+    let mut marks: List[u64] = list.new()
+    let p = string.as_bytes(frame.PREFACE)
+    let mut at: u64 = 0
+    if n >= 24 && list.slice(input, 0, 24) == p {
+        at = 24
+    }
+    list.push(mut marks, at)
+    while at + 9 <= n {
+        let h = frame.read_header(input, at)
+        list.push(mut marks, at + 9)
+        at = at + 9 + int.widen(h.length)
+        list.push(mut marks, at)
+    }
+    for m in marks {
+        let lo = if m > 12 {
+            m - 12
+        } else {
+            1
+        }
+        let hi = if m + 12 < n {
+            m + 12
+        } else {
+            n - 1
+        }
+        for q in lo .. hi + 1 {
+            if q > 0 && q < n && (list.len(cuts) == 0 || cuts[list.len(cuts) - 1] < q) {
+                list.push(mut cuts, q)
+            }
+        }
+    }
+    take cuts
+}
+
+// -----------------------------------------------------------------------------------------
+// The 147 rows.
+// A6: the h2spec twin. Every one of h2spec's 147 cases at af83a65f (generic 44, http2 95,
+// hpack 8), replayed byte for byte against a Server engine. Each row is the case's Run body
+// from /tmp/ref-h2spec (generic/, http2/, hpack/), and its check is that case's verifier.
+// Rows are named group/section/number in h2spec's own numbering.
+const IWS: u16 = 0x4
+
+fn get(mut t: Twin, stream: u32) {
+    headers(mut t, stream, common("GET"), true, true)
+}
+
+fn post(mut t: Twin, stream: u32) {
+    headers(mut t, stream, common("POST"), false, true)
+}
+
+fn with(base: String, extra: String) -> String {
+    let mut s = string.from(base)
+    string.push(mut s, extra)
+    take s
+}
+
+fn joined(a: Bytes, b: Bytes) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, a)
+    list.append(mut out, b)
+    take out
+}
+
+fn xs(n: u64) -> Bytes {
+    let mut b: Bytes = list.new()
+    list.fill(mut b, n, 0x78)
+    take b
+}
+
+fn dummy_block(mut t: Twin) -> Bytes {
+    encode(mut t, dummies(1))
+}
+
+/// h2spec's [8]byte{'i','n','v','a','l','i','d'}.
+fn invalid_bytes() -> Inline[u8, 8] {
+    [0x69, 0x6e, 0x76, 0x61, 0x6c, 0x69, 0x64, 0]
+}
+
+/// A GET whose block ends with rep (generic/5, hpack/).
+fn get_then(mut t: Twin, rep: Bytes) {
+    let block = encode(mut t, common("GET"))
+    headers_block(mut t, 1, joined(block, rep), true, true)
+}
+
+/// A GET whose block starts with rep (generic/5/15, hpack/6.3/1).
+fn get_after(mut t: Twin, rep: Bytes) {
+    let block = encode(mut t, common("GET"))
+    headers_block(mut t, 1, joined(rep, block), true, true)
+}
+
+// ---------------------------------------------------------------------------------------
+// generic
+fn g1_1(mut t: Twin) -> Result[(), String] {
+    send(mut t, string.as_bytes(frame.PREFACE))
+    settings(mut t, with_setting(list.new(), IWS, 65535))
+    server_settings(mut t)
+}
+
+fn g2_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    priority(mut t, 1, 0, false, 255)
+    ping(mut t, false, zeros())
+    ping_ack(mut t, zeros())
+}
+
+fn g2_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    settings(mut t, with_setting(list.new(), IWS, 0))
+    get(mut t, 1)
+    window_update(mut t, 1, 1)
+    frame_of(mut t, frame.DATA)
+}
+
+fn g2_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    settings(mut t, with_setting(list.new(), IWS, 0))
+    get(mut t, 1)
+    priority(mut t, 1, 0, false, 255)
+    window_update(mut t, 1, 1)
+    frame_of(mut t, frame.DATA)
+}
+
+fn g2_4(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get(mut t, 1)
+    rst(mut t, 1, 0x8)
+    ping(mut t, false, zeros())
+    ping_or_closed(mut t, zeros())
+}
+
+fn g2_5(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get(mut t, 1)
+    stream_closed(mut t)?
+    priority(mut t, 1, 0, false, 255)
+    ping(mut t, false, zeros())
+    ping_ack(mut t, zeros())
+}
+
+fn g3_10_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    let block = encode(mut t, common("GET"))
+    let n = list.len(block)
+    headers_block(mut t, 1, list.slice(block, 0, 5), true, false)
+    continuation(mut t, 1, true, list.slice(block, 5, n))
+    headers_on(mut t, 1)
+}
+
+fn g3_10_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    let block = encode(mut t, common("GET"))
+    let n = list.len(block)
+    headers_block(mut t, 1, list.slice(block, 0, 5), true, false)
+    continuation(mut t, 1, false, list.slice(block, 5, 10))
+    continuation(mut t, 1, true, list.slice(block, 10, n))
+    headers_on(mut t, 1)
+}
+
+fn g3_1_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    post(mut t, 1)
+    data(mut t, 1, true, b"test")
+    headers_on(mut t, 1)
+}
+
+fn g3_1_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    post(mut t, 1)
+    data(mut t, 1, false, b"test")
+    data(mut t, 1, true, b"test")
+    headers_on(mut t, 1)
+}
+
+fn g3_1_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    post(mut t, 1)
+    data_padded(mut t, 1, true, b"test", b"\x00\x00\x00\x00\x00")
+    headers_on(mut t, 1)
+}
+
+fn g3_2_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get(mut t, 1)
+    headers_on(mut t, 1)
+}
+
+fn g3_2_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers_padded(mut t, 1, common("GET"), 8)
+    headers_on(mut t, 1)
+}
+
+fn g3_2_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers_priority(mut t, 1, common("GET"), 0, false, 255)
+    headers_on(mut t, 1)
+}
+
+fn priority_then_get(mut t: Twin, stream: u32, dependency: u32, exclusive: bool, weight: u8) ->
+    Result[(), String] {
+    handshake(mut t)
+    priority(mut t, stream, dependency, exclusive, weight)
+    get(mut t, 1)
+    headers_on(mut t, 1)
+}
+
+fn g3_3_1(mut t: Twin) -> Result[(), String] {
+    priority_then_get(mut t, 1, 0, false, 0)
+}
+
+fn g3_3_2(mut t: Twin) -> Result[(), String] {
+    priority_then_get(mut t, 1, 0, false, 255)
+}
+
+fn g3_3_3(mut t: Twin) -> Result[(), String] {
+    priority_then_get(mut t, 3, 1, false, 0)
+}
+
+fn g3_3_4(mut t: Twin) -> Result[(), String] {
+    priority_then_get(mut t, 1, 0, true, 0)
+}
+
+fn g3_3_5(mut t: Twin) -> Result[(), String] {
+    priority_then_get(mut t, 3, 0, false, 255)
+}
+
+fn g3_4_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("GET"), false, true)
+    rst(mut t, 1, 0x8)
+    ping(mut t, false, zeros())
+    ping_or_closed(mut t, zeros())
+}
+
+fn g3_5_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    settings(mut t, with_setting(with_setting(with_setting(with_setting(with_setting(with_setting(
+        list.new(), 0x1, 4096), 0x2, 1), 0x3, 100), 0x4, 65535), 0x5, 16384), 0x6, 100))
+    settings_ack(mut t)
+}
+
+fn g3_7_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    ping(mut t, false, h2spec_bytes())
+    ping_ack(mut t, h2spec_bytes())
+}
+
+fn g3_8_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    goaway(mut t, 0, 0x0, b"h2spec")
+    ping(mut t, false, h2spec_bytes())
+    ping_or_closed(mut t, h2spec_bytes())
+}
+
+fn g3_9_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    window_update(mut t, 0, 1)
+    ping(mut t, false, zeros())
+    ping_ack(mut t, zeros())
+}
+
+fn g3_9_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get(mut t, 1)
+    window_update(mut t, 1, 1)
+    headers_on(mut t, 1)
+}
+
+fn g4_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get(mut t, 1)
+    headers_on(mut t, 1)
+}
+
+fn g4_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("HEAD"), true, true)
+    headers_on(mut t, 1)
+}
+
+fn g4_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    post(mut t, 1)
+    data(mut t, 1, true, b"test")
+    headers_on(mut t, 1)
+}
+
+fn g4_4(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, with(common("POST"), "trailer: x-test\n"), false, true)
+    data(mut t, 1, false, b"test")
+    headers(mut t, 1, string.from("x-test: ok\n"), true, true)
+    headers_on(mut t, 1)
+}
+
+fn hpack_ok(mut t: Twin, rep: Bytes) -> Result[(), String] {
+    handshake(mut t)
+    get_then(mut t, rep)
+    headers_on(mut t, 1)
+}
+
+fn g5_1(mut t: Twin) -> Result[(), String] {
+    hpack_ok(mut t, b"\xba")
+}
+
+fn g5_2(mut t: Twin) -> Result[(), String] {
+    hpack_ok(mut t, b"\x40\x87\xb5\x05\xb1\x61\xcc\x5a\x93\x84\x9c\x48\xac\xa4")
+}
+
+fn g5_3(mut t: Twin) -> Result[(), String] {
+    hpack_ok(mut t, b"\x40\x0auser-agent\x06h2spec")
+}
+
+fn g5_4(mut t: Twin) -> Result[(), String] {
+    hpack_ok(mut t, b"\x40\x06x-test\x06h2spec")
+}
+
+fn g5_5(mut t: Twin) -> Result[(), String] {
+    hpack_ok(mut t, b"\x40\x85\xf2\xb2\x4a\x84\xff\x84\x9c\x48\xac\xa4")
+}
+
+fn g5_6(mut t: Twin) -> Result[(), String] {
+    hpack_ok(mut t, b"\x00\x0auser-agent\x06h2spec")
+}
+
+fn g5_7(mut t: Twin) -> Result[(), String] {
+    hpack_ok(mut t, b"\x00\x87\xb5\x05\xb1\x61\xcc\x5a\x93\x84\x9c\x48\xac\xa4")
+}
+
+fn g5_8(mut t: Twin) -> Result[(), String] {
+    hpack_ok(mut t, b"\x00\x06x-test\x06h2spec")
+}
+
+fn g5_9(mut t: Twin) -> Result[(), String] {
+    hpack_ok(mut t, b"\x00\x85\xf2\xb2\x4a\x84\xff\x84\x9c\x48\xac\xa4")
+}
+
+fn g5_10(mut t: Twin) -> Result[(), String] {
+    hpack_ok(mut t, b"\x10\x0auser-agent\x06h2spec")
+}
+
+fn g5_11(mut t: Twin) -> Result[(), String] {
+    hpack_ok(mut t, b"\x10\x87\xb5\x05\xb1\x61\xcc\x5a\x93\x84\x9c\x48\xac\xa4")
+}
+
+fn g5_12(mut t: Twin) -> Result[(), String] {
+    hpack_ok(mut t, b"\x10\x85\xf2\xb2\x4a\x84\xff\x84\x9c\x48\xac\xa4")
+}
+
+fn g5_13(mut t: Twin) -> Result[(), String] {
+    hpack_ok(mut t, b"\x10\x85\xf2\xb2\x4a\x84\xff\x84\x9c\x48\xac\xa4")
+}
+
+fn g5_14(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    hpack.limit(mut t.enc, 128)
+    get(mut t, 1)
+    headers_on(mut t, 1)
+}
+
+fn g5_15(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get_after(mut t, b"\x3f\x61\x3f\xe1\x1f")
+    headers_on(mut t, 1)
+}
+
+// ---------------------------------------------------------------------------------------
+// http2
+fn h3_5_1(mut t: Twin) -> Result[(), String] {
+    send(mut t, string.as_bytes(frame.PREFACE))
+    settings(mut t, with_setting(list.new(), IWS, 65535))
+    server_settings(mut t)
+}
+
+fn h3_5_2(mut t: Twin) -> Result[(), String] {
+    send(mut t, b"INVALID CONNECTION PREFACE\r\n\r\n")
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h4_1_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    send(mut t, b"\x00\x00\x08\x16\x00\x00\x00\x00\x00")
+    send(mut t, b"\x00\x00\x00\x00\x00\x00\x00\x00")
+    ping(mut t, false, zeros())
+    ping_ack(mut t, zeros())
+}
+
+fn h4_1_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    send(mut t, b"\x00\x00\x08\x06\x16\x00\x00\x00\x00")
+    send(mut t, b"\x00\x00\x00\x00\x00\x00\x00\x00")
+    frame_of(mut t, frame.PING)
+}
+
+fn h4_1_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    send(mut t, b"\x00\x00\x08\x06\x16\x80\x00\x00\x00")
+    send(mut t, b"\x00\x00\x00\x00\x00\x00\x00\x00")
+    frame_of(mut t, frame.PING)
+}
+
+fn h4_2_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    post(mut t, 1)
+    data(mut t, 1, true, xs(16384))
+    headers_on(mut t, 1)
+}
+
+fn h4_2_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    post(mut t, 1)
+    data(mut t, 1, true, xs(16385))
+    stream_error(mut t, FRAME_SIZE)
+}
+
+fn h4_2_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, with(common("GET"), dummies(5)), true, true)
+    conn_error(mut t, FRAME_SIZE)
+}
+
+fn h4_3_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    send(mut t, b"\x00\x00\x01\x01\x05\x00\x00\x00\x01\x40")
+    conn_error(mut t, COMPRESSION)
+}
+
+fn h4_3_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("GET"), false, false)
+    priority(mut t, 1, 0, false, 255)
+    let d = dummy_block(mut t)
+    continuation(mut t, 1, true, d)
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h4_3_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("GET"), false, false)
+    headers(mut t, 3, common("GET"), true, true)
+    let d = dummy_block(mut t)
+    continuation(mut t, 1, true, d)
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h5_1_1_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get(mut t, 2)
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h5_1_1_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get(mut t, 5)
+    get(mut t, 3)
+    conn_error(mut t, PROTOCOL)
+}
+
+/// The server's advertised SETTINGS_MAX_CONCURRENT_STREAMS (h2.limits()).
+const MAX_STREAMS: u32 = 100
+
+fn h5_1_2_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    settings(mut t, with_setting(list.new(), IWS, 0))
+    let block = encode(mut t, common("GET"))
+    let mut stream: u32 = 1
+    for _ in 0u32 .. MAX_STREAMS + 1 {
+        headers_block(mut t, stream, block, true, true)
+        stream += 2
+    }
+    stream_error(mut t, PROTOCOL | REFUSED_STREAM)
+}
+
+fn h5_1_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    data(mut t, 1, true, b"test")
+    stream_error(mut t, PROTOCOL | STREAM_CLOSED)
+}
+
+fn h5_1_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    rst(mut t, 1, 0x8)
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h5_1_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    window_update(mut t, 1, 100)
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h5_1_4(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    let block = encode(mut t, common("GET"))
+    continuation(mut t, 1, true, block)
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h5_1_5(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get(mut t, 1)
+    data(mut t, 1, true, b"test")
+    stream_error(mut t, STREAM_CLOSED)
+}
+
+fn h5_1_6(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get(mut t, 1)
+    get(mut t, 1)
+    stream_error(mut t, STREAM_CLOSED)
+}
+
+fn h5_1_7(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    let block = encode(mut t, common("GET"))
+    headers_block(mut t, 1, block, true, true)
+    continuation(mut t, 1, true, block)
+    stream_error(mut t, STREAM_CLOSED | PROTOCOL)
+}
+
+fn h5_1_8(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("GET"), false, true)
+    rst(mut t, 1, 0x8)
+    data(mut t, 1, true, b"test")
+    stream_error(mut t, STREAM_CLOSED)
+}
+
+fn h5_1_9(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("GET"), false, true)
+    rst(mut t, 1, 0x8)
+    get(mut t, 1)
+    stream_error(mut t, STREAM_CLOSED)
+}
+
+fn h5_1_10(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("GET"), false, true)
+    rst(mut t, 1, 0x8)
+    let d = dummy_block(mut t)
+    continuation(mut t, 1, true, d)
+    stream_error(mut t, STREAM_CLOSED | PROTOCOL)
+}
+
+fn h5_1_11(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get(mut t, 1)
+    stream_closed(mut t)?
+    data(mut t, 1, true, b"test")
+    stream_error(mut t, STREAM_CLOSED)
+}
+
+fn h5_1_12(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get(mut t, 1)
+    stream_closed(mut t)?
+    get(mut t, 1)
+    conn_error(mut t, STREAM_CLOSED)
+}
+
+fn h5_1_13(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get(mut t, 1)
+    stream_closed(mut t)?
+    let d = dummy_block(mut t)
+    continuation(mut t, 1, true, d)
+    conn_error(mut t, STREAM_CLOSED | PROTOCOL)
+}
+
+fn h5_3_1_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers_priority(mut t, 1, common("GET"), 1, false, 255)
+    stream_error(mut t, PROTOCOL)
+}
+
+fn h5_3_1_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    priority(mut t, 1, 1, false, 255)
+    stream_error(mut t, PROTOCOL)
+}
+
+fn h5_4_1_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    send(mut t, b"\x00\x00\x08\x06\x00\x00\x00\x00\x03")
+    send(mut t, b"\x00\x00\x00\x00\x00\x00\x00\x00")
+    closed(t)
+}
+
+fn h5_4_1_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    send(mut t, b"\x00\x00\x08\x06\x00\x00\x00\x00\x03")
+    send(mut t, b"\x00\x00\x00\x00\x00\x00\x00\x00")
+    goaway_code(mut t, 0x1)
+}
+
+fn h5_5_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    send(mut t, b"\x00\x00\x08\x16\x00\x00\x00\x00\x00")
+    send(mut t, b"\x00\x00\x00\x00\x00\x00\x00\x00")
+    ping(mut t, false, zeros())
+    ping_ack(mut t, zeros())
+}
+
+fn h5_5_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("GET"), true, false)
+    send(mut t, b"\x00\x00\x08\x16\x00\x00\x00\x00\x00")
+    send(mut t, b"\x00\x00\x00\x00\x00\x00\x00\x00")
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_10_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("GET"), true, false)
+    let d1 = dummy_block(mut t)
+    continuation(mut t, 1, false, d1)
+    let d2 = dummy_block(mut t)
+    continuation(mut t, 1, true, d2)
+    headers_on(mut t, 1)
+}
+
+fn h6_10_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("POST"), false, false)
+    let d = dummy_block(mut t)
+    continuation(mut t, 1, false, d)
+    data(mut t, 1, true, b"test")
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_10_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("GET"), true, false)
+    let d = dummy_block(mut t)
+    continuation(mut t, 0, true, d)
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_10_4(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get(mut t, 1)
+    let d = dummy_block(mut t)
+    continuation(mut t, 1, true, d)
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_10_5(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("GET"), true, false)
+    let d1 = dummy_block(mut t)
+    continuation(mut t, 1, true, d1)
+    let d2 = dummy_block(mut t)
+    continuation(mut t, 1, true, d2)
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_10_6(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("POST"), false, false)
+    data(mut t, 1, true, b"test")
+    let d1 = dummy_block(mut t)
+    continuation(mut t, 1, false, d1)
+    let d2 = dummy_block(mut t)
+    continuation(mut t, 0, true, d2)
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_1_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    data(mut t, 0, true, b"test")
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_1_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("POST"), true, true)
+    data(mut t, 1, true, b"test")
+    stream_error(mut t, STREAM_CLOSED)
+}
+
+fn h6_1_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, with(common("POST"), "content-length: 4\n"), false, true)
+    send(mut t, b"\x00\x00\x05\x00\x09\x00\x00\x00\x01")
+    send(mut t, b"\x06\x54\x65\x73\x74")
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_2_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("GET"), false, false)
+    priority(mut t, 1, 0, false, 255)
+    let d = dummy_block(mut t)
+    continuation(mut t, 1, true, d)
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_2_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("GET"), false, false)
+    headers(mut t, 3, common("GET"), true, true)
+    let d = dummy_block(mut t)
+    continuation(mut t, 1, true, d)
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_2_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get(mut t, 0)
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_2_4(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    let block = encode(mut t, common("GET"))
+    let n: u8 = int.narrow(list.len(block))
+    let mut fh: Bytes = b"\x00\x00\x00\x01\x0d\x00\x00\x00\x01"
+    fh[2] = n + 1
+    send(mut t, fh)
+    let mut pad: Bytes = list.new()
+    list.push(mut pad, n + 2)
+    send(mut t, pad)
+    send(mut t, block)
+    stream_error(mut t, PROTOCOL)
+}
+
+fn h6_3_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    priority(mut t, 0, 0, false, 255)
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_3_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get(mut t, 1)
+    send(mut t, b"\x00\x00\x04\x02\x00\x00\x00\x00\x01")
+    send(mut t, b"\x80\x00\x00\x01")
+    stream_error(mut t, FRAME_SIZE)
+}
+
+fn h6_4_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    rst(mut t, 0, 0x8)
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_4_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    rst(mut t, 1, 0x8)
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_4_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get(mut t, 1)
+    send(mut t, b"\x00\x00\x03\x03\x00\x00\x00\x00\x01")
+    send(mut t, b"\x00\x00\x00")
+    stream_error(mut t, FRAME_SIZE)
+}
+
+fn h6_5_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    send(mut t, b"\x00\x00\x01\x04\x01\x00\x00\x00\x00")
+    send(mut t, b"\x00")
+    conn_error(mut t, FRAME_SIZE)
+}
+
+fn h6_5_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    send(mut t, b"\x00\x00\x06\x04\x00\x00\x00\x00\x01")
+    send(mut t, b"\x00\x03\x00\x00\x00\x64")
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_5_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    send(mut t, b"\x00\x00\x03\x04\x00\x00\x00\x00\x00")
+    send(mut t, b"\x00\x03\x00")
+    stream_error(mut t, PROTOCOL | FRAME_SIZE)
+}
+
+fn h6_5_2_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    settings(mut t, with_setting(list.new(), 0x2, 2))
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_5_2_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    settings(mut t, with_setting(list.new(), IWS, 2147483648))
+    conn_error(mut t, FLOW_CONTROL)
+}
+
+fn h6_5_2_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    settings(mut t, with_setting(list.new(), 0x5, 16383))
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_5_2_4(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    settings(mut t, with_setting(list.new(), 0x5, 16777216))
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_5_2_5(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    settings(mut t, with_setting(list.new(), 0xff, 1))
+    ping(mut t, false, zeros())
+    ping_ack(mut t, zeros())
+}
+
+fn h6_5_3_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    settings(mut t, with_setting(with_setting(list.new(), IWS, 100), IWS, 1))
+    settings_ack(mut t)?
+    get(mut t, 1)
+    data_length(mut t, 1)
+}
+
+fn h6_5_3_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    settings(mut t, with_setting(list.new(), 0x2, 0))
+    settings_ack(mut t)
+}
+
+fn h6_7_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    ping(mut t, false, h2spec_bytes())
+    ping_ack(mut t, h2spec_bytes())
+}
+
+fn h6_7_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    ping(mut t, true, invalid_bytes())
+    ping(mut t, false, h2spec_bytes())
+    ping_ack(mut t, h2spec_bytes())
+}
+
+fn h6_7_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    send(mut t, b"\x00\x00\x08\x06\x00\x00\x00\x00\x01")
+    send(mut t, b"\x00\x00\x00\x00\x00\x00\x00\x00")
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_7_4(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    send(mut t, b"\x00\x00\x06\x06\x00\x00\x00\x00\x00")
+    send(mut t, b"\x00\x00\x00\x00\x00\x00")
+    conn_error(mut t, FRAME_SIZE)
+}
+
+fn h6_8_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    send(mut t, b"\x00\x00\x08\x07\x00\x00\x00\x00\x01")
+    send(mut t, b"\x00\x00\x00\x00\x00\x00\x00\x00")
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_9_1_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    settings(mut t, with_setting(list.new(), IWS, 1))
+    settings_ack(mut t)?
+    get(mut t, 1)
+    data_length(mut t, 1)
+}
+
+fn h6_9_1_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    window_update(mut t, 0, 2147483647)
+    window_update(mut t, 0, 2147483647)
+    goaway_code(mut t, 0x3)
+}
+
+fn h6_9_1_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("GET"), false, true)
+    window_update(mut t, 1, 2147483647)
+    window_update(mut t, 1, 2147483647)
+    rst_code(mut t, 1, 0x3)
+}
+
+fn h6_9_2_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    settings(mut t, with_setting(list.new(), IWS, 0))
+    settings_ack(mut t)?
+    get(mut t, 1)
+    settings(mut t, with_setting(list.new(), IWS, 1))
+    data_length(mut t, 1)
+}
+
+fn h6_9_2_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    settings(mut t, with_setting(list.new(), IWS, 3))
+    settings_ack(mut t)?
+    get(mut t, 1)
+    frame_of(mut t, frame.DATA)?
+    settings(mut t, with_setting(list.new(), IWS, 2))
+    settings_ack(mut t)?
+    window_update(mut t, 1, 2)
+    data_length(mut t, 1)
+}
+
+fn h6_9_2_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    send(mut t, b"\x00\x00\x06\x04\x00\x00\x00\x00\x00")
+    send(mut t, b"\x00\x04\x80\x00\x00\x00")
+    conn_error(mut t, FLOW_CONTROL)
+}
+
+fn h6_9_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    window_update(mut t, 0, 0)
+    conn_error(mut t, PROTOCOL)
+}
+
+fn h6_9_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, common("GET"), false, true)
+    window_update(mut t, 1, 0)
+    stream_error(mut t, PROTOCOL)
+}
+
+fn h6_9_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    send(mut t, b"\x00\x00\x03\x08\x00\x00\x00\x00\x00")
+    send(mut t, b"\x00\x00\x01")
+    conn_error(mut t, FRAME_SIZE)
+}
+
+fn h7_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    goaway(mut t, 0, 0xff, list.new())
+    ping(mut t, false, h2spec_bytes())
+    ping_or_closed(mut t, h2spec_bytes())
+}
+
+fn h7_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    post(mut t, 1)
+    rst(mut t, 1, 0xff)
+    ping(mut t, false, zeros())
+    ping_or_closed(mut t, zeros())
+}
+
+fn h8_1_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    post(mut t, 1)
+    data(mut t, 1, false, b"test")
+    headers(mut t, 1, string.from("x-test: ok\n"), false, true)
+    stream_error(mut t, PROTOCOL)
+}
+
+/// A request head the server must refuse with a PROTOCOL_ERROR stream error.
+fn malformed(mut t: Twin, text: String) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, text, true, true)
+    stream_error(mut t, PROTOCOL)
+}
+
+fn h8_1_2_1(mut t: Twin) -> Result[(), String] {
+    malformed(mut t, with(common("GET"), "X-TEST: ok\n"))
+}
+
+fn h8_1_2_1_1(mut t: Twin) -> Result[(), String] {
+    malformed(mut t, with(common("GET"), ":test: ok\n"))
+}
+
+fn h8_1_2_1_2(mut t: Twin) -> Result[(), String] {
+    malformed(mut t, with(common("GET"), ":status: 200\n"))
+}
+
+fn h8_1_2_1_3(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    post(mut t, 1)
+    data(mut t, 1, false, b"test")
+    headers(mut t, 1, string.from(":method: POST\n"), false, true)
+    stream_error(mut t, PROTOCOL)
+}
+
+fn h8_1_2_1_4(mut t: Twin) -> Result[(), String] {
+    malformed(mut t, with("x-test: ok\n", common("GET")))
+}
+
+fn h8_1_2_2_1(mut t: Twin) -> Result[(), String] {
+    malformed(mut t, with(common("GET"), "connection: keep-alive\n"))
+}
+
+fn h8_1_2_2_2(mut t: Twin) -> Result[(), String] {
+    malformed(mut t, with(common("GET"), "trailers: test\nte: trailers, deflate\n"))
+}
+
+fn h8_1_2_3_1(mut t: Twin) -> Result[(), String] {
+    malformed(mut t, string.from(
+        ":method: GET\n:scheme: http\n:path: \n:authority: 127.0.0.1:8080\n"))
+}
+
+fn h8_1_2_3_2(mut t: Twin) -> Result[(), String] {
+    malformed(mut t, string.from(":path: /\n:authority: 127.0.0.1:8080\n"))
+}
+
+fn h8_1_2_3_3(mut t: Twin) -> Result[(), String] {
+    malformed(mut t, string.from(":method: GET\n:path: /\n:authority: 127.0.0.1:8080\n"))
+}
+
+fn h8_1_2_3_4(mut t: Twin) -> Result[(), String] {
+    malformed(mut t, string.from(":method: GET\n:scheme: http\n:authority: 127.0.0.1:8080\n"))
+}
+
+fn h8_1_2_3_5(mut t: Twin) -> Result[(), String] {
+    malformed(mut t, with(common("GET"), ":method: GET\n"))
+}
+
+fn h8_1_2_3_6(mut t: Twin) -> Result[(), String] {
+    malformed(mut t, with(common("GET"), ":scheme: http\n"))
+}
+
+fn h8_1_2_3_7(mut t: Twin) -> Result[(), String] {
+    malformed(mut t, with(common("GET"), ":path: /\n"))
+}
+
+fn h8_1_2_6_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, with(common("POST"), "content-length: 1\n"), false, true)
+    data(mut t, 1, true, b"test")
+    stream_error(mut t, PROTOCOL)
+}
+
+fn h8_1_2_6_2(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    headers(mut t, 1, with(common("POST"), "content-length: 1\n"), false, true)
+    data(mut t, 1, false, b"test")
+    data(mut t, 1, true, b"test")
+    stream_error(mut t, PROTOCOL)
+}
+
+fn h8_2_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    let block = encode(mut t, common("GET"))
+    send_frame(mut t, frame.PUSH_PROMISE, frame.END_HEADERS, 1, joined(b"\x00\x00\x00\x03", block))
+    conn_error(mut t, PROTOCOL)
+}
+
+// ---------------------------------------------------------------------------------------
+// hpack
+fn hpack_bad(mut t: Twin, rep: Bytes) -> Result[(), String] {
+    handshake(mut t)
+    get_then(mut t, rep)
+    conn_error(mut t, COMPRESSION)
+}
+
+fn k2_3_3_1(mut t: Twin) -> Result[(), String] {
+    hpack_bad(mut t, b"\xc6")
+}
+
+fn k2_3_3_2(mut t: Twin) -> Result[(), String] {
+    hpack_bad(mut t, b"\x7f\x07\x00")
+}
+
+fn k4_2_1(mut t: Twin) -> Result[(), String] {
+    hpack_bad(mut t, b"\x21")
+}
+
+fn k5_2_1(mut t: Twin) -> Result[(), String] {
+    hpack_bad(mut t, b"\x00\x85\xf2\xb2\x4a\x84\xff\x84\x49\x50\x9f\xff")
+}
+
+fn k5_2_2(mut t: Twin) -> Result[(), String] {
+    hpack_bad(mut t, b"\x00\x85\xf2\xb2\x4a\x84\xff\x83\x49\x50\x90")
+}
+
+fn k5_2_3(mut t: Twin) -> Result[(), String] {
+    hpack_bad(mut t, b"\x00\x85\xf2\xb2\x4a\x84\xff\x87\x49\x51\xff\xff\xff\xfa\x7f")
+}
+
+fn k6_1_1(mut t: Twin) -> Result[(), String] {
+    hpack_bad(mut t, b"\x80")
+}
+
+/// A size update to the server's SETTINGS_HEADER_TABLE_SIZE (4096) + 1, as h2spec builds it.
+fn k6_3_1(mut t: Twin) -> Result[(), String] {
+    handshake(mut t)
+    get_after(mut t, b"\x3f\xe2\x1f")
+    conn_error(mut t, COMPRESSION)
+}
+
+// ---------------------------------------------------------------------------------------
+/// Every row, in h2spec's order; the count must be h2spec's 147.
+pub fn twin_rows(mode: Mode) -> Result[Runs, String] {
+    let mut n = Runs(count: 0, corpus: list.new())
+    row(mode, "generic/1/1", g1_1, mut n)?
+    row(mode, "generic/2/1", g2_1, mut n)?
+    row(mode, "generic/2/2", g2_2, mut n)?
+    row(mode, "generic/2/3", g2_3, mut n)?
+    row(mode, "generic/2/4", g2_4, mut n)?
+    row(mode, "generic/2/5", g2_5, mut n)?
+    row(mode, "generic/3.1/1", g3_1_1, mut n)?
+    row(mode, "generic/3.1/2", g3_1_2, mut n)?
+    row(mode, "generic/3.1/3", g3_1_3, mut n)?
+    row(mode, "generic/3.2/1", g3_2_1, mut n)?
+    row(mode, "generic/3.2/2", g3_2_2, mut n)?
+    row(mode, "generic/3.2/3", g3_2_3, mut n)?
+    row(mode, "generic/3.3/1", g3_3_1, mut n)?
+    row(mode, "generic/3.3/2", g3_3_2, mut n)?
+    row(mode, "generic/3.3/3", g3_3_3, mut n)?
+    row(mode, "generic/3.3/4", g3_3_4, mut n)?
+    row(mode, "generic/3.3/5", g3_3_5, mut n)?
+    row(mode, "generic/3.4/1", g3_4_1, mut n)?
+    row(mode, "generic/3.5/1", g3_5_1, mut n)?
+    row(mode, "generic/3.7/1", g3_7_1, mut n)?
+    row(mode, "generic/3.8/1", g3_8_1, mut n)?
+    row(mode, "generic/3.9/1", g3_9_1, mut n)?
+    row(mode, "generic/3.9/2", g3_9_2, mut n)?
+    row(mode, "generic/3.10/1", g3_10_1, mut n)?
+    row(mode, "generic/3.10/2", g3_10_2, mut n)?
+    row(mode, "generic/4/1", g4_1, mut n)?
+    row(mode, "generic/4/2", g4_2, mut n)?
+    row(mode, "generic/4/3", g4_3, mut n)?
+    row(mode, "generic/4/4", g4_4, mut n)?
+    row(mode, "generic/5/1", g5_1, mut n)?
+    row(mode, "generic/5/2", g5_2, mut n)?
+    row(mode, "generic/5/3", g5_3, mut n)?
+    row(mode, "generic/5/4", g5_4, mut n)?
+    row(mode, "generic/5/5", g5_5, mut n)?
+    row(mode, "generic/5/6", g5_6, mut n)?
+    row(mode, "generic/5/7", g5_7, mut n)?
+    row(mode, "generic/5/8", g5_8, mut n)?
+    row(mode, "generic/5/9", g5_9, mut n)?
+    row(mode, "generic/5/10", g5_10, mut n)?
+    row(mode, "generic/5/11", g5_11, mut n)?
+    row(mode, "generic/5/12", g5_12, mut n)?
+    row(mode, "generic/5/13", g5_13, mut n)?
+    row(mode, "generic/5/14", g5_14, mut n)?
+    row(mode, "generic/5/15", g5_15, mut n)?
+    row(mode, "http2/3.5/1", h3_5_1, mut n)?
+    row(mode, "http2/3.5/2", h3_5_2, mut n)?
+    row(mode, "http2/4.1/1", h4_1_1, mut n)?
+    row(mode, "http2/4.1/2", h4_1_2, mut n)?
+    row(mode, "http2/4.1/3", h4_1_3, mut n)?
+    row(mode, "http2/4.2/1", h4_2_1, mut n)?
+    row(mode, "http2/4.2/2", h4_2_2, mut n)?
+    row(mode, "http2/4.2/3", h4_2_3, mut n)?
+    row(mode, "http2/4.3/1", h4_3_1, mut n)?
+    row(mode, "http2/4.3/2", h4_3_2, mut n)?
+    row(mode, "http2/4.3/3", h4_3_3, mut n)?
+    row(mode, "http2/5.1.1/1", h5_1_1_1, mut n)?
+    row(mode, "http2/5.1.1/2", h5_1_1_2, mut n)?
+    row(mode, "http2/5.1.2/1", h5_1_2_1, mut n)?
+    row(mode, "http2/5.1/1", h5_1_1, mut n)?
+    row(mode, "http2/5.1/2", h5_1_2, mut n)?
+    row(mode, "http2/5.1/3", h5_1_3, mut n)?
+    row(mode, "http2/5.1/4", h5_1_4, mut n)?
+    row(mode, "http2/5.1/5", h5_1_5, mut n)?
+    row(mode, "http2/5.1/6", h5_1_6, mut n)?
+    row(mode, "http2/5.1/7", h5_1_7, mut n)?
+    row(mode, "http2/5.1/8", h5_1_8, mut n)?
+    row(mode, "http2/5.1/9", h5_1_9, mut n)?
+    row(mode, "http2/5.1/10", h5_1_10, mut n)?
+    row(mode, "http2/5.1/11", h5_1_11, mut n)?
+    row(mode, "http2/5.1/12", h5_1_12, mut n)?
+    row(mode, "http2/5.1/13", h5_1_13, mut n)?
+    row(mode, "http2/5.3.1/1", h5_3_1_1, mut n)?
+    row(mode, "http2/5.3.1/2", h5_3_1_2, mut n)?
+    row(mode, "http2/5.4.1/1", h5_4_1_1, mut n)?
+    row(mode, "http2/5.4.1/2", h5_4_1_2, mut n)?
+    row(mode, "http2/5.5/1", h5_5_1, mut n)?
+    row(mode, "http2/5.5/2", h5_5_2, mut n)?
+    row(mode, "http2/6.1/1", h6_1_1, mut n)?
+    row(mode, "http2/6.1/2", h6_1_2, mut n)?
+    row(mode, "http2/6.1/3", h6_1_3, mut n)?
+    row(mode, "http2/6.2/1", h6_2_1, mut n)?
+    row(mode, "http2/6.2/2", h6_2_2, mut n)?
+    row(mode, "http2/6.2/3", h6_2_3, mut n)?
+    row(mode, "http2/6.2/4", h6_2_4, mut n)?
+    row(mode, "http2/6.3/1", h6_3_1, mut n)?
+    row(mode, "http2/6.3/2", h6_3_2, mut n)?
+    row(mode, "http2/6.4/1", h6_4_1, mut n)?
+    row(mode, "http2/6.4/2", h6_4_2, mut n)?
+    row(mode, "http2/6.4/3", h6_4_3, mut n)?
+    row(mode, "http2/6.5/1", h6_5_1, mut n)?
+    row(mode, "http2/6.5/2", h6_5_2, mut n)?
+    row(mode, "http2/6.5/3", h6_5_3, mut n)?
+    row(mode, "http2/6.5.2/1", h6_5_2_1, mut n)?
+    row(mode, "http2/6.5.2/2", h6_5_2_2, mut n)?
+    row(mode, "http2/6.5.2/3", h6_5_2_3, mut n)?
+    row(mode, "http2/6.5.2/4", h6_5_2_4, mut n)?
+    row(mode, "http2/6.5.2/5", h6_5_2_5, mut n)?
+    row(mode, "http2/6.5.3/1", h6_5_3_1, mut n)?
+    row(mode, "http2/6.5.3/2", h6_5_3_2, mut n)?
+    row(mode, "http2/6.7/1", h6_7_1, mut n)?
+    row(mode, "http2/6.7/2", h6_7_2, mut n)?
+    row(mode, "http2/6.7/3", h6_7_3, mut n)?
+    row(mode, "http2/6.7/4", h6_7_4, mut n)?
+    row(mode, "http2/6.8/1", h6_8_1, mut n)?
+    row(mode, "http2/6.9/1", h6_9_1, mut n)?
+    row(mode, "http2/6.9/2", h6_9_2, mut n)?
+    row(mode, "http2/6.9/3", h6_9_3, mut n)?
+    row(mode, "http2/6.9.1/1", h6_9_1_1, mut n)?
+    row(mode, "http2/6.9.1/2", h6_9_1_2, mut n)?
+    row(mode, "http2/6.9.1/3", h6_9_1_3, mut n)?
+    row(mode, "http2/6.9.2/1", h6_9_2_1, mut n)?
+    row(mode, "http2/6.9.2/2", h6_9_2_2, mut n)?
+    row(mode, "http2/6.9.2/3", h6_9_2_3, mut n)?
+    row(mode, "http2/6.10/1", h6_10_1, mut n)?
+    row(mode, "http2/6.10/2", h6_10_2, mut n)?
+    row(mode, "http2/6.10/3", h6_10_3, mut n)?
+    row(mode, "http2/6.10/4", h6_10_4, mut n)?
+    row(mode, "http2/6.10/5", h6_10_5, mut n)?
+    row(mode, "http2/6.10/6", h6_10_6, mut n)?
+    row(mode, "http2/7/1", h7_1, mut n)?
+    row(mode, "http2/7/2", h7_2, mut n)?
+    row(mode, "http2/8.1/1", h8_1_1, mut n)?
+    row(mode, "http2/8.1.2/1", h8_1_2_1, mut n)?
+    row(mode, "http2/8.1.2.1/1", h8_1_2_1_1, mut n)?
+    row(mode, "http2/8.1.2.1/2", h8_1_2_1_2, mut n)?
+    row(mode, "http2/8.1.2.1/3", h8_1_2_1_3, mut n)?
+    row(mode, "http2/8.1.2.1/4", h8_1_2_1_4, mut n)?
+    row(mode, "http2/8.1.2.2/1", h8_1_2_2_1, mut n)?
+    row(mode, "http2/8.1.2.2/2", h8_1_2_2_2, mut n)?
+    row(mode, "http2/8.1.2.3/1", h8_1_2_3_1, mut n)?
+    row(mode, "http2/8.1.2.3/2", h8_1_2_3_2, mut n)?
+    row(mode, "http2/8.1.2.3/3", h8_1_2_3_3, mut n)?
+    row(mode, "http2/8.1.2.3/4", h8_1_2_3_4, mut n)?
+    row(mode, "http2/8.1.2.3/5", h8_1_2_3_5, mut n)?
+    row(mode, "http2/8.1.2.3/6", h8_1_2_3_6, mut n)?
+    row(mode, "http2/8.1.2.3/7", h8_1_2_3_7, mut n)?
+    row(mode, "http2/8.1.2.6/1", h8_1_2_6_1, mut n)?
+    row(mode, "http2/8.1.2.6/2", h8_1_2_6_2, mut n)?
+    row(mode, "http2/8.2/1", h8_2_1, mut n)?
+    row(mode, "hpack/2.3.3/1", k2_3_3_1, mut n)?
+    row(mode, "hpack/2.3.3/2", k2_3_3_2, mut n)?
+    row(mode, "hpack/4.2/1", k4_2_1, mut n)?
+    row(mode, "hpack/5.2/1", k5_2_1, mut n)?
+    row(mode, "hpack/5.2/2", k5_2_2, mut n)?
+    row(mode, "hpack/5.2/3", k5_2_3, mut n)?
+    row(mode, "hpack/6.1/1", k6_1_1, mut n)?
+    row(mode, "hpack/6.3/1", k6_3_1, mut n)?
+    if n.count != 147 {
+        fail(string.from("twin"), string.from("the twin must hold h2spec's 147 cases"))?
+    }
+    Ok(take n)
+}
+
+@test
+pub fn h2spec_twin() -> Result[(), String] {
+    twin_rows(Live)?
+    Ok(())
+}

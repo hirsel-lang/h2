@@ -1,0 +1,443 @@
+// A8: the stream-state reference of RFC 9113 §5.1, written from the RFC text and the
+// H2-DESIGN §3.5 frame × state table, not from engine.hirsel. Server role, two peer streams
+// (ids 1 and 3), a peer-closed memory of one id.
+type St: key = Idle | Open | HalfLocal | HalfRemote | Closed
+
+type Obs: key = Quiet | Head | Trailers | Delivered | Reset | Ignored | StreamErr(u32) | ConnErr(
+    u32) | Sent | Refused
+
+type Act: key = Start | PeerHeaders(u64, bool) | PeerData(u64, bool) | PeerRst(u64) | PeerUpdate(
+    u64) | PeerPriority(u64) | Respond(u64) | LocalReset(u64)
+
+type Ref: key {
+    st: Inline[St, 2],
+    /// Highest peer-opened id; 0 before any.
+    peer_last: u32,
+    /// The one remembered stream, by index.
+    mem: Option[u64],
+    dead: bool,
+    last: Obs
+}
+
+const CODE_PROTOCOL: u32 = 0x1
+
+const CODE_STREAM_CLOSED: u32 = 0x5
+
+fn stream_id(k: u64) -> u32 {
+    if k == 0 {
+        1
+    } else {
+        3
+    }
+}
+
+type Class: key = CIdle | CLive(St) | CMem | COther
+
+fn classify(s: Ref, k: u64) -> Class {
+    match s.st[k] {
+        Idle => if stream_id(k) > s.peer_last {
+            CIdle
+        } else {
+            COther
+        },
+        Closed => if s.mem == Some(k) {
+            CMem
+        } else {
+            COther
+        },
+        live => CLive(live),
+    }
+}
+
+/// The stream closes by a signal the peer has certainly seen: record it.
+fn closed_seen(mut s: Ref, k: u64) {
+    s.st[k] = Closed
+    s.mem = Some(k)
+}
+
+/// The stream closes by our RST_STREAM: not recorded.
+fn closed_by_us(mut s: Ref, k: u64) {
+    s.st[k] = Closed
+}
+
+/// The peer ended its side.
+fn peer_ended(mut s: Ref, k: u64) {
+    if s.st[k] == HalfLocal {
+        closed_seen(mut s, k)
+    } else {
+        s.st[k] = HalfRemote
+    }
+}
+
+fn conn_err(mut s: Ref, code: u32) {
+    s.dead = true
+    s.last = ConnErr(code)
+}
+
+fn stream_err(mut s: Ref, k: u64, code: u32) {
+    if s.st[k] != Closed && s.st[k] != Idle {
+        closed_by_us(mut s, k)
+    }
+    s.last = StreamErr(code)
+}
+
+fn ref_step(state: Ref, a: Act) -> Ref {
+    let mut s = state
+    s.last = Quiet
+    match a {
+        Start => {},
+        PeerHeaders(k, end) => match classify(s, k) {
+            CIdle => {
+                // §5.1.1: opening a higher id closes every lower idle id.
+                s.peer_last = stream_id(k)
+                s.st[k] = if end {
+                    HalfRemote
+                } else {
+                    Open
+                }
+                s.last = Head
+            },
+            CLive(HalfRemote) => stream_err(mut s, k, CODE_STREAM_CLOSED),
+            CLive(_) => if end {
+                // Trailers.
+                peer_ended(mut s, k)
+                s.last = Trailers
+            } else {
+                // §8.1: trailers without END_STREAM are malformed.
+                stream_err(mut s, k, CODE_PROTOCOL)
+            },
+            CMem => conn_err(mut s, CODE_STREAM_CLOSED),
+            COther => conn_err(mut s, CODE_PROTOCOL),
+        },
+        PeerData(k, end) => match classify(s, k) {
+            CIdle => conn_err(mut s, CODE_PROTOCOL),
+            CLive(HalfRemote) => stream_err(mut s, k, CODE_STREAM_CLOSED),
+            CLive(_) => {
+                if end {
+                    peer_ended(mut s, k)
+                }
+                s.last = Delivered
+            },
+            CMem => {
+                s.last = StreamErr(CODE_STREAM_CLOSED)
+            },
+            COther => {
+                s.last = Ignored
+            },
+        },
+        PeerRst(k) => match classify(s, k) {
+            CIdle => conn_err(mut s, CODE_PROTOCOL),
+            CLive(_) => {
+                closed_seen(mut s, k)
+                s.last = Reset
+            },
+            _ => {
+                s.last = Ignored
+            },
+        },
+        PeerUpdate(k) => match classify(s, k) {
+            CIdle => conn_err(mut s, CODE_PROTOCOL),
+            _ => {
+                s.last = Ignored
+            },
+        },
+        PeerPriority(_) => {
+            s.last = Ignored
+        },
+        Respond(k) => match s.st[k] {
+            Open => {
+                s.st[k] = HalfLocal
+                s.last = Sent
+            },
+            HalfRemote => {
+                // Our END_STREAM ends an exchange the peer already ended (§3.5).
+                closed_seen(mut s, k)
+                s.last = Sent
+            },
+            _ => {
+                s.last = Refused
+            },
+        },
+        LocalReset(k) => match s.st[k] {
+            Idle => {
+                s.last = Refused
+            },
+            Closed => {
+                s.last = Refused
+            },
+            _ => {
+                closed_by_us(mut s, k)
+                s.last = Sent
+            },
+        },
+    }
+    s
+}
+
+fn ref_actions(s: Ref, mut out: List[Act]) {
+    if s.dead {
+        return
+    }
+    for k in 0u64 .. 2 {
+        list.push(mut out, PeerHeaders(k, false))
+        list.push(mut out, PeerHeaders(k, true))
+        list.push(mut out, PeerData(k, false))
+        list.push(mut out, PeerData(k, true))
+        list.push(mut out, PeerRst(k))
+        list.push(mut out, PeerUpdate(k))
+        list.push(mut out, PeerPriority(k))
+        list.push(mut out, Respond(k))
+        list.push(mut out, LocalReset(k))
+    }
+}
+
+fn show_act(a: Act, mut out: String) {
+    let (name, k, end) = match a {
+        Start => {
+            string.push(mut out, "start")
+            return
+        },
+        PeerHeaders(k, e) => ("headers", k, Some(e)),
+        PeerData(k, e) => ("data", k, Some(e)),
+        PeerRst(k) => ("rst", k, None),
+        PeerUpdate(k) => ("window_update", k, None),
+        PeerPriority(k) => ("priority", k, None),
+        Respond(k) => ("respond", k, None),
+        LocalReset(k) => ("reset", k, None),
+    }
+    string.push(mut out, name)
+    string.push(mut out, " ")
+    string.push_u64(mut out, int.widen(stream_id(k)))
+    if end == Some(true) {
+        string.push(mut out, " end")
+    }
+}
+
+fn reference() -> std.model.Model[Ref, Act] {
+    let mut init: List[Ref] = list.new()
+    list.push(mut init, Ref(st: [Idle, Idle], peer_last: 0, mem: None, dead: false, last: Quiet))
+    let mut always: List[std.model.Always[Ref, Act]] = list.new()
+    list.push(mut always, std.model.Always(label: string.from("remembered is closed"), holds: fn(
+        prev: Ref, a: Act, next: Ref) -> bool {
+        match next.mem {
+            Some(k) => next.st[k] == Closed,
+            None => true,
+        }
+    }))
+    list.push(mut always, std.model.Always(label: string.from("no stream reopens"), holds: fn(
+        prev: Ref, a: Act, next: Ref) -> bool {
+        for k in 0u64 .. 2 {
+            if prev.st[k] == Closed && next.st[k] != Closed {
+                return false
+            }
+        }
+        true
+    }))
+    let mut sometimes: List[std.model.Sometimes[Ref]] = list.new()
+    list.push(mut sometimes, std.model.Sometimes(label: string.from("strict connection error"),
+        holds: fn(s: Ref) -> bool {
+        s.last == ConnErr(CODE_STREAM_CLOSED)
+    }))
+    list.push(mut sometimes, std.model.Sometimes(label: string.from("strict stream error"),
+        holds: fn(s: Ref) -> bool {
+        s.last == StreamErr(CODE_STREAM_CLOSED) && s.mem != None
+    }))
+    list.push(mut sometimes, std.model.Sometimes(label: string.from("minimal processing"),
+        holds: fn(s: Ref) -> bool {
+        s.last == Ignored && s.st[0] == Closed && s.mem != Some(0)
+    }))
+    std.model.Model(init: take init, start: Start, actions: ref_actions, step: ref_step, done: fn(
+        s: Ref) -> bool {
+        s.dead
+    }, always: take always, sometimes: take sometimes, sometimes_step: list.new(), show: show_act)
+}
+
+fn ref_bounds() -> std.model.Bounds {
+    std.model.Bounds(depth: 64, states: 20000, step_steps: 100000, step_bytes: 65536)
+}
+
+@test
+pub fn stream_model_is_closed() -> Result[(), String] {
+    match std.model.explore(reference(), ref_bounds()) {
+        Closed(_) => Ok(()),
+        ToDepth(_, _) => Error(string.from("stream model not explored closed")),
+        Failed(f) => {
+            let mut text = string.new()
+            std.model.report(f, mut text)
+            Error(take text)
+        },
+    }
+}
+
+// The engine side: the same actions on a real server engine with peer_closed_memory 1.
+fn boundary() -> std.model.Boundary[Ref, Act, Act, Obs] {
+    std.model.Boundary(label: fn(a: Act) -> Act {
+        a
+    }, observe: fn(prev: Ref, a: Act, next: Ref) -> Option[Obs] {
+        if a == Start {
+            return None
+        }
+        Some(next.last)
+    }, show: fn(a: Act, o: Obs, mut out: String) {
+        show_act(a, mut out)
+        string.push(mut out, " -> ")
+        show_obs(o, mut out)
+    })
+}
+
+fn show_obs(o: Obs, mut out: String) {
+    match o {
+        Quiet => string.push(mut out, "quiet"),
+        Head => string.push(mut out, "head"),
+        Trailers => string.push(mut out, "trailers"),
+        Delivered => string.push(mut out, "data"),
+        Reset => string.push(mut out, "peer-reset"),
+        Ignored => string.push(mut out, "ignored"),
+        StreamErr(c) => {
+            string.push(mut out, "stream-error ")
+            string.push_u64(mut out, int.widen(c))
+        },
+        ConnErr(c) => {
+            string.push(mut out, "conn-error ")
+            string.push_u64(mut out, int.widen(c))
+        },
+        Sent => string.push(mut out, "sent"),
+        Refused => string.push(mut out, "refused"),
+    }
+}
+
+fn observed(p: Peer, from: u64) -> Obs {
+    if let Some(e) = p.err {
+        return ConnErr(h2.code_wire(e.code))
+    }
+    if list.len(p.events) == from {
+        return Quiet
+    }
+    match p.events[from] {
+        Head(..) => Head,
+        Trailers(..) => Trailers,
+        Data(..) => Delivered,
+        PeerReset(..) => Reset,
+        Ignored => Ignored,
+        StreamError(code, ..) => StreamErr(h2.code_wire(code)),
+        _ => Quiet,
+    }
+}
+
+fn apply(mut p: Peer, mut opened: Inline[bool, 2], a: Act) -> Obs {
+    let from = list.len(p.events)
+    match a {
+        Start => return Quiet,
+        PeerHeaders(k, end) => {
+            // A first HEADERS on an id carries a request head, a later one a trailer block.
+            let text = if opened[k] {
+                string.from("x-trailer: t\n")
+            } else {
+                common("POST")
+            }
+            // Opening 3 closes an idle 1 (§5.1.1): 1 is used either way.
+            opened[k] = true
+            if k == 1 {
+                opened[0] = true
+            }
+            remote_headers(mut p, stream_id(k), text, end)
+        },
+        PeerData(k, end) => remote_data(mut p, stream_id(k), b"d", end),
+        PeerRst(k) => {
+            let mut b: Bytes = list.new()
+            frame.write_rst_stream(stream_id(k), 0x8, mut b)
+            push(mut p, b)
+        },
+        PeerUpdate(k) => window_update_raw(mut p, stream_id(k), 1),
+        PeerPriority(k) => {
+            // Dependency on stream 0, weight 16: a valid PRIORITY on any stream.
+            push_frame(mut p, frame.PRIORITY, 0, stream_id(k), b"\x00\x00\x00\x00\x0f")
+        },
+        Respond(k) => {
+            let status = text_fields(b":status: 200\n")
+            return match engine.send_headers(mut p.c, stream_id(k), status, true, mut p.out) {
+                Ok(()) => Sent,
+                Error(_) => Refused,
+            }
+        },
+        LocalReset(k) => return match engine.reset(mut p.c, stream_id(k), Cancel, mut p.out) {
+            Ok(()) => Sent,
+            Error(_) => Refused,
+        },
+    }
+    engine.drained(mut p.c)
+    observed(p, from)
+}
+
+type StreamScript {
+    acts: List[Act]
+}
+
+fn draw_act(mut s: std.prop.Source) -> Act {
+    let k = std.prop.below(mut s, 2)
+    let end = std.prop.below(mut s, 2) == 0
+    match std.prop.below(mut s, 9) {
+        0 ..= 1 => PeerHeaders(k, end),
+        2 => PeerData(k, end),
+        3 => PeerRst(k),
+        4 => PeerUpdate(k),
+        5 => PeerPriority(k),
+        6 ..= 7 => Respond(k),
+        _ => LocalReset(k),
+    }
+}
+
+fn draw_model_script(mut s: std.prop.Source) -> StreamScript {
+    let mut acts: List[Act] = list.new()
+    for _ in 0u64 .. 1 + std.prop.below(mut s, 16) {
+        list.push(mut acts, draw_act(mut s))
+    }
+    StreamScript(acts: take acts)
+}
+
+fn show_model_script(sc: StreamScript, mut out: String) {
+    for a in sc.acts {
+        show_act(a, mut out)
+        string.push(mut out, "; ")
+    }
+}
+
+fn engine_conforms(sc: StreamScript) -> Result[(), String] {
+    let mut l = h2.limits()
+    l.peer_closed_memory = 1
+    let mut p = server(l, 65535)
+    let mut opened: Inline[bool, 2] =[false, false]
+    let mut trace: List[std.model.Seen[Act, Obs]] = list.new()
+    for a in sc.acts {
+        let o = apply(mut p, mut opened, a)
+        list.push(mut trace, std.model.Seen(hint: a, seen: o))
+        if let ConnErr(_) = o {
+            break
+        }
+    }
+    match std.model.conforms(reference(), ref_bounds(), boundary(), trace) {
+        Conforms(_, _) => Ok(()),
+        _ => {
+            let mut text = string.from("engine diverged from the stream model: ")
+            for e in trace {
+                show_act(e.hint, mut text)
+                string.push(mut text, " -> ")
+                show_obs(e.seen, mut text)
+                string.push(mut text, "; ")
+            }
+            Error(take text)
+        },
+    }
+}
+
+@test
+pub fn engine_conforms_to_the_stream_model() -> Result[(), String] {
+    let mut c = std.prop.config()
+    c.cases = 300
+    // A case holds a whole engine (engine.reservation) and the bytes it writes.
+    c.case_bytes = 16777216
+    match std.prop.check(c, std.prop.make(draw_model_script, show_model_script), engine_conforms) {
+        Ok(()) => Ok(()),
+        Error(()) => Error(string.from("stream model conformance falsified")),
+    }
+}

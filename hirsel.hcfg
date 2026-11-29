@@ -7,6 +7,8 @@ pkg_v1.Package(
         ("frame.hirsel", "frame"),
         ("hpack_tables.hirsel", "hpack"),
         ("hpack.hirsel", "hpack"),
+        ("message.hirsel", "engine"),
+        ("engine.hirsel", "engine"),
     ],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
     tests: Some(Tests(
@@ -14,6 +16,9 @@ pkg_v1.Package(
             ("laws/vectors.hirsel", "laws"),
             ("laws/hpack_laws.hirsel", "laws"),
             ("laws/frame_laws.hirsel", "laws"),
+            ("laws/engine_laws.hirsel", "laws"),
+            ("laws/model.hirsel", "laws"),
+            ("laws/h2spec_twin.hirsel", "laws"),
         ],
         root_limit: Some(67108864),
         grants: [],

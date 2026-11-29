@@ -1,0 +1,842 @@
+// A7, A9-A15: engine laws. Expected values are derived by hand from H2-DESIGN §3 and
+// RFC 9113, or come from a shadow model kept apart from engine.hirsel.
+// ---------------------------------------------------------------------------------------
+// A raw driver: an engine of either role, the bytes of the other side written by hand,
+// and every event kept. Nothing answers or consumes on its own.
+type Peer {
+    c: engine.Connection,
+    out: Bytes,
+    enc: hpack.Encoder,
+    events: List[engine.Event],
+    err: Option[engine.ConnError]
+}
+
+fn peer(role: h2.Role, l: h2.Limits) -> Peer {
+    let mut c = result.unwrap(engine.new(role, l))
+    let mut out: Bytes = list.new()
+    engine.start(mut c, mut out)
+    Peer(c: take c, out: take out, enc: result.unwrap(hpack.encoder(4096)), events: list.new(),
+        err: None)
+}
+
+fn push(mut p: Peer, b: Bytes) {
+    if let Some(_) = p.err {
+        return
+    }
+    let mut at: u64 = 0
+    loop {
+        match engine.receive(mut p.c, b, mut at, mut p.out) {
+            Ok(NeedMore) => return,
+            Ok(ev) => list.push(mut p.events, ev),
+            Error(e) => {
+                p.err = Some(e)
+                return
+            },
+        }
+    }
+}
+
+fn push_frame(mut p: Peer, kind: u8, flags: u8, stream: u32, payload: Bytes) {
+    let mut b: Bytes = list.new()
+    raw(mut b, kind, flags, stream, payload)
+    push(mut p, b)
+}
+
+/// A server engine past the client preface, SETTINGS (IWS iws) and the ACK of ours.
+fn server(l: h2.Limits, iws: u32) -> Peer {
+    let mut p = peer(Server, l)
+    let mut b: Bytes = list.new()
+    list.append(mut b, string.as_bytes(frame.PREFACE))
+    frame.write_settings(settings_of(frame.SETTINGS_INITIAL_WINDOW_SIZE, iws), mut b)
+    frame.write_settings_ack(mut b)
+    push(mut p, b)
+    take p
+}
+
+/// A client engine past the server's empty SETTINGS and the ACK of ours.
+fn client(l: h2.Limits) -> Peer {
+    let mut p = peer(Client, l)
+    let mut b: Bytes = list.new()
+    frame.write_settings(list.new(), mut b)
+    frame.write_settings_ack(mut b)
+    push(mut p, b)
+    take p
+}
+
+fn remote_headers(mut p: Peer, stream: u32, text: String, end_stream: bool) {
+    let f = text_fields(string.as_bytes(text))
+    let mut block: Bytes = list.new()
+    hpack.encode(mut p.enc, f, mut block)
+    let flags = flag(end_stream, frame.END_STREAM) | frame.END_HEADERS
+    push_frame(mut p, frame.HEADERS, flags, stream, block)
+}
+
+fn remote_data(mut p: Peer, stream: u32, b: Bytes, end_stream: bool) {
+    push_frame(mut p, frame.DATA, flag(end_stream, frame.END_STREAM), stream, b)
+}
+
+fn settings_of(id: u16, v: u32) -> List[(u16, u32)] {
+    let mut s: List[(u16, u32)] = list.new()
+    list.push(mut s, (id, v))
+    take s
+}
+
+fn request() -> hpack.Fields {
+    text_fields(string.as_bytes(common("GET")))
+}
+
+/// The sum of WINDOW_UPDATE increments for stream in out[from..).
+fn credited(out: Bytes, from: u64, stream: u32) -> u64 {
+    let mut at = from
+    let mut sum: u64 = 0
+    while at + 9 <= list.len(out) {
+        let h = frame.read_header(out, at)
+        if h.kind == frame.WINDOW_UPDATE && h.stream == stream {
+            let inc: u32 = list.word_be(out, at + 9)
+            sum += int.widen(inc & 0x7fffffff)
+        }
+        at += 9u64 + int.widen(h.length)
+    }
+    sum
+}
+
+fn conn_failed(p: Peer, code: h2.Code) -> bool {
+    match p.err {
+        Some(e) => e.code == code,
+        None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// A7: fragmentation invariance over the whole twin corpus.
+@test
+pub fn engine_fragmentation_invariance() -> Result[(), String] {
+    twin_rows(Splits)?
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// A9: send windows against a shadow accountant over the emitted DATA frames.
+type SendOp: key = Send(u64, u64) | Update(u64, u32) | Initial(u32)
+
+type SendScript {
+    iws: u32,
+    ops: List[SendOp]
+}
+
+fn draw_window(mut s: std.prop.Source) -> u32 {
+    let w: Inline[u32, 6] =[0, 1, 7, 100, 16384, 65535]
+    w[std.prop.below(mut s, 6)]
+}
+
+fn draw_send_script(mut s: std.prop.Source) -> SendScript {
+    let iws = draw_window(mut s)
+    let mut ops: List[SendOp] = list.new()
+    for _ in 0u64 .. 1 + std.prop.below(mut s, 24) {
+        match std.prop.below(mut s, 8) {
+            0 ..= 2 => list.push(mut ops, Send(std.prop.below(mut s, 2), std.prop.below(mut s,
+                40000))),
+            3 ..= 5 => {
+                let incs: Inline[u32, 5] =[1, 5, 100, 30000, 2147483647]
+                // Target 0 is the connection, 1 and 2 the two streams.
+                let inc = if std.prop.below(mut s, 16) == 0 {
+                    incs[4]
+                } else {
+                    incs[std.prop.below(mut s, 4)]
+                }
+                list.push(mut ops, Update(std.prop.below(mut s, 3), inc))
+            },
+            _ => list.push(mut ops, Initial(draw_window(mut s))),
+        }
+    }
+    SendScript(iws, ops: take ops)
+}
+
+fn show_send_script(sc: SendScript, mut out: String) {
+    string.push(mut out, "iws ")
+    string.push_u64(mut out, int.widen(sc.iws))
+    for op in sc.ops {
+        match op {
+            Send(i, n) => {
+                string.push(mut out, "; send ")
+                string.push_u64(mut out, i)
+                string.push(mut out, " ")
+                string.push_u64(mut out, n)
+            },
+            Update(t, inc) => {
+                string.push(mut out, "; window_update ")
+                string.push_u64(mut out, t)
+                string.push(mut out, " ")
+                string.push_u64(mut out, int.widen(inc))
+            },
+            Initial(v) => {
+                string.push(mut out, "; initial ")
+                string.push_u64(mut out, int.widen(v))
+            },
+        }
+    }
+}
+
+fn writable_events(p: Peer, from: u64) -> List[u32] {
+    let mut ws: List[u32] = list.new()
+    for i in from .. list.len(p.events) {
+        if let Writable(stream: s) = p.events[i] {
+            list.push(mut ws, s)
+        }
+    }
+    take ws
+}
+
+fn has(ids: List[u32], x: u32) -> bool {
+    for y in ids {
+        if y == x {
+            return true
+        }
+    }
+    false
+}
+
+/// The shadow: windows as the client sees them, from RFC 9113 §6.9 alone.
+fn send_windows(sc: SendScript) -> Result[(), String] {
+    let max: i64 = 2147483647
+    let mut p = server(h2.limits(), sc.iws)
+    let ids: Inline[u32, 2] =[1, 3]
+    for k in 0u64 .. 2 {
+        let mut c_enc = result.unwrap(hpack.encoder(4096))
+        let mut block: Bytes = list.new()
+        hpack.encode(mut c_enc, request(), mut block)
+        p.enc = take c_enc
+        push_frame(mut p, frame.HEADERS, frame.END_STREAM | frame.END_HEADERS, ids[k], block)
+        let status = text_fields(b":status: 200\n")
+        if let Error(_) = engine.send_headers(mut p.c, ids[k], status, false, mut p.out) {
+            return Error(string.from("response head refused"))
+        }
+    }
+    let mut conn: i64 = 65535
+    let mut iws: i64 = int.widen(sc.iws)
+    let mut win: Inline[i64, 2] =[iws, iws]
+    let mut live: Inline[bool, 2] =[true, true]
+    let payload = xs(40000)
+    for op in sc.ops {
+        let from = list.len(p.out)
+        let ev_from = list.len(p.events)
+        match op {
+            Send(k, n) => {
+                if !live[k] {
+                    continue
+                }
+                let got = match engine.send_data(mut p.c, ids[k], payload, 0, n, false, 1 << 30,
+                    mut p.out) {
+                    Ok(x) => x,
+                    Error(_) => return Error(string.from("send_data refused on a live stream")),
+                }
+                let mut want: i64 = int.narrow(n)
+                if conn < want {
+                    want = conn
+                }
+                if win[k] < want {
+                    want = win[k]
+                }
+                if want < 0 {
+                    want = 0
+                }
+                let got_i: i64 = int.narrow(got)
+                if got_i != want {
+                    return Error(string.from("send_data took other than min(n, windows)"))
+                }
+                // Walk the DATA frames written and charge them.
+                let mut at = from
+                while at + 9 <= list.len(p.out) {
+                    let h = frame.read_header(p.out, at)
+                    if h.kind == frame.DATA {
+                        if h.length > 16384 {
+                            return Error(string.from("DATA above the peer's frame size"))
+                        }
+                        let len: i64 = int.widen(h.length)
+                        conn -= len
+                        win[k] -= len
+                        if conn < 0 || win[k] < 0 {
+                            return Error(string.from("a send window went below zero"))
+                        }
+                    }
+                    at += 9u64 + int.widen(h.length)
+                }
+            },
+            Update(target, inc) => {
+                let stream: u32 = if target == 0 {
+                    0
+                } else {
+                    ids[target - 1]
+                }
+                window_update_raw(mut p, stream, inc)
+                let d: i64 = int.widen(inc)
+                let ws = writable_events(p, ev_from)
+                if target == 0 {
+                    if conn + d > max {
+                        if !conn_failed(p, FlowControl) {
+                            return Error(string.from("connection overflow not FLOW_CONTROL"))
+                        }
+                        return Ok(())
+                    }
+                    let woke = conn <= 0 && conn + d > 0
+                    conn += d
+                    if woke != has(ws, 0) {
+                        return Error(string.from("Writable(0) not exactly on <= 0 to > 0"))
+                    }
+                } else {
+                    let k = target - 1
+                    if !live[k] {
+                        continue
+                    }
+                    if win[k] + d > max {
+                        if rst_code_in(p.out, from, stream) != Some(0x3) {
+                            return Error(string.from("stream overflow not RST FLOW_CONTROL"))
+                        }
+                        live[k] = false
+                        continue
+                    }
+                    let woke = win[k] <= 0 && win[k] + d > 0
+                    win[k] += d
+                    if woke != has(ws, stream) {
+                        return Error(string.from("Writable(stream) not exactly on <= 0 to > 0"))
+                    }
+                }
+            },
+            Initial(v) => {
+                let mut b: Bytes = list.new()
+                frame.write_settings(settings_of(frame.SETTINGS_INITIAL_WINDOW_SIZE, v), mut b)
+                push(mut p, b)
+                engine.drained(mut p.c)
+                let nv: i64 = int.widen(v)
+                let d = nv - iws
+                iws = nv
+                let ws = writable_events(p, ev_from)
+                let mut over = false
+                for k in 0u64 .. 2 {
+                    if live[k] && win[k] + d > max {
+                        over = true
+                    }
+                }
+                if over {
+                    if !conn_failed(p, FlowControl) {
+                        return Error(string.from("IWS overflow not connection FLOW_CONTROL"))
+                    }
+                    return Ok(())
+                }
+                for k in 0u64 .. 2 {
+                    if !live[k] {
+                        continue
+                    }
+                    let woke = win[k] <= 0 && win[k] + d > 0
+                    win[k] += d
+                    if woke != has(ws, ids[k]) {
+                        return Error(string.from("Writable after IWS not exactly on <= 0 to > 0"))
+                    }
+                }
+            },
+        }
+        if let Some(_) = p.err {
+            return Error(string.from("connection failed without an overflow"))
+        }
+        engine.drained(mut p.c)
+        engine.tick(mut p.c)
+    }
+    Ok(())
+}
+
+fn window_update_raw(mut p: Peer, stream: u32, inc: u32) {
+    let mut payload: Bytes = list.new()
+    list.put_word_be(mut payload, inc)
+    push_frame(mut p, frame.WINDOW_UPDATE, 0, stream, payload)
+}
+
+fn rst_code_in(out: Bytes, from: u64, stream: u32) -> Option[u32] {
+    let mut at = from
+    while at + 9 <= list.len(out) {
+        let h = frame.read_header(out, at)
+        if h.kind == frame.RST_STREAM && h.stream == stream {
+            return Some(list.word_be(out, at + 9))
+        }
+        at += 9u64 + int.widen(h.length)
+    }
+    None
+}
+
+@test
+pub fn engine_send_windows_match_the_shadow() -> Result[(), String] {
+    let mut c = std.prop.config()
+    c.cases = 300
+    // A case holds a whole engine (engine.reservation) and the bytes it writes.
+    c.case_bytes = 16777216
+    match std.prop.check(c, std.prop.make(draw_send_script, show_send_script), send_windows) {
+        Ok(()) => Ok(()),
+        Error(()) => Error(string.from("send-window shadow falsified")),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// A10: receive windows. Credit is padding, discarded and consumed bytes only, emitted once
+// half a window is owed, never more than was received; an overrun is FLOW_CONTROL_ERROR.
+@test
+pub fn engine_receive_credit_is_exact() -> Result[(), String] {
+    let mut l = h2.limits()
+    l.connection_window = 65535
+    let mut p = server(l, 65535)
+    remote_headers(mut p, 1, common("POST"), false)
+    let from = list.len(p.out)
+    // Unconsumed payload earns no credit; only padding does. 8 frames of 1,000 payload bytes
+    // and 99 bytes of padding (1 pad-length byte + 98 zeros): 8 x 99 = 792 creditable bytes.
+    for _ in 0u64 .. 8 {
+        let mut b: Bytes = list.new()
+        list.push(mut b, 98)
+        list.append(mut b, xs(1000))
+        list.fill(mut b, 1099, 0)
+        push_frame(mut p, frame.DATA, frame.PADDED, 1, b)
+    }
+    if credited(p.out, from, 1) != 0 || credited(p.out, from, 0) != 0 {
+        return fail(string.from("padding"), string.from("credit before half a window was owed"))
+    }
+    // Consuming 8,000 brings the owed total to 8,792; then 24,000 more payload consumed
+    // makes 32,792 >= 65535 / 2 (32,767) on both windows: one WINDOW_UPDATE each of 32,792.
+    engine.consumed(mut p.c, 1, 8000, mut p.out)
+    for _ in 0u64 .. 2 {
+        remote_data(mut p, 1, xs(12000), false)
+    }
+    engine.consumed(mut p.c, 1, 24000, mut p.out)
+    if credited(p.out, from, 1) != 32792 || credited(p.out, from, 0) != 32792 {
+        return fail(string.from("consumed"), string.from("credit is not padding + consumed"))
+    }
+    // Received 8 x 1,099 + 24,000 = 32,792 and credited 32,792: both windows are back at
+    // 65,535, so 4 x 16,384 = 65,536 overruns them by one byte.
+    let mut sent: u64 = 0
+    while sent < 65536 {
+        remote_data(mut p, 1, xs(16384), false)
+        sent += 16384
+    }
+    let mut overrun = false
+    for e in p.events {
+        if let StreamError(stream: 1, code: FlowControl, ..) = e {
+            overrun = true
+        }
+    }
+    if !overrun && !conn_failed(p, FlowControl) {
+        return fail(string.from("overrun"), string.from("no FLOW_CONTROL_ERROR"))
+    }
+    Ok(())
+}
+
+@test
+pub fn engine_connection_overrun_is_flow_control() -> Result[(), String] {
+    let mut l = h2.limits()
+    l.connection_window = 65535
+    let mut p = server(l, 65535)
+    remote_headers(mut p, 1, common("POST"), false)
+    remote_headers(mut p, 3, common("POST"), false)
+    remote_headers(mut p, 5, common("POST"), false)
+    // 65,535 bytes across streams 1 and 3 fill the connection window exactly, each stream
+    // within its own and nothing consumed; one byte on stream 5 overruns it.
+    remote_data(mut p, 1, xs(16384), false)
+    remote_data(mut p, 1, xs(16384), false)
+    remote_data(mut p, 3, xs(16384), false)
+    remote_data(mut p, 3, xs(16383), false)
+    if let Some(_) = p.err {
+        return fail(string.from("connection"), string.from("failed inside the window"))
+    }
+    remote_data(mut p, 5, xs(1), false)
+    if !conn_failed(p, FlowControl) {
+        return fail(string.from("connection"), string.from("overrun is not FLOW_CONTROL_ERROR"))
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// A11: the closed-stream race.
+@test
+pub fn engine_cancel_race_is_ignored() -> Result[(), String] {
+    let mut l = h2.limits()
+    l.connection_window = 65535
+    let mut p = client(l)
+    let s1 = result.unwrap(engine.open(mut p.c, request(), true, mut p.out))
+    result.unwrap(engine.reset(mut p.c, s1, Cancel, mut p.out))
+    list.clear(mut p.events)
+    let from = list.len(p.out)
+    remote_headers(mut p, s1, string.from(":status: 200\nx-race: late\n"), false)
+    remote_data(mut p, s1, xs(16384), false)
+    remote_data(mut p, s1, xs(16384), false)
+    remote_data(mut p, s1, xs(16384), false)
+    remote_data(mut p, s1, xs(16383), false)
+    remote_headers(mut p, s1, string.from("x-trailer: t\n"), true)
+    if let Some(_) = p.err {
+        return fail(string.from("race"), string.from("late frames killed the connection"))
+    }
+    for e in p.events {
+        if e != Ignored {
+            return fail(string.from("race"), string.from("a late frame was not Ignored"))
+        }
+    }
+    // Discarded DATA is credited at once: 65,535 bytes with the half-window rule (32,767)
+    // flush at 32,768 and at 65,535 - 32,768 = 32,767.
+    if credited(p.out, from, 0) != 65535 {
+        return fail(string.from("race"), string.from("connection window not fully credited"))
+    }
+    // HPACK in sync: the next response reuses the late head's dynamic entries.
+    list.clear(mut p.events)
+    let s3 = result.unwrap(engine.open(mut p.c, request(), true, mut p.out))
+    remote_headers(mut p, s3, string.from(":status: 200\nx-race: late\n"), true)
+    if list.len(p.events) != 1 || p.events[0] != Head(stream: s3, end_stream: true) {
+        return fail(string.from("race"), string.from("next response is not its Head"))
+    }
+    if !same_fields(engine.fields(p.c), text_fields(b":status: 200\nx-race: late\n")) {
+        return fail(string.from("race"), string.from("HPACK out of sync after the race"))
+    }
+    // The same frames on a stream the peer ended are strict errors (§3.5).
+    remote_data(mut p, s3, b"late", false)
+    let mut strict = false
+    for e in p.events {
+        if let StreamError(stream, code: StreamClosed, ..) = e {
+            strict = stream == s3
+        }
+    }
+    if !strict {
+        return fail(string.from("peer-ended"), string.from("DATA is not stream STREAM_CLOSED"))
+    }
+    remote_headers(mut p, s3, string.from("x-trailer: t\n"), true)
+    if !conn_failed(p, StreamClosed) {
+        return fail(string.from("peer-ended"), string.from("HEADERS is not conn STREAM_CLOSED"))
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// A12: floods end in ENHANCE_YOUR_CALM after a count derived from Limits.
+fn calm(p: Peer) -> bool {
+    conn_failed(p, EnhanceYourCalm)
+}
+
+@test
+pub fn engine_continuation_flood_is_calm() -> Result[(), String] {
+    let l = h2.limits()
+    let mut p = server(l, 65535)
+    push_frame(mut p, frame.HEADERS, frame.END_STREAM, 1, b"\x82")
+    // continuation_max (8) CONTINUATION frames are admitted; the 9th is the flood.
+    for _ in 0u64 .. l.continuation_max {
+        push_frame(mut p, frame.CONTINUATION, 0, 1, b"\x84")
+    }
+    if let Some(_) = p.err {
+        return fail(string.from("continuation"), string.from("failed within continuation_max"))
+    }
+    push_frame(mut p, frame.CONTINUATION, 0, 1, b"\x86")
+    if !calm(p) {
+        return fail(string.from("continuation"), string.from("frame max+1 is not calm"))
+    }
+    // A block over header_block_max (16,384) across frames.
+    let mut q = server(l, 65535)
+    let mut big: Bytes = list.new()
+    list.fill(mut big, 16384, 0x82)
+    push_frame(mut q, frame.HEADERS, frame.END_STREAM, 1, big)
+    push_frame(mut q, frame.CONTINUATION, 0, 1, b"\x82")
+    if !calm(q) {
+        return fail(string.from("block"), string.from("a block over header_block_max is not calm"))
+    }
+    Ok(())
+}
+
+/// Rapid reset: every peer RST_STREAM of a peer stream is a nuisance frame. The client's
+/// SETTINGS was one, so the RST that makes nuisance_max + 1 is number nuisance_max.
+@test
+pub fn engine_rapid_reset_is_calm() -> Result[(), String] {
+    let l = h2.limits()
+    let mut p = server(l, 65535)
+    let mut id: u32 = 1
+    let n: u32 = int.narrow(l.nuisance_max)
+    for k in 1u32 .. n + 1 {
+        remote_headers(mut p, id, common("GET"), false)
+        let mut b: Bytes = list.new()
+        frame.write_rst_stream(id, 0x8, mut b)
+        push(mut p, b)
+        if k < n {
+            if let Some(_) = p.err {
+                return fail(string.from("rapid reset"), string.from("failed before the budget"))
+            }
+        }
+        engine.drained(mut p.c)
+        id += 2
+    }
+    if !calm(p) {
+        return fail(string.from("rapid reset"), string.from("not calm at nuisance_max resets"))
+    }
+    Ok(())
+}
+
+/// PING without drained: SETTINGS ACK and each PING ACK are reactions; the PING that makes
+/// reaction_max + 1 is number reaction_max. out grows by at most reaction_max x 17 + 9
+/// engine-made bytes plus the final GOAWAY (17).
+@test
+pub fn engine_ping_backlog_is_calm() -> Result[(), String] {
+    let l = h2.limits()
+    let mut p = server(l, 65535)
+    let before = list.len(p.out)
+    for k in 1u64 .. l.reaction_max + 1 {
+        ping_raw(mut p)
+        if k < l.reaction_max {
+            if let Some(_) = p.err {
+                return fail(string.from("ping"), string.from("failed before the backlog bound"))
+            }
+        }
+    }
+    if !calm(p) {
+        return fail(string.from("ping"), string.from("not calm at reaction_max PINGs"))
+    }
+    if list.len(p.out) - before > l.reaction_max * 17 + 9 + 17 {
+        return fail(string.from("ping"), string.from("out grew past the backlog bound"))
+    }
+    Ok(())
+}
+
+fn ping_raw(mut p: Peer) {
+    let mut b: Bytes = list.new()
+    frame.write_ping(false, zeros(), mut b)
+    push(mut p, b)
+}
+
+/// PING and SETTINGS storms with drained but no tick: the nuisance budget. The client's
+/// SETTINGS was one nuisance frame, so storm frame nuisance_max is the flood.
+@test
+pub fn engine_storms_without_tick_are_calm() -> Result[(), String] {
+    let l = h2.limits()
+    for kind in 0u64 .. 3 {
+        let mut p = server(l, 65535)
+        if kind == 2 {
+            remote_headers(mut p, 1, common("POST"), false)
+        }
+        for k in 1u64 .. l.nuisance_max + 1 {
+            match kind {
+                0 => ping_raw(mut p),
+                1 => {
+                    let mut b: Bytes = list.new()
+                    frame.write_settings(list.new(), mut b)
+                    push(mut p, b)
+                },
+                _ => remote_data(mut p, 1, list.new(), false),
+            }
+            engine.drained(mut p.c)
+            if k < l.nuisance_max {
+                if let Some(_) = p.err {
+                    return fail(string.from("storm"), string.from("failed before the budget"))
+                }
+            }
+        }
+        if !calm(p) {
+            return fail(string.from("storm"), string.from("not calm at nuisance_max frames"))
+        }
+    }
+    // The same storm with tick after every frame never ends the connection.
+    let mut q = server(l, 65535)
+    for _ in 0u64 .. 2 * l.nuisance_max {
+        ping_raw(mut q)
+        engine.drained(mut q.c)
+        engine.tick(mut q.c)
+    }
+    if let Some(_) = q.err {
+        return fail(string.from("storm"), string.from("ticked PINGs ended the connection"))
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// A13: funding. engine.new reserves everything; nothing after it allocates.
+@test
+pub fn engine_reservation_is_exact() -> Result[(), String] {
+    let l = h2.limits()
+    let n = engine.reservation(l)
+    let short = bound bytes n - 1 {
+        match engine.new(Server, h2.limits()) {
+            Error(NoRoom(_)) => true,
+            _ => false,
+        }
+    }
+    if let Ok(true) = short {} else {
+        return fail(string.from("funding"), string.from("reservation - 1 does not refuse"))
+    }
+    // The corpus: every twin row's client bytes, with the twin handler's answers, fed to a
+    // fresh engine under exactly reservation(l), out reserved outside.
+    let runs = twin_rows(Collect)?
+    let status = text_fields(b":status: 200\n")
+    for input in runs.corpus {
+        let mut out: Bytes = list.with_capacity(1 << 20)
+        let ran = bound bytes n {
+            let mut c = result.unwrap(engine.new(Server, h2.limits()))
+            engine.start(mut c, mut out)
+            let mut at: u64 = 0
+            loop {
+                match engine.receive(mut c, input, mut at, mut out) {
+                    Ok(NeedMore) => break,
+                    Ok(Head(stream: s, end_stream: true)) => {
+                        let _ = engine.send_headers(mut c, s, status, false, mut out)
+                        let _ = engine.send_data(mut c, s, input, 0, 18, true, 1 << 20, mut out)
+                    },
+                    Ok(Data(stream: s, lo, hi, ..)) => engine.consumed(mut c, s, hi - lo, mut out),
+                    Ok(_) => {},
+                    Error(_) => break,
+                }
+                engine.drained(mut c)
+            }
+            true
+        }
+        if let Ok(true) = ran {} else {
+            return fail(string.from("funding"), string.from("the corpus allocated after new"))
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// A14: send-side validation refuses before any byte and before the encoder moves.
+fn refuses(label: String, server_side: bool, text: String, end_stream: bool, want: engine.Fault) ->
+    Result[(), String] {
+    let f = text_fields(string.as_bytes(text))
+    let mut p = if server_side {
+        server(h2.limits(), 65535)
+    } else {
+        client(h2.limits())
+    }
+    if server_side {
+        remote_headers(mut p, 1, common("GET"), true)
+    }
+    let before = list.len(p.out)
+    let got = if server_side {
+        engine.send_headers(mut p.c, 1, f, end_stream, mut p.out)
+    } else {
+        match engine.open(mut p.c, f, end_stream, mut p.out) {
+            Ok(_) => Ok(()),
+            Error(e) => Error(e),
+        }
+    }
+    if got != Error(Message(want)) {
+        return fail(label, string.from("not refused with its fault"))
+    }
+    if list.len(p.out) != before {
+        return fail(label, string.from("bytes written before the refusal"))
+    }
+    // The encoder did not move: a valid head now decodes exactly on the far side.
+    let ok = if server_side {
+        text_fields(b":status: 200\nx-after: refusal\n")
+    } else {
+        text_fields(string.as_bytes(with(common("GET"), "x-after: refusal\n")))
+    }
+    if server_side {
+        result.unwrap(engine.send_headers(mut p.c, 1, ok, true, mut p.out))
+    } else {
+        let _ = result.unwrap(engine.open(mut p.c, ok, true, mut p.out))
+    }
+    let h = frame.read_header(p.out, before)
+    let mut d = result.unwrap(hpack.decoder(4096, 16384))
+    let mut got_f = result.unwrap(hpack.fields(1024, 16))
+    let lo = before + 9
+    let hi = lo + int.widen(h.length)
+    match hpack.decode(mut d, p.out, lo, hi, 65536, mut got_f) {
+        Ok(Whole) => {},
+        _ => return fail(label, string.from("the next head does not decode")),
+    }
+    if !same_fields(got_f, ok) {
+        return fail(label, string.from("encoder moved on a refusal"))
+    }
+    Ok(())
+}
+
+@test
+pub fn engine_send_validation_refuses_every_fault() -> Result[(), String] {
+    let get_head = common("GET")
+    refuses("uppercase", true, string.from(":status: 200\nX-A: b\n"), true, UppercaseName)?
+    refuses("bad name", true, string.from(":status: 200\nx a: b\n"), true, BadName)?
+    refuses("bad value", true, string.from(":status: 200\nx-a: b\r\n"), true, BadValue)?
+    refuses("pseudo after regular", true, string.from("x-a: b\n:status: 200\n"), true,
+        PseudoAfterRegular)?
+    refuses("unknown pseudo", true, string.from(":status: 200\n:x: y\n"), true, UnknownPseudo)?
+    refuses("duplicate", true, string.from(":status: 200\n:status: 200\n"), true, DuplicatePseudo)?
+    refuses("missing", true, string.from("x-a: b\n"), true, MissingPseudo)?
+    refuses("wrong direction", true, string.from(":status: 200\n:path: /\n"), true,
+        WrongDirectionPseudo)?
+    refuses("connection", true, string.from(":status: 200\nconnection: close\n"), true,
+        ConnectionSpecific)?
+    refuses("te", true, string.from(":status: 200\nte: gzip\n"), true, TeNotTrailers)?
+    refuses("bad status", true, string.from(":status: 20\n"), true, BadStatus)?
+    refuses("1xx with end", true, string.from(":status: 103\n"), true, BadStatus)?
+    refuses("bad content-length", true, string.from(":status: 200\ncontent-length: x\n"), true,
+        BadContentLength)?
+    refuses("content-length without body", true, string.from(":status: 200\ncontent-length: 5\n"),
+        true, ContentLengthMismatch)?
+    refuses("empty path", false, string.from(":method: GET\n:scheme: http\n:path: \n"), true,
+        EmptyPath)?
+    refuses("request with status", false, with(get_head, ":status: 200\n"), true,
+        WrongDirectionPseudo)?
+    refuses("request missing method", false, string.from(":scheme: http\n:path: /\n"), true,
+        MissingPseudo)?
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// A15: GOAWAY.
+@test
+pub fn engine_goaway_reports_unprocessed_streams() -> Result[(), String] {
+    let mut p = client(h2.limits())
+    let mut ids: List[u32] = list.new()
+    for _ in 0u64 .. 4 {
+        list.push(mut ids, result.unwrap(engine.open(mut p.c, request(), false, mut p.out)))
+    }
+    list.clear(mut p.events)
+    // GOAWAY(last 3): streams 5 and 7 were not processed; 1 and 3 live on.
+    let mut b: Bytes = list.new()
+    frame.write_goaway(3, 0x0, b"bye", mut b)
+    push(mut p, b)
+    let mut want: List[engine.Event] = list.new()
+    list.push(mut want, GoAway(last_stream: 3, code: NoError))
+    list.push(mut want, Unprocessed(stream: 5))
+    list.push(mut want, Unprocessed(stream: 7))
+    if p.events != want {
+        return fail(string.from("goaway"), string.from("not GoAway then Unprocessed 5, 7"))
+    }
+    if engine.debug(p.c) != b"bye" {
+        return fail(string.from("goaway"), string.from("debug text lost"))
+    }
+    if engine.state(p.c, 1) != HalfClosedLocal && engine.state(p.c, 1) != Open {
+        return fail(string.from("goaway"), string.from("a processed stream was closed"))
+    }
+    match engine.open(mut p.c, request(), true, mut p.out) {
+        Error(GoingAway) => {},
+        _ => return fail(string.from("goaway"), string.from("open after GOAWAY not GoingAway")),
+    }
+    // Lowering is allowed; raising is a connection PROTOCOL_ERROR.
+    list.clear(mut b)
+    frame.write_goaway(1, 0x0, list.new(), mut b)
+    push(mut p, b)
+    list.clear(mut b)
+    frame.write_goaway(5, 0x0, list.new(), mut b)
+    push(mut p, b)
+    if !conn_failed(p, Protocol) {
+        return fail(string.from("goaway"), string.from("raising last_stream is not an error"))
+    }
+    Ok(())
+}
+
+@test
+pub fn engine_goaway_sent_gives_minimal_processing() -> Result[(), String] {
+    let mut p = server(h2.limits(), 65535)
+    remote_headers(mut p, 1, common("GET"), false)
+    engine.goaway(mut p.c, NoError, list.new(), mut p.out)
+    list.clear(mut p.events)
+    // Stream 3 is above the announced last stream (1): its block is decoded and ignored.
+    remote_headers(mut p, 3, with(common("GET"), "x-late: 1\n"), true)
+    if list.len(p.events) != 1 || p.events[0] != Ignored {
+        return fail(string.from("goaway sent"), string.from("a higher stream was not Ignored"))
+    }
+    // HPACK in sync: stream 1's trailers reuse the late block's entry.
+    remote_headers(mut p, 1, string.from("x-late: 1\n"), true)
+    if list.len(p.events) != 2 || p.events[1] != Trailers(stream: 1) {
+        return fail(string.from("goaway sent"), string.from("stream 1 trailers lost"))
+    }
+    if !same_fields(engine.fields(p.c), text_fields(b"x-late: 1\n")) {
+        return fail(string.from("goaway sent"), string.from("HPACK out of sync"))
+    }
+    Ok(())
+}

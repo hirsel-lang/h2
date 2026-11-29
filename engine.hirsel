@@ -1,0 +1,1638 @@
+// The HTTP/2 connection state machine (RFC 9113): preface, frame reassembly, the
+// CONTINUATION lockstep, streams, flow control, SETTINGS, PING and GOAWAY. Bytes in, events
+// and bytes out; no clock, no randomness, no ambient state. Every byte of storage is
+// reserved by new; afterwards only the caller's out grows.
+pub type StreamState: key = Idle | Open | HalfClosedLocal | HalfClosedRemote | Closed
+
+pub type Refusal = BadLimit(h2.LimitField) | NoRoom(Capacity)
+
+pub type Event: key = NeedMore | Ignored | PeerSettings | SettingsAcked | Head(stream: u32,
+    end_stream: bool) | Informational(stream: u32) | Trailers(stream: u32) | Data(stream: u32,
+    lo: u64, hi: u64, end_stream: bool) | PeerReset(stream: u32, code: h2.Code) | StreamError(
+    stream: u32, code: h2.Code, why: StreamReason) | Writable(stream: u32) | Pong(Inline[u8, 8])
+    | GoAway(last_stream: u32, code: h2.Code) | Unprocessed(stream: u32)
+
+pub type ConnError: key {
+    code: h2.Code,
+    why: ConnReason
+}
+
+pub type ConnReason: key = BadPreface | FrameTooLarge | FrameLength(u8) | StreamZero(u8)
+    | NonZeroStream(u8) | BadPadding | ContinuationExpected | ContinuationUnexpected | IdleStream(
+    u8) | EvenStream | StreamIdRegressed | ClosedStream | Push | Hpack(hpack.HpackError)
+    | HeaderBlockTooLarge | ContinuationFlood | SettingValue(u16) | UnsolicitedAck | WindowOverflow
+    | ZeroIncrement | ReceiveWindow | GoAwayRaised | Flood | Backlog | SettingsTimeout | Local
+
+pub type StreamReason: key = Malformed(Fault) | HeaderListTooLarge | HalfClosed | Closed | Refused
+    | WindowOverflow | ZeroIncrement | ReceiveWindow | FrameLength | SelfDependency
+
+pub type SendRefusal: key = Dead | GoingAway | StreamLimit | IdsExhausted | NotOpen(StreamState)
+    | WrongRole | Message(Fault) | HeaderListTooLarge(u64) | Phase
+
+/// The wire code of a connection error reason (RFC 9113 §7). Local carries the caller's.
+pub fn conn_code(r: ConnReason) -> h2.Code {
+    match r {
+        FrameTooLarge => FrameSize,
+        FrameLength(_) => FrameSize,
+        Hpack(_) => Compression,
+        WindowOverflow => FlowControl,
+        ReceiveWindow => FlowControl,
+        SettingValue(4) => FlowControl,
+        ClosedStream => StreamClosed,
+        HeaderBlockTooLarge => EnhanceYourCalm,
+        ContinuationFlood => EnhanceYourCalm,
+        Flood => EnhanceYourCalm,
+        Backlog => EnhanceYourCalm,
+        SettingsTimeout => SettingsTimeout,
+        _ => Protocol,
+    }
+}
+
+/// The wire code of a stream error reason.
+pub fn stream_code(r: StreamReason) -> h2.Code {
+    match r {
+        Malformed(_) => Protocol,
+        HeaderListTooLarge => EnhanceYourCalm,
+        HalfClosed => StreamClosed,
+        Closed => StreamClosed,
+        Refused => RefusedStream,
+        WindowOverflow => FlowControl,
+        ZeroIncrement => Protocol,
+        ReceiveWindow => FlowControl,
+        FrameLength => FrameSize,
+        SelfDependency => Protocol,
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// State.
+/// Where a stream's message is, per direction: the head (a client's receive side also
+/// admits 1xx) is next, the body is, or the side has ended.
+type Phase: key = HeadNext | BodyNext | Ended
+
+type Stream: key {
+    id: u32,
+    state: StreamState,
+    send_window: i64,
+    recv_window: i64,
+    recv_unacked: u64,
+    delivered: u64,
+    recv_phase: Phase,
+    send_phase: Phase,
+    recv_length: Option[u64],
+    data_seen: bool,
+    send_length: Option[u64],
+    wake: bool,
+    gone: bool
+}
+
+/// The receive phase: what the next input bytes are.
+type Rx: key = RxPreface(got: u64) | RxHeader(got: u64) | RxFixed(h: frame.Header, need: u64,
+    got: u64) | RxData(stream: u32, left: u64, pad: u64, end_stream: bool) | RxBlock(left: u64,
+    pad: u64, end_headers: bool) | RxEntries(left: u64, got: u64) | RxDebug(left: u64) | RxSkip(
+    left: u64) | RxDead
+
+type Expect: key = AnyFrame | Continuation(stream: u32, frames: u64)
+
+pub opaque type Connection: send {
+    role: h2.Role,
+    l: h2.Limits,
+    rx: Rx,
+    carry: Inline[u8, 16],
+    expect: Expect,
+    started: bool,
+    got_settings: bool,
+    block: Bytes,
+    block_stream: u32,
+    block_end_stream: bool,
+    block_dependency: Option[u32],
+    decoder: hpack.Decoder,
+    encoder: hpack.Encoder,
+    fields: hpack.Fields,
+    send_block: Bytes,
+    streams: List[Stream],
+    live: u64,
+    peer_live: u64,
+    local_live: u64,
+    peer_last: u32,
+    local_next: u32,
+    memory: List[u32],
+    memory_head: u64,
+    memory_count: u64,
+    peer: h2.Settings,
+    settings_initial: u32,
+    unacked: bool,
+    acked: bool,
+    conn_send: i64,
+    conn_recv: i64,
+    conn_unacked: u64,
+    goaway_sent: Option[u32],
+    goaway_received: Option[u32],
+    goaway_code: u32,
+    debug: Bytes,
+    nuisance: u64,
+    reactions: u64,
+    pending: u64,
+    dead: Option[ConnError]
+}
+
+const DEFAULT_WINDOW: i64 = 65535
+
+const WINDOW_MAX: i64 = 2147483647
+
+fn decoder_storage(l: h2.Limits) -> u64 {
+    if l.header_table_size < 4096 {
+        4096
+    } else {
+        l.header_table_size
+    }
+}
+
+fn stream_slots(l: h2.Limits) -> u64 {
+    l.max_concurrent_streams + l.local_streams_max
+}
+
+/// The send scratch: a header block encodes to at most its RFC 7541 size plus two size
+/// updates, and blocks are refused above header_block_max.
+fn send_block_len(l: h2.Limits) -> u64 {
+    l.header_block_max + 16
+}
+
+/// The exact logical charge of new(role, l) under charge-v1, for l within check_limits.
+pub fn reservation(l: h2.Limits) -> u64 {
+    option.unwrap(charge.seq(1, l.header_block_max)) + hpack.decoder_charge(decoder_storage(l),
+        l.header_block_max) + hpack.encoder_charge(l.encoder_table_max) + hpack.fields_charge(
+        l.max_header_list_size, l.max_header_list_size / hpack.FIELD_OVERHEAD) + option.unwrap(
+        charge.seq(1, send_block_len(l))) + option.unwrap(charge.seq(bytes[Stream], stream_slots(
+        l))) + option.unwrap(charge.seq(4, l.peer_closed_memory)) + option.unwrap(charge.seq(1,
+        l.goaway_debug_max))
+}
+
+/// A connection for role with every buffer reserved from l. Nothing a peer sends changes
+/// an allocation afterwards.
+pub fn new(role: h2.Role, take l: h2.Limits) -> Result[Connection, Refusal] {
+    match h2.check_limits(l) {
+        Ok(()) => {},
+        Error(f) => return Error(BadLimit(f)),
+    }
+    match build(role, l) {
+        Ok(c) => Ok(take c),
+        Error(e) => Error(NoRoom(e)),
+    }
+}
+
+fn build(role: h2.Role, l: h2.Limits) -> Result[Connection, Capacity] {
+    let mut block: Bytes = list.new()
+    list.try_reserve(mut block, l.header_block_max)?
+    let decoder = hpack.decoder(decoder_storage(l), l.header_block_max)?
+    let encoder = hpack.encoder(l.encoder_table_max)?
+    let field_list = hpack.fields(l.max_header_list_size, l.max_header_list_size /
+        hpack.FIELD_OVERHEAD)?
+    let mut send_block: Bytes = list.new()
+    list.try_reserve(mut send_block, send_block_len(l))?
+    let mut streams: List[Stream] = list.new()
+    list.try_reserve(mut streams, stream_slots(l))?
+    let mut memory: List[u32] = list.new()
+    list.try_reserve(mut memory, l.peer_closed_memory)?
+    list.fill(mut memory, l.peer_closed_memory, 0)
+    let mut debug_text: Bytes = list.new()
+    list.try_reserve(mut debug_text, l.goaway_debug_max)?
+    let rx: Rx = match role {
+        Server => RxPreface(got: 0),
+        Client => RxHeader(got: 0),
+    }
+    let local_next: u32 = match role {
+        Client => 1,
+        Server => 2,
+    }
+    let conn_recv: i64 = int.narrow(l.connection_window)
+    Ok(Connection(role, l, rx, carry: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        expect: AnyFrame, started: false, got_settings: false, block: take block, block_stream: 0,
+        block_end_stream: false, block_dependency: None, decoder: take decoder,
+        encoder: take encoder, fields: take field_list, send_block: take send_block,
+        streams: take streams, live: 0, peer_live: 0, local_live: 0, peer_last: 0, local_next,
+        memory: take memory, memory_head: 0, memory_count: 0, peer: h2.initial_settings(),
+        settings_initial: 65535, unacked: false, acked: false, conn_send: DEFAULT_WINDOW, conn_recv,
+        conn_unacked: 0, goaway_sent: None, goaway_received: None, goaway_code: 0,
+        debug: take debug_text, nuisance: 0, reactions: 0, pending: 0, dead: None))
+}
+
+/// Writes the connection preface (client), our SETTINGS, and the connection window's
+/// increment above 65535. Once; later calls write nothing.
+pub fn start(mut c: Connection, mut out: Bytes) {
+    if c.started {
+        return
+    }
+    c.started = true
+    if c.role == Client {
+        list.append(mut out, string.as_bytes(frame.PREFACE))
+    }
+    frame.write_header(frame.Header(length: 36, kind: frame.SETTINGS, flags: 0, stream: 0), mut out)
+    setting(frame.SETTINGS_HEADER_TABLE_SIZE, c.l.header_table_size, mut out)
+    setting(frame.SETTINGS_ENABLE_PUSH, 0, mut out)
+    setting(frame.SETTINGS_MAX_CONCURRENT_STREAMS, c.l.max_concurrent_streams, mut out)
+    setting(frame.SETTINGS_INITIAL_WINDOW_SIZE, c.l.initial_window_size, mut out)
+    setting(frame.SETTINGS_MAX_FRAME_SIZE, c.l.max_frame_size, mut out)
+    setting(frame.SETTINGS_MAX_HEADER_LIST_SIZE, c.l.max_header_list_size, mut out)
+    c.unacked = true
+    if c.l.connection_window > 65535 {
+        frame.write_window_update(0, int.narrow(c.l.connection_window - 65535), mut out)
+    }
+}
+
+fn setting(id: u16, value: u64, mut out: Bytes) {
+    let v: u32 = int.narrow(value)
+    list.put_word_be(mut out, id)
+    list.put_word_be(mut out, v)
+}
+
+// ---------------------------------------------------------------------------------------
+// Streams.
+fn peer_initiated(c: Connection, id: u32) -> bool {
+    match c.role {
+        Server => id % 2 == 1,
+        Client => id % 2 == 0,
+    }
+}
+
+fn find(c: Connection, id: u32) -> Option[u64] {
+    for i in 0u64 .. list.len(c.streams) {
+        if c.streams[i].id == id && !c.streams[i].gone {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn remembered(c: Connection, id: u32) -> bool {
+    let n = list.len(c.memory)
+    for k in 0u64 .. c.memory_count {
+        if c.memory[(c.memory_head + k) % n] == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Records id as closed by a signal the peer has seen; the oldest is forgotten.
+fn remember(mut c: Connection, id: u32) {
+    let n = list.len(c.memory)
+    if n == 0 {
+        return
+    }
+    if c.memory_count == n {
+        c.memory_head = (c.memory_head + 1) % n
+        c.memory_count -= 1
+    }
+    c.memory[(c.memory_head + c.memory_count) % n] = id
+    c.memory_count += 1
+}
+
+/// Drops the record at slot i; live counts follow.
+fn drop_slot(mut c: Connection, i: u64) {
+    let s = c.streams[i]
+    if !s.gone {
+        c.live -= 1
+        if peer_initiated(c, s.id) {
+            c.peer_live -= 1
+        } else {
+            c.local_live -= 1
+        }
+    }
+    let last = list.len(c.streams) - 1
+    c.streams[i] = c.streams[last]
+    list.truncate(mut c.streams, last)
+}
+
+fn insert(mut c: Connection, id: u32, st: StreamState, local: bool) -> u64 {
+    let recv: i64 = if c.acked {
+        int.narrow(c.l.initial_window_size)
+    } else {
+        DEFAULT_WINDOW
+    }
+    let send: i64 = int.widen(c.peer.initial_window_size)
+    list.push(mut c.streams, Stream(id, state: st, send_window: send, recv_window: recv,
+        recv_unacked: 0, delivered: 0, recv_phase: HeadNext, send_phase: HeadNext,
+        recv_length: None, data_seen: false, send_length: None, wake: false, gone: false))
+    c.live += 1
+    if local {
+        c.local_live += 1
+    } else {
+        c.peer_live += 1
+    }
+    list.len(c.streams) - 1
+}
+
+/// The state of an id with no record: idle or closed, by RFC 9113 §5.1.1's id order.
+fn idle(c: Connection, id: u32) -> bool {
+    if peer_initiated(c, id) {
+        match c.role {
+            Server => id > c.peer_last,
+            Client => true,
+        }
+    } else {
+        id >= c.local_next
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Errors and reactions.
+fn conn_error(mut c: Connection, why: ConnReason, mut out: Bytes) -> ConnError {
+    let e = ConnError(code: conn_code(why), why)
+    die(mut c, e, b"", mut out)
+    e
+}
+
+fn die(mut c: Connection, e: ConnError, debug_text: Bytes, mut out: Bytes) {
+    frame.write_goaway(c.peer_last, h2.code_wire(e.code), debug_text, mut out)
+    c.dead = Some(e)
+    c.rx = RxDead
+}
+
+/// One engine-made frame was appended by receive.
+fn react(mut c: Connection, mut out: Bytes) -> Result[(), ConnError] {
+    c.reactions += 1
+    if c.reactions > c.l.reaction_max {
+        return Error(conn_error(mut c, Backlog, mut out))
+    }
+    Ok(())
+}
+
+fn nuisance(mut c: Connection, mut out: Bytes) -> Result[(), ConnError] {
+    c.nuisance += 1
+    if c.nuisance > c.l.nuisance_max {
+        return Error(conn_error(mut c, Flood, mut out))
+    }
+    Ok(())
+}
+
+/// RST_STREAM for id, the record (if any) closed and not remembered.
+fn stream_error(mut c: Connection, id: u32, why: StreamReason, mut out: Bytes) -> Result[Event,
+    ConnError] {
+    let code = stream_code(why)
+    frame.write_rst_stream(id, h2.code_wire(code), mut out)
+    if let Some(i) = find(c, id) {
+        drop_slot(mut c, i)
+    }
+    react(mut c, mut out)?
+    Ok(StreamError(stream: id, code, why))
+}
+
+// ---------------------------------------------------------------------------------------
+// Receive-side flow control.
+fn recv_target(c: Connection) -> u64 {
+    if c.acked {
+        c.l.initial_window_size
+    } else {
+        65535
+    }
+}
+
+/// Returns n bytes of connection credit; a WINDOW_UPDATE once half the window is owed.
+fn credit_conn(mut c: Connection, n: u64, reaction: bool, mut out: Bytes) -> Result[(), ConnError] {
+    c.conn_unacked += n
+    if c.conn_unacked > 0 && c.conn_unacked >= c.l.connection_window / 2 {
+        frame.write_window_update(0, int.narrow(c.conn_unacked), mut out)
+        let k: i64 = int.narrow(c.conn_unacked)
+        c.conn_recv += k
+        c.conn_unacked = 0
+        if reaction {
+            react(mut c, mut out)?
+        }
+    }
+    Ok(())
+}
+
+fn credit_stream(mut c: Connection, i: u64, n: u64, reaction: bool, mut out: Bytes) -> Result[(),
+    ConnError] {
+    c.streams[i].recv_unacked += n
+    let s = c.streams[i]
+    let owed = s.recv_unacked
+    if owed > 0 && owed >= recv_target(c) / 2 && s.recv_phase != Ended {
+        frame.write_window_update(s.id, int.narrow(owed), mut out)
+        let k: i64 = int.narrow(owed)
+        c.streams[i].recv_window += k
+        c.streams[i].recv_unacked = 0
+        if reaction {
+            react(mut c, mut out)?
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// Receive.
+/// Consumes input[at..] until one event. The caller loops until NeedMore.
+pub fn receive(mut c: Connection, input: Bytes, mut at: u64, mut out: Bytes) -> Result[Event,
+    ConnError] {
+    if let Some(e) = c.dead {
+        return Error(e)
+    }
+    if c.pending > 0 {
+        return Ok(next_pending(mut c))
+    }
+    let end = list.len(input)
+    loop {
+        match c.rx {
+            RxDead => {
+                let Some(e) = c.dead else {
+                    return Ok(NeedMore)
+                }
+                return Error(e)
+            },
+            RxPreface(got) => {
+                if at == end {
+                    return Ok(NeedMore)
+                }
+                let p = string.as_bytes(frame.PREFACE)
+                let mut g = got
+                while g < 24 && at < end {
+                    if input[at] != p[g] {
+                        return Error(conn_error(mut c, BadPreface, mut out))
+                    }
+                    g += 1
+                    at += 1
+                }
+                c.rx = if g == 24 {
+                    RxHeader(got: 0)
+                } else {
+                    RxPreface(got: g)
+                }
+            },
+            RxHeader(got) => {
+                if at == end {
+                    return Ok(NeedMore)
+                }
+                let g = fill_carry(mut c, got, 9, input, mut at)
+                if g < 9 {
+                    c.rx = RxHeader(got: g)
+                    continue
+                }
+                let h = carried_header(c)
+                c.rx = RxHeader(got: 0)
+                if let Some(ev) = on_header(mut c, h, mut out)? {
+                    return Ok(ev)
+                }
+            },
+            RxFixed(h, need, got) => {
+                if at == end {
+                    return Ok(NeedMore)
+                }
+                let g = fill_carry(mut c, got, need, input, mut at)
+                if g < need {
+                    c.rx = RxFixed(h, need, got: g)
+                    continue
+                }
+                if let Some(ev) = on_fixed(mut c, h, mut out)? {
+                    return Ok(ev)
+                }
+            },
+            RxData(stream, left, pad, end_stream) => {
+                if at == end {
+                    return Ok(NeedMore)
+                }
+                let n = if end - at < left {
+                    end - at
+                } else {
+                    left
+                }
+                let lo = at
+                at += n
+                let rest = left - n
+                c.rx = if rest > 0 {
+                    RxData(stream, left: rest, pad, end_stream)
+                } else if pad > 0 {
+                    RxSkip(left: pad)
+                } else {
+                    RxHeader(got: 0)
+                }
+                return data_chunk(mut c, stream, lo, at, rest == 0 && end_stream, mut out)
+            },
+            RxBlock(left, pad, end_headers) => {
+                if left > 0 {
+                    if at == end {
+                        return Ok(NeedMore)
+                    }
+                    let n = if end - at < left {
+                        end - at
+                    } else {
+                        left
+                    }
+                    list.append(mut c.block, list.slice(input, at, at + n))
+                    at += n
+                    c.rx = RxBlock(left: left - n, pad, end_headers)
+                    continue
+                }
+                if pad > 0 {
+                    if at == end {
+                        return Ok(NeedMore)
+                    }
+                    let n = if end - at < pad {
+                        end - at
+                    } else {
+                        pad
+                    }
+                    at += n
+                    c.rx = RxBlock(left: 0, pad: pad - n, end_headers)
+                    continue
+                }
+                c.rx = RxHeader(got: 0)
+                if end_headers {
+                    return finish_block(mut c, mut out)
+                }
+            },
+            RxEntries(left, got) => {
+                if left == 0 {
+                    c.rx = RxHeader(got: 0)
+                    return settings_done(mut c, mut out)
+                }
+                if at == end {
+                    return Ok(NeedMore)
+                }
+                let g = fill_carry(mut c, got, 6, input, mut at)
+                if g < 6 {
+                    c.rx = RxEntries(left, got: g)
+                    continue
+                }
+                c.rx = RxEntries(left: left - 6, got: 0)
+                apply_setting(mut c, mut out)?
+            },
+            RxDebug(left) => {
+                if left == 0 {
+                    c.rx = RxHeader(got: 0)
+                    return Ok(goaway_done(mut c))
+                }
+                if at == end {
+                    return Ok(NeedMore)
+                }
+                let n = if end - at < left {
+                    end - at
+                } else {
+                    left
+                }
+                let room = c.l.goaway_debug_max - list.len(c.debug)
+                let keep = if n < room {
+                    n
+                } else {
+                    room
+                }
+                list.append(mut c.debug, list.slice(input, at, at + keep))
+                at += n
+                c.rx = RxDebug(left: left - n)
+            },
+            RxSkip(left) => {
+                if left == 0 {
+                    c.rx = RxHeader(got: 0)
+                    continue
+                }
+                if at == end {
+                    return Ok(NeedMore)
+                }
+                let n = if end - at < left {
+                    end - at
+                } else {
+                    left
+                }
+                at += n
+                c.rx = RxSkip(left: left - n)
+            },
+        }
+    }
+}
+
+/// Copies input bytes into the carry until it holds want bytes; the new count.
+fn fill_carry(mut c: Connection, got: u64, want: u64, input: Bytes, mut at: u64) -> u64 {
+    let mut g = got
+    let end = list.len(input)
+    while g < want && at < end {
+        c.carry[g] = input[at]
+        g += 1
+        at += 1
+    }
+    g
+}
+
+fn carry_word(c: Connection, i: u64) -> u32 {
+    let a: u32 = int.widen(c.carry[i])
+    let b: u32 = int.widen(c.carry[i + 1])
+    let d: u32 = int.widen(c.carry[i + 2])
+    let e: u32 = int.widen(c.carry[i + 3])
+    (a << 24) | (b << 16) | (d << 8) | e
+}
+
+fn carried_header(c: Connection) -> frame.Header {
+    let l0: u32 = int.widen(c.carry[0])
+    let l1: u32 = int.widen(c.carry[1])
+    let l2: u32 = int.widen(c.carry[2])
+    frame.Header(length: (l0 << 16) | (l1 << 8) | l2, kind: c.carry[3], flags: c.carry[4],
+        stream: carry_word(c, 5) & 0x7fffffff)
+}
+
+fn skip(mut c: Connection, n: u64) {
+    c.rx = if n > 0 {
+        RxSkip(left: n)
+    } else {
+        RxHeader(got: 0)
+    }
+}
+
+/// The checks of a frame header, before any payload byte (H2-DESIGN §3.4 order).
+fn on_header(mut c: Connection, h: frame.Header, mut out: Bytes) -> Result[Option[Event],
+    ConnError] {
+    let length: u64 = int.widen(h.length)
+    if length > c.l.max_frame_size {
+        return Error(conn_error(mut c, FrameTooLarge, mut out))
+    }
+    if let Continuation(stream: s, ..) = c.expect {
+        if h.kind != frame.CONTINUATION || h.stream != s {
+            return Error(conn_error(mut c, ContinuationExpected, mut out))
+        }
+    } else if h.kind == frame.CONTINUATION {
+        return Error(conn_error(mut c, ContinuationUnexpected, mut out))
+    }
+    if !c.got_settings {
+        if h.kind != frame.SETTINGS || h.flags & frame.ACK != 0 {
+            return Error(conn_error(mut c, BadPreface, mut out))
+        }
+        c.got_settings = true
+    }
+    if h.kind > frame.CONTINUATION {
+        skip(mut c, length)
+        nuisance(mut c, mut out)?
+        return Ok(Some(Ignored))
+    }
+    let k = h.kind
+    let on_zero = k == frame.DATA || k == frame.HEADERS || k == frame.PRIORITY || k ==
+        frame.RST_STREAM || k == frame.CONTINUATION
+    if on_zero && h.stream == 0 {
+        return Error(conn_error(mut c, StreamZero(k), mut out))
+    }
+    let connection_level = k == frame.SETTINGS || k == frame.PING || k == frame.GOAWAY
+    if connection_level && h.stream != 0 {
+        return Error(conn_error(mut c, NonZeroStream(k), mut out))
+    }
+    if k == frame.DATA {
+        if h.flags & frame.PADDED != 0 {
+            if length < 1 {
+                return Error(conn_error(mut c, FrameLength(k), mut out))
+            }
+            c.rx = RxFixed(h, need: 1, got: 0)
+            return Ok(None)
+        }
+        return data_header(mut c, h, length, 0, mut out)
+    }
+    if k == frame.HEADERS {
+        let mut need: u64 = 0
+        if h.flags & frame.PADDED != 0 {
+            need += 1
+        }
+        if h.flags & frame.PRIORITY_FLAG != 0 {
+            need += 5
+        }
+        if length < need {
+            return Error(conn_error(mut c, FrameLength(k), mut out))
+        }
+        c.block_stream = h.stream
+        c.block_end_stream = h.flags & frame.END_STREAM != 0
+        c.block_dependency = None
+        list.clear(mut c.block)
+        if need > 0 {
+            c.rx = RxFixed(h, need, got: 0)
+            return Ok(None)
+        }
+        return block_start(mut c, h, length, 0, mut out)
+    }
+    if k == frame.CONTINUATION {
+        let Continuation(stream: s, frames) = c.expect else {
+            return Error(conn_error(mut c, ContinuationUnexpected, mut out))
+        }
+        if frames + 1 > c.l.continuation_max {
+            return Error(conn_error(mut c, ContinuationFlood, mut out))
+        }
+        c.expect = Continuation(stream: s, frames: frames + 1)
+        return block_start(mut c, h, length, 0, mut out)
+    }
+    if k == frame.PRIORITY {
+        if length != 5 {
+            skip(mut c, length)
+            return Ok(Some(stream_error(mut c, h.stream, FrameLength, mut out)?))
+        }
+        c.rx = RxFixed(h, need: 5, got: 0)
+        return Ok(None)
+    }
+    if k == frame.RST_STREAM {
+        if length != 4 {
+            return Error(conn_error(mut c, FrameLength(k), mut out))
+        }
+        c.rx = RxFixed(h, need: 4, got: 0)
+        return Ok(None)
+    }
+    if k == frame.SETTINGS {
+        if h.flags & frame.ACK != 0 {
+            if length != 0 {
+                return Error(conn_error(mut c, FrameLength(k), mut out))
+            }
+            if !c.unacked {
+                return Error(conn_error(mut c, UnsolicitedAck, mut out))
+            }
+            c.unacked = false
+            settings_acked(mut c)
+            return Ok(Some(SettingsAcked))
+        }
+        if length % 6 != 0 {
+            return Error(conn_error(mut c, FrameLength(k), mut out))
+        }
+        c.settings_initial = c.peer.initial_window_size
+        c.rx = RxEntries(left: length, got: 0)
+        return Ok(None)
+    }
+    if k == frame.PUSH_PROMISE {
+        return Error(conn_error(mut c, Push, mut out))
+    }
+    if k == frame.PING {
+        if length != 8 {
+            return Error(conn_error(mut c, FrameLength(k), mut out))
+        }
+        c.rx = RxFixed(h, need: 8, got: 0)
+        return Ok(None)
+    }
+    if k == frame.GOAWAY {
+        if length < 8 {
+            return Error(conn_error(mut c, FrameLength(k), mut out))
+        }
+        c.rx = RxFixed(h, need: 8, got: 0)
+        return Ok(None)
+    }
+    // WINDOW_UPDATE
+    if length != 4 {
+        return Error(conn_error(mut c, FrameLength(k), mut out))
+    }
+    c.rx = RxFixed(h, need: 4, got: 0)
+    Ok(None)
+}
+
+/// The fixed prefix of h is in the carry.
+fn on_fixed(mut c: Connection, h: frame.Header, mut out: Bytes) -> Result[Option[Event],
+    ConnError] {
+    let length: u64 = int.widen(h.length)
+    let k = h.kind
+    if k == frame.DATA {
+        let pad: u64 = int.widen(c.carry[0])
+        if pad > length - 1 {
+            return Error(conn_error(mut c, BadPadding, mut out))
+        }
+        return data_header(mut c, h, length - 1 - pad, pad + 1, mut out)
+    }
+    if k == frame.HEADERS {
+        let mut need: u64 = 0
+        let mut pad: u64 = 0
+        if h.flags & frame.PADDED != 0 {
+            pad = int.widen(c.carry[0])
+            need = 1
+        }
+        if h.flags & frame.PRIORITY_FLAG != 0 {
+            c.block_dependency = Some(carry_word(c, need) & 0x7fffffff)
+            need += 5
+        }
+        if pad > length - need {
+            return Error(conn_error(mut c, BadPadding, mut out))
+        }
+        return block_start(mut c, h, length - need - pad, pad, mut out)
+    }
+    if k == frame.PRIORITY {
+        c.rx = RxHeader(got: 0)
+        if carry_word(c, 0) & 0x7fffffff == h.stream {
+            return Ok(Some(stream_error(mut c, h.stream, SelfDependency, mut out)?))
+        }
+        nuisance(mut c, mut out)?
+        return Ok(Some(Ignored))
+    }
+    if k == frame.RST_STREAM {
+        c.rx = RxHeader(got: 0)
+        return Ok(Some(on_rst(mut c, h.stream, carry_word(c, 0), mut out)?))
+    }
+    if k == frame.PING {
+        c.rx = RxHeader(got: 0)
+        let mut ping_data: Inline[u8, 8] =[0, 0, 0, 0, 0, 0, 0, 0]
+        for i in 0u64 .. 8 {
+            ping_data[i] = c.carry[i]
+        }
+        if h.flags & frame.ACK != 0 {
+            return Ok(Some(Pong(ping_data)))
+        }
+        frame.write_ping(true, ping_data, mut out)
+        react(mut c, mut out)?
+        nuisance(mut c, mut out)?
+        return Ok(Some(Ignored))
+    }
+    if k == frame.GOAWAY {
+        let last = carry_word(c, 0) & 0x7fffffff
+        let code = carry_word(c, 4)
+        if let Some(prev) = c.goaway_received {
+            if last > prev {
+                return Error(conn_error(mut c, GoAwayRaised, mut out))
+            }
+        }
+        c.goaway_received = Some(last)
+        c.goaway_code = code
+        list.clear(mut c.debug)
+        c.rx = RxDebug(left: length - 8)
+        return Ok(None)
+    }
+    // WINDOW_UPDATE
+    c.rx = RxHeader(got: 0)
+    on_window_update(mut c, h.stream, carry_word(c, 0) & 0x7fffffff, mut out)
+}
+
+/// A DATA frame of data payload bytes and padding (pad length byte included) has a valid
+/// header. The whole frame is charged to both windows before anything else.
+fn data_header(mut c: Connection, h: frame.Header, data: u64, padding: u64, mut out: Bytes) ->
+    Result[Option[Event], ConnError] {
+    let length: u64 = int.widen(h.length)
+    let charge: i64 = int.narrow(length)
+    let end_stream = h.flags & frame.END_STREAM != 0
+    let pad_after = if padding > 0 {
+        padding - 1
+    } else {
+        0
+    }
+    c.conn_recv -= charge
+    if c.conn_recv < 0 {
+        return Error(conn_error(mut c, ReceiveWindow, mut out))
+    }
+    let id = h.stream
+    let Some(i) = find(c, id) else {
+        if c.role == Server && !peer_initiated(c, id) {
+            return Error(conn_error(mut c, EvenStream, mut out))
+        }
+        if idle(c, id) {
+            return Error(conn_error(mut c, IdleStream(frame.DATA), mut out))
+        }
+        credit_conn(mut c, length, true, mut out)?
+        skip(mut c, data + pad_after)
+        if remembered(c, id) {
+            return Ok(Some(stream_error(mut c, id, Closed, mut out)?))
+        }
+        nuisance(mut c, mut out)?
+        return Ok(Some(Ignored))
+    }
+    let s = c.streams[i]
+    if s.state == HalfClosedRemote {
+        credit_conn(mut c, length, true, mut out)?
+        skip(mut c, data + pad_after)
+        return Ok(Some(stream_error(mut c, id, HalfClosed, mut out)?))
+    }
+    c.streams[i].recv_window -= charge
+    if c.streams[i].recv_window < 0 {
+        credit_conn(mut c, length, true, mut out)?
+        skip(mut c, data + pad_after)
+        return Ok(Some(stream_error(mut c, id, ReceiveWindow, mut out)?))
+    }
+    if s.recv_phase != BodyNext {
+        credit_conn(mut c, length, true, mut out)?
+        skip(mut c, data + pad_after)
+        return Ok(Some(stream_error(mut c, id, Malformed(DataBeforeHead), mut out)?))
+    }
+    if let Some(left) = s.recv_length {
+        if data > left {
+            credit_conn(mut c, length, true, mut out)?
+            skip(mut c, data + pad_after)
+            return Ok(Some(stream_error(mut c, id, Malformed(ContentLengthMismatch), mut out)?))
+        }
+        c.streams[i].recv_length = Some(left - data)
+    }
+    c.streams[i].data_seen = c.streams[i].data_seen || data > 0
+    if padding > 0 {
+        credit_conn(mut c, padding, true, mut out)?
+        credit_stream(mut c, i, padding, true, mut out)?
+    }
+    if data == 0 {
+        if !end_stream {
+            nuisance(mut c, mut out)?
+        }
+        skip(mut c, pad_after)
+        let at_end: Event = Data(stream: id, lo: 0, hi: 0, end_stream)
+        if end_stream {
+            return Ok(Some(peer_ended(mut c, id, at_end, mut out)?))
+        }
+        return Ok(Some(at_end))
+    }
+    c.rx = RxData(stream: id, left: data, pad: pad_after, end_stream)
+    Ok(None)
+}
+
+/// Delivers input[lo..hi) of a DATA frame; end_stream on its last chunk.
+fn data_chunk(mut c: Connection, id: u32, lo: u64, hi: u64, end_stream: bool, mut out: Bytes) ->
+    Result[Event, ConnError] {
+    let ev: Event = Data(stream: id, lo, hi, end_stream)
+    let Some(i) = find(c, id) else {
+        return Ok(ev)
+    }
+    c.streams[i].delivered += hi - lo
+    if end_stream {
+        return peer_ended(mut c, id, ev, mut out)
+    }
+    Ok(ev)
+}
+
+/// The peer ended its side of id with ev's frame: the content-length check, then the
+/// state transition. A stream the peer ends after we did is remembered.
+fn peer_ended(mut c: Connection, id: u32, ev: Event, mut out: Bytes) -> Result[Event, ConnError] {
+    let Some(i) = find(c, id) else {
+        return Ok(ev)
+    }
+    let s = c.streams[i]
+    if let Some(left) = s.recv_length {
+        let checked = c.role == Server || s.data_seen
+        if checked && left != 0 {
+            return stream_error(mut c, id, Malformed(ContentLengthMismatch), mut out)
+        }
+    }
+    c.streams[i].recv_phase = Ended
+    if s.state == HalfClosedLocal {
+        c.streams[i].state = Closed
+        drop_slot(mut c, i)
+        remember(mut c, id)
+    } else {
+        c.streams[i].state = HalfClosedRemote
+    }
+    Ok(ev)
+}
+
+/// A header block fragment of fragment bytes and pad bytes of padding follows.
+fn block_start(mut c: Connection, h: frame.Header, fragment: u64, pad: u64, mut out: Bytes) ->
+    Result[Option[Event], ConnError] {
+    if list.len(c.block) + fragment > c.l.header_block_max {
+        return Error(conn_error(mut c, HeaderBlockTooLarge, mut out))
+    }
+    let end_headers = h.flags & frame.END_HEADERS != 0
+    if !end_headers {
+        if let AnyFrame = c.expect {
+            c.expect = Continuation(stream: h.stream, frames: 0)
+        }
+    } else {
+        c.expect = AnyFrame
+    }
+    c.rx = RxBlock(left: fragment, pad, end_headers)
+    Ok(None)
+}
+
+/// END_HEADERS: decode the block once, whatever the stream's fate, then apply §3.5.
+fn finish_block(mut c: Connection, mut out: Bytes) -> Result[Event, ConnError] {
+    let fit = match hpack.decode(mut c.decoder, c.block, 0, list.len(c.block),
+        c.l.max_header_list_size, mut c.fields) {
+        Ok(f) => f,
+        Error(e) => return Error(conn_error(mut c, Hpack(e), mut out)),
+    }
+    list.clear(mut c.block)
+    let id = c.block_stream
+    let end_stream = c.block_end_stream
+    let self_dependent = c.block_dependency == Some(id)
+    let found = find(c, id)
+    let Some(i) = found else {
+        return block_without_record(mut c, id, end_stream, self_dependent, fit, mut out)
+    }
+    let s = c.streams[i]
+    if s.state == HalfClosedRemote {
+        return stream_error(mut c, id, HalfClosed, mut out)
+    }
+    if self_dependent {
+        return stream_error(mut c, id, SelfDependency, mut out)
+    }
+    if let Over(_) = fit {
+        return stream_error(mut c, id, HeaderListTooLarge, mut out)
+    }
+    if s.recv_phase == BodyNext {
+        if !end_stream {
+            return stream_error(mut c, id, Malformed(TrailersWithoutEndStream), mut out)
+        }
+        if let Error(f) = check_fields(c.fields, TrailerBlock) {
+            return stream_error(mut c, id, Malformed(f), mut out)
+        }
+        return peer_ended(mut c, id, Trailers(stream: id), mut out)
+    }
+    // A client's stream awaiting its response head.
+    let shape = match check_fields(c.fields, ResponseHead) {
+        Ok(x) => x,
+        Error(f) => return stream_error(mut c, id, Malformed(f), mut out),
+    }
+    if shape.status < 200 {
+        if end_stream || shape.status == 101 {
+            return stream_error(mut c, id, Malformed(BadStatus), mut out)
+        }
+        return Ok(Informational(stream: id))
+    }
+    c.streams[i].recv_phase = BodyNext
+    c.streams[i].recv_length = shape.content_length
+    let ev: Event = Head(stream: id, end_stream)
+    if end_stream {
+        return peer_ended(mut c, id, ev, mut out)
+    }
+    Ok(ev)
+}
+
+/// A decoded block for an id with no live record: opens a stream (server), or is refused,
+/// ignored, or a connection error by the id's place in RFC 9113 §5.1.
+fn block_without_record(mut c: Connection, id: u32, end_stream: bool, self_dependent: bool,
+    fit: hpack.Fit, mut out: Bytes) -> Result[Event, ConnError] {
+    if !peer_initiated(c, id) {
+        if c.role == Server {
+            return Error(conn_error(mut c, EvenStream, mut out))
+        }
+        if idle(c, id) {
+            return Error(conn_error(mut c, IdleStream(frame.HEADERS), mut out))
+        }
+        if remembered(c, id) {
+            return Error(conn_error(mut c, ClosedStream, mut out))
+        }
+        nuisance(mut c, mut out)?
+        return Ok(Ignored)
+    }
+    if c.role == Client {
+        return Error(conn_error(mut c, EvenStream, mut out))
+    }
+    if !idle(c, id) {
+        if remembered(c, id) {
+            return Error(conn_error(mut c, ClosedStream, mut out))
+        }
+        return Error(conn_error(mut c, StreamIdRegressed, mut out))
+    }
+    c.peer_last = id
+    if let Some(g) = c.goaway_sent {
+        if id > g {
+            nuisance(mut c, mut out)?
+            return Ok(Ignored)
+        }
+    }
+    if self_dependent {
+        return stream_error(mut c, id, SelfDependency, mut out)
+    }
+    if c.peer_live >= c.l.max_concurrent_streams {
+        return stream_error(mut c, id, Refused, mut out)
+    }
+    if let Over(_) = fit {
+        return stream_error(mut c, id, HeaderListTooLarge, mut out)
+    }
+    let shape = match check_fields(c.fields, RequestHead) {
+        Ok(x) => x,
+        Error(f) => return stream_error(mut c, id, Malformed(f), mut out),
+    }
+    let i = insert(mut c, id, Open, false)
+    c.streams[i].recv_phase = BodyNext
+    c.streams[i].recv_length = shape.content_length
+    let ev: Event = Head(stream: id, end_stream)
+    if end_stream {
+        return peer_ended(mut c, id, ev, mut out)
+    }
+    Ok(ev)
+}
+
+fn on_rst(mut c: Connection, id: u32, code: u32, mut out: Bytes) -> Result[Event, ConnError] {
+    let Some(i) = find(c, id) else {
+        if idle(c, id) {
+            return Error(conn_error(mut c, IdleStream(frame.RST_STREAM), mut out))
+        }
+        return Ok(Ignored)
+    }
+    let peer_owned = peer_initiated(c, id)
+    c.streams[i].state = Closed
+    drop_slot(mut c, i)
+    remember(mut c, id)
+    if peer_owned {
+        nuisance(mut c, mut out)?
+    }
+    Ok(PeerReset(stream: id, code: h2.code_of(code)))
+}
+
+fn on_window_update(mut c: Connection, id: u32, increment: u32, mut out: Bytes) -> Result[Option[
+    Event], ConnError] {
+    let inc: i64 = int.widen(increment)
+    if id == 0 {
+        if inc == 0 {
+            return Error(conn_error(mut c, ZeroIncrement, mut out))
+        }
+        let before = c.conn_send
+        if before + inc > WINDOW_MAX {
+            return Error(conn_error(mut c, WindowOverflow, mut out))
+        }
+        c.conn_send = before + inc
+        if before <= 0 && c.conn_send > 0 {
+            return Ok(Some(Writable(stream: 0)))
+        }
+        return Ok(Some(Ignored))
+    }
+    let Some(i) = find(c, id) else {
+        if c.role == Server && !peer_initiated(c, id) {
+            return Error(conn_error(mut c, EvenStream, mut out))
+        }
+        if idle(c, id) {
+            return Error(conn_error(mut c, IdleStream(frame.WINDOW_UPDATE), mut out))
+        }
+        nuisance(mut c, mut out)?
+        return Ok(Some(Ignored))
+    }
+    if inc == 0 {
+        return Ok(Some(stream_error(mut c, id, ZeroIncrement, mut out)?))
+    }
+    let before = c.streams[i].send_window
+    if before + inc > WINDOW_MAX {
+        return Ok(Some(stream_error(mut c, id, WindowOverflow, mut out)?))
+    }
+    c.streams[i].send_window = before + inc
+    if before <= 0 && before + inc > 0 {
+        return Ok(Some(Writable(stream: id)))
+    }
+    Ok(Some(Ignored))
+}
+
+/// One 6-byte SETTINGS entry is in the carry; applied in wire order.
+fn apply_setting(mut c: Connection, mut out: Bytes) -> Result[(), ConnError] {
+    let a: u16 = int.widen(c.carry[0])
+    let b: u16 = int.widen(c.carry[1])
+    let id = (a << 8) | b
+    let v = carry_word(c, 2)
+    if id == frame.SETTINGS_HEADER_TABLE_SIZE {
+        c.peer.header_table_size = v
+    } else if id == frame.SETTINGS_ENABLE_PUSH {
+        if v > 1 || (v == 1 && c.role == Client) {
+            return Error(conn_error(mut c, SettingValue(id), mut out))
+        }
+        c.peer.enable_push = v == 1
+    } else if id == frame.SETTINGS_MAX_CONCURRENT_STREAMS {
+        c.peer.max_concurrent_streams = Some(v)
+    } else if id == frame.SETTINGS_INITIAL_WINDOW_SIZE {
+        if v > 2147483647 {
+            return Error(conn_error(mut c, SettingValue(id), mut out))
+        }
+        c.peer.initial_window_size = v
+    } else if id == frame.SETTINGS_MAX_FRAME_SIZE {
+        if v < 16384 || v > 16777215 {
+            return Error(conn_error(mut c, SettingValue(id), mut out))
+        }
+        c.peer.max_frame_size = v
+    } else if id == frame.SETTINGS_MAX_HEADER_LIST_SIZE {
+        c.peer.max_header_list_size = Some(v)
+    }
+    Ok(())
+}
+
+/// After a SETTINGS frame's last entry: the encoder's table limit, the window delta on
+/// every live stream, then the ACK.
+fn settings_done(mut c: Connection, mut out: Bytes) -> Result[Event, ConnError] {
+    let size: u64 = int.widen(c.peer.header_table_size)
+    hpack.limit(mut c.encoder, size)
+    let fresh: i64 = int.widen(c.peer.initial_window_size)
+    let old: i64 = int.widen(c.settings_initial)
+    let delta = fresh - old
+    if delta != 0 {
+        for i in 0u64 .. list.len(c.streams) {
+            if c.streams[i].gone {
+                continue
+            }
+            let before = c.streams[i].send_window
+            if before + delta > WINDOW_MAX {
+                return Error(conn_error(mut c, WindowOverflow, mut out))
+            }
+            c.streams[i].send_window = before + delta
+            if before <= 0 && before + delta > 0 && !c.streams[i].wake {
+                c.streams[i].wake = true
+                c.pending += 1
+            }
+        }
+    }
+    c.settings_initial = c.peer.initial_window_size
+    frame.write_settings_ack(mut out)
+    react(mut c, mut out)?
+    nuisance(mut c, mut out)?
+    Ok(PeerSettings)
+}
+
+/// Our SETTINGS were acknowledged: the decoder may see the advertised table size, and
+/// every live stream's receive window moves from 65535 to the advertised initial window.
+fn settings_acked(mut c: Connection) {
+    hpack.allow(mut c.decoder, c.l.header_table_size)
+    if c.acked {
+        return
+    }
+    c.acked = true
+    let target: i64 = int.narrow(c.l.initial_window_size)
+    let delta = target - DEFAULT_WINDOW
+    for i in 0u64 .. list.len(c.streams) {
+        c.streams[i].recv_window += delta
+    }
+}
+
+/// The GOAWAY frame and its debug text are in: local streams above last_stream are
+/// closed and reported one by one, lowest first, by the receive calls that follow.
+fn goaway_done(mut c: Connection) -> Event {
+    let Some(last) = c.goaway_received else {
+        return Ignored
+    }
+    for i in 0u64 .. list.len(c.streams) {
+        let s = c.streams[i]
+        if !s.gone && !peer_initiated(c, s.id) && s.id > last {
+            c.streams[i].gone = true
+            c.streams[i].state = Closed
+            c.live -= 1
+            c.local_live -= 1
+            c.pending += 1
+        }
+    }
+    GoAway(last_stream: last, code: h2.code_of(c.goaway_code))
+}
+
+/// The lowest flagged stream's event: Unprocessed for a stream above a GOAWAY's
+/// last_stream, else Writable.
+fn next_pending(mut c: Connection) -> Event {
+    let mut best: Option[u64] = None
+    for i in 0u64 .. list.len(c.streams) {
+        let s = c.streams[i]
+        if s.gone || s.wake {
+            let lower = match best {
+                None => true,
+                Some(j) => s.id < c.streams[j].id,
+            }
+            if lower {
+                best = Some(i)
+            }
+        }
+    }
+    let Some(i) = best else {
+        c.pending = 0
+        return Ignored
+    }
+    c.pending -= 1
+    let s = c.streams[i]
+    if s.gone {
+        let last = list.len(c.streams) - 1
+        c.streams[i] = c.streams[last]
+        list.truncate(mut c.streams, last)
+        return Unprocessed(stream: s.id)
+    }
+    c.streams[i].wake = false
+    Writable(stream: s.id)
+}
+
+/// The fields of the last Head, Informational or Trailers event; valid until the next
+/// receive.
+pub fn fields(c: Connection) -> View[hpack.Fields] in c {
+    view c.fields
+}
+
+/// The last received GOAWAY's debug text, at most goaway_debug_max bytes.
+pub fn debug(c: Connection) -> View[Bytes] in c {
+    list.slice(c.debug, 0, list.len(c.debug))
+}
+
+// ---------------------------------------------------------------------------------------
+// Sending.
+fn usable(c: Connection) -> Result[(), SendRefusal] {
+    if let Some(_) = c.dead {
+        return Error(Dead)
+    }
+    Ok(())
+}
+
+/// Checks f as kind against RFC 9113 §8 and both header list limits, before any byte.
+fn check_send(c: Connection, f: hpack.Fields, kind: Kind) -> Result[Shape, SendRefusal] {
+    let shape = match check_fields(f, kind) {
+        Ok(x) => x,
+        Error(fault) => return Error(Message(fault)),
+    }
+    let size = hpack.size(f)
+    if let Some(peer) = c.peer.max_header_list_size {
+        let limit: u64 = int.widen(peer)
+        if size > limit {
+            return Error(HeaderListTooLarge(limit))
+        }
+    }
+    if size > c.l.header_block_max {
+        return Error(HeaderListTooLarge(c.l.header_block_max))
+    }
+    Ok(shape)
+}
+
+fn write_fields(mut c: Connection, id: u32, f: hpack.Fields, end_stream: bool, mut out: Bytes) {
+    list.clear(mut c.send_block)
+    hpack.encode(mut c.encoder, f, mut c.send_block)
+    let max: u64 = int.widen(c.peer.max_frame_size)
+    frame.write_block(id, c.send_block, max, end_stream, mut out)
+}
+
+/// We ended our side of slot i's stream. A stream the peer had already ended is
+/// remembered: the peer can send nothing more on it, so no frame of it is in flight.
+fn local_ended(mut c: Connection, i: u64) {
+    c.streams[i].send_phase = Ended
+    if c.streams[i].state == HalfClosedRemote {
+        let id = c.streams[i].id
+        c.streams[i].state = Closed
+        drop_slot(mut c, i)
+        remember(mut c, id)
+    } else {
+        c.streams[i].state = HalfClosedLocal
+    }
+}
+
+/// Opens a stream with request head f (client only); its id.
+pub fn open(mut c: Connection, f: hpack.Fields, end_stream: bool, mut out: Bytes) -> Result[u32,
+    SendRefusal] {
+    usable(c)?
+    if c.role != Client {
+        return Error(WrongRole)
+    }
+    if let Some(_) = c.goaway_received {
+        return Error(GoingAway)
+    }
+    if let Some(_) = c.goaway_sent {
+        return Error(GoingAway)
+    }
+    let mut cap = c.l.local_streams_max
+    if let Some(m) = c.peer.max_concurrent_streams {
+        let peer: u64 = int.widen(m)
+        if peer < cap {
+            cap = peer
+        }
+    }
+    if c.local_live >= cap {
+        return Error(StreamLimit)
+    }
+    if c.local_next > 2147483647 {
+        return Error(IdsExhausted)
+    }
+    let shape = check_send(c, f, RequestHead)?
+    if end_stream {
+        if let Some(n) = shape.content_length {
+            if n != 0 {
+                return Error(Message(ContentLengthMismatch))
+            }
+        }
+    }
+    let id = c.local_next
+    c.local_next += 2
+    write_fields(mut c, id, f, end_stream, mut out)
+    let i = insert(mut c, id, Open, true)
+    c.streams[i].send_phase = BodyNext
+    c.streams[i].send_length = shape.content_length
+    if end_stream {
+        local_ended(mut c, i)
+    }
+    Ok(id)
+}
+
+/// A response head, a 1xx, or trailers on stream, by the stream's send phase.
+pub fn send_headers(mut c: Connection, stream: u32, f: hpack.Fields, end_stream: bool,
+    mut out: Bytes) -> Result[(), SendRefusal] {
+    usable(c)?
+    let Some(i) = find(c, stream) else {
+        return Error(NotOpen(state(c, stream)))
+    }
+    let s = c.streams[i]
+    if s.state != Open && s.state != HalfClosedRemote {
+        return Error(NotOpen(s.state))
+    }
+    if s.send_phase == BodyNext {
+        if !end_stream {
+            return Error(Phase)
+        }
+        check_send(c, f, TrailerBlock)?
+        if let Some(left) = s.send_length {
+            if left != 0 {
+                return Error(Message(ContentLengthMismatch))
+            }
+        }
+        write_fields(mut c, stream, f, true, mut out)
+        local_ended(mut c, i)
+        return Ok(())
+    }
+    if c.role == Client {
+        return Error(Phase)
+    }
+    let shape = check_send(c, f, ResponseHead)?
+    if shape.status < 200 {
+        if end_stream || shape.status == 101 {
+            return Error(Message(BadStatus))
+        }
+        write_fields(mut c, stream, f, false, mut out)
+        return Ok(())
+    }
+    if end_stream {
+        if let Some(n) = shape.content_length {
+            if n != 0 {
+                return Error(Message(ContentLengthMismatch))
+            }
+        }
+    }
+    write_fields(mut c, stream, f, end_stream, mut out)
+    c.streams[i].send_phase = BodyNext
+    c.streams[i].send_length = shape.content_length
+    if end_stream {
+        local_ended(mut c, i)
+    }
+    Ok(())
+}
+
+/// Writes DATA from b[lo..hi) as far as both send windows, the peer's frame size and
+/// budget (bytes appended, frame headers included) allow; the payload bytes taken.
+pub fn send_data(mut c: Connection, stream: u32, b: Bytes, lo: u64, hi: u64, end_stream: bool,
+    budget: u64, mut out: Bytes) -> Result[u64, SendRefusal] {
+    usable(c)?
+    let Some(i) = find(c, stream) else {
+        return Error(NotOpen(state(c, stream)))
+    }
+    let s = c.streams[i]
+    if s.state != Open && s.state != HalfClosedRemote {
+        return Error(NotOpen(s.state))
+    }
+    if s.send_phase != BodyNext {
+        return Error(Phase)
+    }
+    let want = hi - lo
+    let room = send_room(c, stream)
+    let max: u64 = int.widen(c.peer.max_frame_size)
+    // The payload this call can n_take: windows first, then budget with one header per frame.
+    let mut n_take = if want < room {
+        want
+    } else {
+        room
+    }
+    if budget <= frame.HEADER_LEN {
+        n_take = 0
+    } else {
+        let frames_room = budget / (max + frame.HEADER_LEN)
+        let tail = budget % (max + frame.HEADER_LEN)
+        let tail_payload = if tail > frame.HEADER_LEN {
+            tail - frame.HEADER_LEN
+        } else {
+            0
+        }
+        let fit = frames_room * max + tail_payload
+        if fit < n_take {
+            n_take = fit
+        }
+    }
+    let ends = end_stream && n_take == want && budget >= frame.HEADER_LEN
+    if let Some(left) = s.send_length {
+        if n_take > left || (ends && n_take != left) {
+            return Error(Message(ContentLengthMismatch))
+        }
+        c.streams[i].send_length = Some(left - n_take)
+    }
+    let mut at = lo
+    let stop = lo + n_take
+    while at < stop {
+        let n = if stop - at > max {
+            max
+        } else {
+            stop - at
+        }
+        frame.write_data(stream, b, at, at + n, ends && at + n == stop, mut out)
+        at += n
+    }
+    if n_take == 0 && ends {
+        frame.write_data(stream, b, lo, lo, true, mut out)
+    }
+    let k: i64 = int.narrow(n_take)
+    c.conn_send -= k
+    c.streams[i].send_window -= k
+    if ends {
+        local_ended(mut c, i)
+    }
+    Ok(n_take)
+}
+
+/// The application consumed n delivered bytes of stream: credit returns to the peer. On a
+/// closed stream only the connection is credited. n above what was delivered and not yet
+/// consumed is a caller bug and a failure.
+pub fn consumed(mut c: Connection, stream: u32, n: u64, mut out: Bytes) {
+    if let Some(_) = c.dead {
+        return
+    }
+    if let Some(i) = find(c, stream) {
+        if n > c.streams[i].delivered {
+            core.fail("engine.consumed: more than was delivered")
+        }
+        c.streams[i].delivered -= n
+        let _ = credit_stream(mut c, i, n, false, mut out)
+    }
+    let _ = credit_conn(mut c, n, false, mut out)
+}
+
+/// RST_STREAM(code) on a live stream; the stream closes and is not remembered.
+pub fn reset(mut c: Connection, stream: u32, code: h2.Code, mut out: Bytes) -> Result[(),
+    SendRefusal] {
+    usable(c)?
+    let Some(i) = find(c, stream) else {
+        return Error(NotOpen(state(c, stream)))
+    }
+    frame.write_rst_stream(stream, h2.code_wire(code), mut out)
+    c.streams[i].state = Closed
+    drop_slot(mut c, i)
+    Ok(())
+}
+
+pub fn ping(mut c: Connection, ping_data: Inline[u8, 8], mut out: Bytes) -> Result[(),
+    SendRefusal] {
+    usable(c)?
+    frame.write_ping(false, ping_data, mut out)
+    Ok(())
+}
+
+/// GOAWAY(2^31 - 1, NO_ERROR): the first step of a graceful shutdown (server only).
+pub fn goaway_draining(mut c: Connection, mut out: Bytes) {
+    if let Some(_) = c.dead {
+        return
+    }
+    if c.role != Server {
+        return
+    }
+    frame.write_goaway(2147483647, 0, b"", mut out)
+}
+
+/// GOAWAY announcing the highest peer id seen; higher ids get minimal processing.
+pub fn goaway(mut c: Connection, code: h2.Code, debug_text: Bytes, mut out: Bytes) {
+    if let Some(_) = c.dead {
+        return
+    }
+    frame.write_goaway(c.peer_last, h2.code_wire(code), debug_text, mut out)
+    c.goaway_sent = Some(c.peer_last)
+}
+
+/// Fails the connection: GOAWAY(code, debug), then every call refuses.
+pub fn fail(mut c: Connection, code: h2.Code, debug_text: Bytes, mut out: Bytes) -> ConnError {
+    if let Some(e) = c.dead {
+        return e
+    }
+    let e = ConnError(code, why: Local)
+    die(mut c, e, debug_text, mut out)
+    e
+}
+
+/// Our SETTINGS were not acknowledged in time: SETTINGS_TIMEOUT if still unacked.
+pub fn settings_overdue(mut c: Connection, mut out: Bytes) -> Option[ConnError] {
+    if let Some(_) = c.dead {
+        return None
+    }
+    if !c.unacked {
+        return None
+    }
+    Some(conn_error(mut c, SettingsTimeout, mut out))
+}
+
+/// The caller's write buffer is empty.
+pub fn drained(mut c: Connection) {
+    c.reactions = 0
+}
+
+/// A nuisance window boundary.
+pub fn tick(mut c: Connection) {
+    c.nuisance = 0
+}
+
+pub fn state(c: Connection, stream: u32) -> StreamState {
+    if let Some(i) = find(c, stream) {
+        return c.streams[i].state
+    }
+    if stream == 0 {
+        return Closed
+    }
+    if idle(c, stream) {
+        Idle
+    } else {
+        Closed
+    }
+}
+
+/// max(0, min(connection send window, stream send window)).
+pub fn send_room(c: Connection, stream: u32) -> u64 {
+    let Some(i) = find(c, stream) else {
+        return 0
+    }
+    let w = c.streams[i].send_window
+    let m = if w < c.conn_send {
+        w
+    } else {
+        c.conn_send
+    }
+    if m <= 0 {
+        0
+    } else {
+        int.narrow(m)
+    }
+}
+
+pub fn live_streams(c: Connection) -> u64 {
+    c.live
+}
+
+pub fn peer_settings(c: Connection) -> h2.Settings {
+    c.peer
+}
+
+/// GOAWAY sent or received and no live stream: the transport may close.
+pub fn quiescent(c: Connection) -> bool {
+    let going = match (c.goaway_sent, c.goaway_received) {
+        (None, None) => false,
+        _ => true,
+    }
+    going && c.live == 0
+}

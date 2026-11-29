@@ -1,6 +1,21 @@
 hirsel.laws 1
+hirsel.ai/h2@1/laws/engine_cancel_race_is_ignored src=9f0d03a5615ab125 sig=979d0e7175a19b4c run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/engine_conforms_to_the_stream_model src=b64b3c39a01898b4 sig=51b0122959938351 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/engine_connection_overrun_is_flow_control src=877699cb5c1477b9 sig=942b93475f0ad31e run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/engine_continuation_flood_is_calm src=85fe0cc303c090b8 sig=158d49138a2a1e13 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/engine_fragmentation_invariance src=a4656d3b5e126f23 sig=bb0eba48e1560df5 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/engine_goaway_reports_unprocessed_streams src=7e473492017af78e sig=e61da5645b63c671 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/engine_goaway_sent_gives_minimal_processing src=33722d025ccf8787 sig=b6dd61b7cda08196 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/engine_ping_backlog_is_calm src=6a0547475c053fcd sig=a543f4620a6469c9 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/engine_rapid_reset_is_calm src=53a70ed84c48a615 sig=d3ae09c43e151987 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/engine_receive_credit_is_exact src=f90589d6c7d4eaeb sig=761c9fa36ee49581 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/engine_reservation_is_exact src=26ad9a36c84a4380 sig=ffffcafe7c8cfcbf run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/engine_send_validation_refuses_every_fault src=ce594d4acbe4111a sig=dd1ef66589658d8a run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/engine_send_windows_match_the_shadow src=d5078878baae3de9 sig=473fd8838ff9d50a run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/engine_storms_without_tick_are_calm src=70b29c0618054349 sig=bd71fce9e095cd12 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
 hirsel.ai/h2@1/laws/frame_encoders_match_rfc9113_layouts src=887b2186ea904ba7 sig=49bfc4aecf54df84 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
 hirsel.ai/h2@1/laws/frame_header_drops_the_reserved_bit src=5a2874ee0bd362f6 sig=c75253091767a4d3 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/h2spec_twin src=7383eeb41ed0ef4f sig=bb0eba48e1560df5 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
 hirsel.ai/h2@1/laws/hpack_bomb_stops_storing_and_stays_in_sync src=b37bf12788456df5 sig=4a21f0a71b50dae7 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
 hirsel.ai/h2@1/laws/hpack_encode_decode_agree_under_table_changes src=2e02971888122bcf sig=f5836339a46e32e1 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
 hirsel.ai/h2@1/laws/hpack_refuses_desyncing_blocks src=4bb55222969d1d4d sig=46ce2acc982ef3ff run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
@@ -9,3 +24,4 @@ hirsel.ai/h2@1/laws/rfc7541_c3_requests_without_huffman_decode src=4a3a954b71755
 hirsel.ai/h2@1/laws/rfc7541_c4_requests_with_huffman_decode_and_encode src=72d5fefff92f23a0 sig=a10991fc3ac11b8c run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
 hirsel.ai/h2@1/laws/rfc7541_c5_responses_without_huffman_decode src=c3fe032b4ecf01f1 sig=c16dc67a201c5406 run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
 hirsel.ai/h2@1/laws/rfc7541_c6_responses_with_huffman_decode_and_encode src=b48e15a30e6c9b30 sig=a10991fc3ac11b8c run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending
+hirsel.ai/h2@1/laws/stream_model_is_closed src=275cc53d19e9c89d sig=f622e01df0d3949d run=c2c0c6612d4cbb79 bug=- oracle=- rows=pending

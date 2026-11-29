@@ -1,0 +1,45 @@
+name: Package laws
+on:
+  schedule:
+    - cron: '43 5 * * *'
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # TODO(v0.4.2-pre): the laws need a driver from Hirsel main at d3cb9685 or later. Replace
+  # these three values with v0.4.2-pre and its SHA256SUMS line once that release exists.
+  HIRSEL_VERSION: v0.4.1-pre
+  HIRSEL_TARGET_ARCHIVE: hirsel-v0.4.1-pre-x86_64-unknown-linux-gnu.tar.gz
+  HIRSEL_TARGET_ARCHIVE_SHA256: b76dd38595a96503bc855869fa6056da7689e2a66c73b075cf6ecc3e8d09a302
+
+jobs:
+  laws:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the pinned Hirsel toolchain
+        run: |
+          set -eu
+          archive="$RUNNER_TEMP/$HIRSEL_TARGET_ARCHIVE"
+          prefix="$RUNNER_TEMP/hirsel"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_VERSION/$HIRSEL_TARGET_ARCHIVE" \
+            -o "$archive"
+          printf '%s  %s\n' "$HIRSEL_TARGET_ARCHIVE_SHA256" "$archive" | sha256sum --check --strict -
+          mkdir "$prefix"
+          tar -xzf "$archive" -C "$prefix"
+          test -x "$prefix/hirsel"
+          echo "$prefix" >> "$GITHUB_PATH"
+      - name: Run the package laws
+        run: |
+          hirsel test . --locked --rerun --test-timeout 300
+          hirsel laws check .
+      - name: Check the packed consumer and authority card
+        run: tools/check-packed
