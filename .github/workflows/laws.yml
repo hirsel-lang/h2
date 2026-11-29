@@ -43,3 +43,11 @@ jobs:
           hirsel laws check .
       - name: Check the packed consumer and authority card
         run: tools/check-packed
+      - name: Install the interop peers (nghttp2, h2spec af83a65f)
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nghttp2-client nghttp2-server
+          go install github.com/summerwind/h2spec/cmd/h2spec@af83a65f0b6273ef38bf778d400d98892e7653d8
+      - name: Run h2spec, h2load and nghttpd against h2.conn
+        run: H2SPEC="$(go env GOPATH)/bin/h2spec" tools/interop

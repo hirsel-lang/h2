@@ -1,0 +1,163 @@
+// The h2 drivers against other implementations.
+// argv: serve clear | serve tls | get <port> clear | get <port> tls <name> <roots.pem>
+//   serve  listens on 127.0.0.1, prints the port, and answers every request with
+//          :status 200 and the 18 bytes "twin response body" once the request ends
+//          (the h2spec twin's handler). tls mints a CA, writes ca.pem, and serves
+//          one identity for 127.0.0.1 and localhost.
+//   get    GET / with prior knowledge or over TLS; prints the status and the body.
+fn field(mut f: h2.hpack.Fields, name: String, value: String) {
+    h2.hpack.push(mut f, string.as_bytes(name), string.as_bytes(value), false)
+}
+
+fn answer(take s: h2.conn.Stream) waits {
+    loop {
+        match h2.conn.next(s) {
+            Ok(Head(_, true)) => break,
+            Ok(Body(_, true)) => break,
+            Ok(Tail(_)) => break,
+            Ok(_) => {},
+            Error(_) => return,
+        }
+    }
+    let mut head = result.unwrap(h2.hpack.fields(256, 4))
+    field(mut head, ":status", "200")
+    if let Error(_) = h2.conn.respond(s, head, false) {
+        return
+    }
+    let _ = h2.conn.write(s, b"twin response body", true)
+}
+
+fn names(take first: std.x509_build.San, take second: std.x509_build.San) -> List[
+    std.x509_build.San] {
+    let mut all: List[std.x509_build.San] = list.new()
+    list.push(mut all, take first)
+    list.push(mut all, take second)
+    take all
+}
+
+fn serve(n: Net, c: Clock, tasks: Tasks, d: Dir, r: Random, out: Stdout, tls: bool) -> Result[(),
+    Exit] waits {
+    let mut identities: List[std.https.Identity] = list.new()
+    if tls {
+        let now = host.wall_ms(c) / 1000 * 1000
+        let not_before = option.unwrap(std.time.from_unix_ms(now - 3600000))
+        let not_after = option.unwrap(std.time.from_unix_ms(now + 86400000))
+        let mut ca = result.unwrap(std.https.run_ca(r, "Hirsel h2 CA", not_before, not_after))
+        let mut f = result.unwrap(host.open(d, "ca.pem", CreateNew))
+        result.unwrap(host.write(mut f, std.https.roots(ca)))
+        result.unwrap(host.close(take f))
+        list.push(mut identities, result.unwrap(std.https.issue(mut ca, r, "localhost", names(
+            Address(V4(2130706433)), Dns("localhost")))))
+    }
+    let (listener, addr) = result.unwrap(host.listen(n, Addr(ip: V4(2130706433), port: 0), 64))
+    let mut listeners: List[Listener] = list.new()
+    list.push(mut listeners, take listener)
+    let mut line = string.new()
+    string.push_u64(mut line, int.widen(addr.port))
+    string.push_char(mut line, '\n')
+    result.unwrap(stdout.write(out, line))
+    // Every connection reserves task_bytes + 4 io_bytes of the root allowance; h2spec keeps
+    // some connections open while it starts the next.
+    let mut o = h2.conn.options()
+    o.task_bytes = 4194304
+    o.io_bytes = 262144
+    o.handler_bytes = 65536
+    match h2.conn.serve(take listeners, c, tasks, take identities, take o, answer) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(Exit(status: 1)),
+    }
+}
+
+fn file(d: Dir, name: String) -> Bytes waits {
+    let size = result.unwrap(host.stat(d, name)).size
+    let mut f = result.unwrap(host.open(d, name, Read))
+    let mut data: Bytes = list.with_capacity(size)
+    while list.len(data) < size {
+        if result.unwrap(host.read(mut f, mut data)) == 0 {
+            break
+        }
+    }
+    result.unwrap(host.close(take f))
+    take data
+}
+
+fn get(n: Net, c: Clock, tasks: Tasks, d: Dir, out: Stdout, port: u16, tls: bool, name: String,
+    roots: String) -> Result[(), h2.conn.Error] waits {
+    let until = At(c, int.saturating_add(host.mono_ns(c), 10000000000u64))
+    let trust: Trust = if tls {
+        Roots(file(d, roots))
+    } else {
+        System
+    }
+    let target = h2.conn.Target(addr: Addr(ip: V4(2130706433), port), name: clone(name), trust)
+    let (take owner, take client) = if tls {
+        h2.conn.connect(n, tasks, c, target, h2.conn.options(), until)?
+    } else {
+        h2.conn.connect_cleartext(n, tasks, c, target, h2.conn.options(), until)?
+    }
+    let mut head = result.unwrap(h2.hpack.fields(1024, 8))
+    field(mut head, ":method", "GET")
+    field(mut head, ":scheme", if tls {
+        "https"
+    } else {
+        "http"
+    })
+    field(mut head, ":authority", "localhost")
+    field(mut head, ":path", "/")
+    let s = h2.conn.open(client, head, true, until)?
+    let mut line = string.new()
+    let mut body: Bytes = list.new()
+    loop {
+        match h2.conn.next(s)? {
+            Head(take fields, end) => {
+                if let Some(i) = h2.hpack.find(fields, b":status") {
+                    let status: Bytes = clone(h2.hpack.value(fields, i))
+                    string.push(mut line, result.unwrap(string.from_utf8(take status)))
+                }
+                if end {
+                    break
+                }
+            },
+            Body(data, end) => {
+                list.append(mut body, data)
+                if end {
+                    break
+                }
+            },
+            Tail(_) => break,
+        }
+    }
+    string.push_char(mut line, ' ')
+    string.push(mut line, result.unwrap(string.from_utf8(take body)))
+    string.push_char(mut line, '\n')
+    let _ = stdout.write(out, line)
+    let _ = take s
+    h2.conn.close(take owner, until)
+}
+
+fn arg(argv: Args, i: u64) -> String {
+    let a: String = clone(option.unwrap(args.get(argv, i)))
+    take a
+}
+
+pub fn main(n: Net, c: Clock, tasks: Tasks, d: Dir, r: Random, out: Stdout, argv: Args) -> Result[
+    (), Exit] waits {
+    let mode = arg(argv, 0)
+    if mode == "serve" {
+        return serve(n, c, tasks, d, r, out, arg(argv, 1) == "tls")
+    }
+    let mut port: u64 = 0
+    for b in string.as_bytes(arg(argv, 1)) {
+        port = port * 10 + int.widen(b - b'0')
+    }
+    let tls = arg(argv, 2) == "tls"
+    let (name, roots) = if tls {
+        (arg(argv, 3), arg(argv, 4))
+    } else {
+        (string.from(""), string.from(""))
+    }
+    match get(n, c, tasks, d, out, int.narrow(port), tls, name, roots) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(Exit(status: 1)),
+    }
+}

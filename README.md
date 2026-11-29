@@ -1,7 +1,7 @@
 # hirsel.ai/h2
 
-HTTP/2 (RFC 9113) and HPACK (RFC 7541) for Hirsel `std@1`, as a sans-IO engine with no
-authority: every module audits `pure`.
+HTTP/2 (RFC 9113) and HPACK (RFC 7541) for Hirsel `std@1`: a sans-IO engine that reaches no
+authority, and the `conn` drivers that run it over sockets.
 
 - `h2`: error codes, roles, settings, and the `Limits` a connection is built from.
 - `frame`: the stateless codec, the 9-byte header and an encoder for each of the ten frame types.
@@ -10,6 +10,8 @@ authority: every module audits `pure`.
 - `engine`: the connection state machine for either role. It handles the preface, header-block
   reassembly, stream states, flow control in both directions, settings, PING, GOAWAY and
   message validation.
+- `conn`: the client (`connect` over TLS, `connect_cleartext` with prior knowledge) and the
+  server (`serve`, `serve_connection`).
 
 `engine.new(role, limits)` reserves every byte the connection will ever hold. After that, no
 input from the peer can make the engine allocate. Floods end in `ENHANCE_YOUR_CALM` after
@@ -18,8 +20,73 @@ counts taken from `Limits`. The engine has one function per input (`receive`, `o
 Each one appends wire bytes to a caller-owned `out`. `receive` returns one `Event`, and DATA
 comes back as a range of the caller's input, never copied.
 
-Not included, by design: h2c upgrade, server push, the priority tree, extended CONNECT and
-padding on send. Sockets, TLS and tasks belong to the driver, not this package.
+Not included, by design: h2c upgrade, server push, the priority tree, extended CONNECT,
+padding on send, and integration with `std.http`'s router or `std.http_client`.
+
+## Capability row
+
+```
+("h2", Published(package: "hirsel.ai/h2", major: 1, root: "sha256:…", locator: …,
+    authority: [Net, Clock, Tasks, Secret])),
+```
+
+`h2`, `frame`, `hpack` and `engine` reach nothing. `conn.connect`, `connect_cleartext` and
+`serve_connection` reach `Net`, `Clock` and `Tasks`; `conn.close` reaches `Tasks`. Only
+`conn.serve` reaches `Secret`, through the `std.https.Identity` keys it is given. A consumer
+that never calls `serve` with identities still writes the row above, because a binding covers
+every kind the package reaches.
+
+## Connections (`conn`)
+
+One connection is three tasks:
+
+```
+ Client / Stream handles ── commands ──┐
+                                       ▼
+ reader task ── raw chunks ──▶  connection task  ── out buffers ──▶ writer task
+ (owns ReadHalf)                (owns engine.Connection,            (owns WriteHalf)
+                                 the timers and every stream)
+```
+
+- The reader passes raw byte chunks (at most `read_chunk`) into the connection inbox. The
+  connection task calls `engine.receive` on them, so the parser lives with the state it
+  checks. A stream's DATA is copied once, into that stream's bounded channel.
+- The writer writes one `out` buffer at a time and reports `Written`. When nothing is queued
+  for it, the connection task calls `engine.drained`.
+- The inbox (`inbox_cap`) and each stream channel (`stream_cap`) are bounded. A full inbox
+  stops the reader, and TCP pushes back on the peer. A stream's receive window is returned
+  only when its consumer takes the bytes with `next`.
+- Output waiting for the writer is bounded by `out_max`. Past it, the connection task writes
+  no more DATA. Frames the engine makes in reply, such as PING and SETTINGS ACKs, count
+  against `Limits.reaction_max` until the writer drains them. A peer that never reads
+  therefore cannot grow memory: it ends in `GOAWAY(ENHANCE_YOUR_CALM)`, still inside the
+  connection's budget.
+- `Connection` owns the engine `Task`; `Client` is the cloneable sender for `open`. `close`
+  sends `GOAWAY(NO_ERROR)`, lets live streams finish until its deadline, closes the
+  transport, and joins the task.
+
+Timers all come from one `channel.receive_until(inbox, At(clock, next))`. They are:
+`engine.tick` every second; `SETTINGS_TIMEOUT` when our SETTINGS go unacknowledged for 10 s;
+a keepalive PING every `keepalive_ns` (0 turns it off), where an unanswered PING ends the
+connection with `Timeout`; and stream deadlines.
+
+TLS offers only ALPN `h2`. If the peer does not select it, the result is `NoAlpn`, before any
+preface byte. `serve` with identities picks one by the client's server name (the first is the
+default). With no identities it serves cleartext with prior knowledge. Both forms run
+`serve_connection`, which the simulation laws call directly.
+
+### Budgets
+
+`Options.task_bytes` funds the connection task. That covers `engine.reservation(limits)`, the
+reader and the writer (`io_bytes` each), `out`, and on a server each handler task
+(`handler_bytes`). A request whose handler cannot be funded, or that would exceed
+`handlers_max`, gets `REFUSED_STREAM`. `serve` reserves `task_bytes + 4 * io_bytes` from its
+own allowance for each connection and closes connections beyond `connections_max` on accept.
+Limits that fail `h2.check_limits` are a programming error and fail the task.
+
+The defaults fund fewer than 30 one-MiB handlers per connection while advertising 100
+concurrent streams, so a server with small handlers should lower `handler_bytes`. The interop example uses
+4 MiB per connection and 64 KiB per handler.
 
 ## Laws
 
@@ -30,10 +97,29 @@ padding on send. Sockets, TLS and tasks belong to the driver, not this package.
 - Frame bytes written by hand.
 - A twin of h2spec's 147 cases at `af83a65f`, run against the engine without a socket.
 - Fragmentation invariance over that corpus.
-- A `std.model` reference of the RFC 9113 §5.1 stream states.
+- A `std.model` reference of the RFC 9113 §5.1 stream states. It includes the rule that
+  frames on a stream we reset are ignored, not treated as a connection error.
 - Shadow accounting of both flow-control directions.
 - The closed-stream cancel race.
 - Flood counts, exact funding, send-side validation and GOAWAY.
+- `conn`, over `std.sim` sockets:
+  - A missed SETTINGS ACK closes the connection with `SETTINGS_TIMEOUT` at exactly 10 s.
+  - A peer that stops reading while a handler writes 8 MiB is calmed inside the
+    connection's budget.
+  - A server-side cancel racing the client's in-flight DATA and trailers leaves the
+    connection serving its next stream.
 
-`tools/check-packed` packs the package, binds it from `examples/pure` with `authority: []`
-and checks that `hirsel audit --json` reports `pure` for every reached export.
+`tools/check-packed` packs the package, binds it from `examples/consumer` and checks the
+authority card from `hirsel audit --json`. Every state-model export must reach nothing, each
+`conn` export must reach exactly the kinds listed above, and the verdict must equal the
+binding row.
+
+`tools/interop` builds `examples/interop` and runs three checks:
+
+- h2spec at `af83a65f` in strict mode (all 147 cases) against `serve` over TLS and over
+  cleartext.
+- h2load with 2000 requests, 10 connections and 10 streams each, over both transports.
+- The client against nghttpd, over cleartext and TLS.
+
+It needs `h2spec`, `nghttpd`, `h2load` and `openssl` (`H2SPEC` and `NGHTTP2_BIN` override the
+paths). CI runs it after the package laws.

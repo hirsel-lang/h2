@@ -1,0 +1,11 @@
+pkg_v1.Package(
+    name: "hirsel.ai/h2_interop",
+    version: "1.0.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("h2", Published(package: "hirsel.ai/h2", major: 1,
+            root: "@H2_ROOT@", locator: Archive("h2.hpkg"), authority: [Net, Clock, Tasks, Secret])),
+    ],
+)
