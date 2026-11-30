@@ -16,7 +16,7 @@ authority, and the `conn` drivers that run it over sockets.
 `engine.new(role, limits)` reserves every byte the connection will ever hold. After that, no
 input from the peer can make the engine allocate. Floods end in `ENHANCE_YOUR_CALM` after
 counts taken from `Limits`. The engine has one function per input (`receive`, `open`,
-`send_headers`, `send_data`, `consumed`, `reset`, `ping`, `goaway`, `drained`, `tick`).
+`send_headers`, `check_terminal_headers`, `send_terminal_headers`, `send_data`, `consumed`, `reset`, `ping`, `goaway`, `drained`, `tick`).
 Each one appends wire bytes to a caller-owned `out`. `receive` returns one `Event`, and DATA
 comes back as a range of the caller's input, never copied.
 
@@ -26,7 +26,7 @@ padding on send, and integration with `std.http`'s router or `std.http_client`.
 ## Capability row
 
 ```
-("h2", Published(package: "hirsel.ai/h2", major: 2, root: "sha256:…", locator: …,
+("h2", Published(package: "hirsel.ai/h2", major: 3, root: "sha256:…", locator: …,
     authority: [Net, Clock, Tasks, Secret])),
 ```
 
@@ -71,19 +71,45 @@ reports `SETTINGS_TIMEOUT` if the peer has not acknowledged its SETTINGS within 
 
 ### Deadlines and cancellation
 
-A stream deadline resets the stream with `CANCEL`. The driver also cancels the server
-handler on `RST_STREAM`, fatal GOAWAY, transport loss, or local abandonment of the stream.
-The handler observes cancellation at its next cancellation point. The driver joins it to
-reclaim its allowance and discards further output for the stream. A peer's graceful
-`GOAWAY(NO_ERROR)` lets eligible streams finish. It ends locally initiated streams above the
-peer's last-stream ID with `GoAway(last, code)`.
+A client stream's deadline resets the stream with `CANCEL`. A server stream's deadline sends
+the `Expiry` set with it:
+
+- `Reset(code)` sends `RST_STREAM(code)`. `Reset(Cancel)` is the default.
+- `Trailers(ExpiryHeaders(trailers_only, trailers))` ends the response with one HEADERS frame
+  carrying END_STREAM: `trailers_only` (a full response head with `:status`) if no response
+  head has gone out, `trailers` after one. If the client has not ended its request, the
+  server then sends `RST_STREAM(NO_ERROR)` (RFC 9113 §8.1), as grpc-go does. If the response
+  had already ended, only that reset is sent. Both field lists are checked when the deadline
+  is set. If the final HEADERS can no longer be sent validly at expiry (an unfinished
+  `content-length`, or a peer header-list limit lowered since), the stream is reset with
+  `INTERNAL_ERROR`.
+
+In every case the driver cancels and joins the handler at the deadline and drops the output
+it had queued: a `respond`, `write` or `finish` still waiting gets `Timeout`, and no frame
+for the stream follows the expiry response. Application output is encoded only when the
+writer can take it, so queued output has not reached the wire.
+
+The driver also cancels the server handler on `RST_STREAM`, fatal GOAWAY, transport loss, or
+local abandonment of the stream. The handler observes cancellation at its next cancellation
+point. The driver joins it to reclaim its allowance and discards further output for the
+stream. A server handler that drops its stream after a complete response while the request
+is still open resets it with `NO_ERROR`; before that, with `CANCEL`. A client keeps a
+response already received when such a reset arrives: `next` returns the queued pieces first.
+A peer's graceful `GOAWAY(NO_ERROR)` lets eligible streams finish. It ends locally initiated
+streams above the peer's last-stream ID with `GoAway(last, code)`.
 
 `open` takes a client deadline on the connection's clock. `Options.handler_timeout_ns`
-gives each server stream a relative deadline starting when its request head arrives. It
-defaults to `0`, which leaves the server deadline unset. A handler can read the request head,
-compute an absolute monotonic time, and call `conn.set_deadline(mut s, at_ns)` to tighten the
-deadline. `conn.stream_deadline(s)` returns the effective `Until` for calls on the stream or
-for the handler to pass to other waiting operations.
+gives each server stream a relative deadline starting when its request head arrives, with
+`Options.handler_timeout_expiry` as its response. It defaults to `0`, which leaves the
+server deadline unset. A handler can read the request head, compute an absolute monotonic
+time, and call `conn.set_deadline(mut s, at_ns, expiry)`. The earliest deadline wins and
+keeps its response; at an equal time the new response replaces the old one. A client stream
+accepts only `Reset(Cancel)`. `conn.stream_deadline(s)` returns the effective `Until` for
+calls on the stream or for the handler to pass to other waiting operations.
+
+`next` frees its piece's place in the stream's queue for every kind of piece, so a request
+whose HEADERS, DATA and trailers all arrived before the handler read anything is delivered
+in full even with `stream_cap: 1`.
 
 ### Keepalive policy
 
@@ -95,6 +121,7 @@ These settings follow SPEC-RULE-1128. Callers can override each default in `Opti
 | `min_peer_ping_ns` | `0` | Server interval enforcement is off. With a positive minimum, each peer PING that follows the previous one too soon adds a strike. The first peer PING starts the interval measurement. |
 | `peer_ping_strikes` | `2` | The server tolerates two strikes and closes on the third with `GOAWAY(ENHANCE_YOUR_CALM, "too_many_pings")`. Sending response HEADERS or DATA clears the strikes. |
 | `handler_timeout_ns` | `0` | Server streams have no initial deadline. A handler can still set one after reading the request head. |
+| `handler_timeout_expiry` | `Reset(Cancel)` | The response to the configured deadline, and to a handler deadline that does not beat it. |
 
 The engine ACKs inbound PINGs and reports `PeerPing`. Its existing frame and reaction
 budgets also apply, regardless of the interval policy.

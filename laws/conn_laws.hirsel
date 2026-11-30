@@ -498,7 +498,7 @@ fn deadline_from_head(take initial: Stream) waits {
     let Ok(Head(..)) = next(s) else {
         return
     }
-    if let Error(_) = set_deadline(mut s, SHORT_DEADLINE) {
+    if let Error(_) = set_deadline(mut s, SHORT_DEADLINE, Reset(Cancel)) {
         return
     }
     let mut head = result.unwrap(hpack.fields(256, 4))
@@ -652,6 +652,253 @@ fn early_stream_ends_cancel_handlers_waiting_outside_stream_io(tasks: Tasks) -> 
     finish_early(tasks, HeaderDeadline)
 }
 
+// RFC 9113 §8.1 and the gRPC HTTP/2 protocol: Trailers-Only is one HEADERS with
+// END_STREAM carrying :status 200, content-type and grpc-status; Trailers after a
+// response head carry grpc-status alone. DEADLINE_EXCEEDED is status 4.
+fn grpc_deadline() -> Expiry {
+    let mut trailers_only = result.unwrap(hpack.fields(64, 3))
+    hpack.push(mut trailers_only, b":status", b"200", false)
+    hpack.push(mut trailers_only, b"content-type", b"application/grpc", false)
+    hpack.push(mut trailers_only, b"grpc-status", b"4", false)
+    let mut trailers = result.unwrap(hpack.fields(64, 1))
+    hpack.push(mut trailers, b"grpc-status", b"4", false)
+    Trailers(ExpiryHeaders(trailers_only: take trailers_only, trailers: take trailers))
+}
+
+// /started answers, sends the four bytes the peer's window allows and leaves a write
+// queued behind the window; its deadline comes from set_deadline. Any other path waits
+// on the clock without answering, under the configured deadline.
+fn grpc_deadline_handler(take initial: Stream) waits {
+    if stream_id(initial) != 1 {
+        blocked_handler(take initial)
+        return
+    }
+    let mut s = take initial
+    let Ok(Head(take request, _)) = next(s) else {
+        return
+    }
+    let Some(path) = hpack.find(request, b":path") else {
+        return
+    }
+    if hpack.value(request, path) != b"/started" {
+        host.sleep_until(s.clock, HANDLER_WAKE)
+        return
+    }
+    if let Error(_) = set_deadline(mut s, SHORT_DEADLINE, grpc_deadline()) {
+        return
+    }
+    let mut head = result.unwrap(hpack.fields(64, 2))
+    hpack.push(mut head, b":status", b"200", false)
+    hpack.push(mut head, b"content-type", b"application/grpc", false)
+    if let Ok(()) = respond(s, head, false) {
+        if let Ok(()) = write(s, b"sent", false) {
+            let _ = write(s, b"queued output", true)
+        }
+    }
+}
+
+fn check_deadline_head(mut r: ReadHalf, mut d: hpack.Decoder, first: bool, end: bool) -> Result[(),
+    String] waits {
+    let f = await_frame(mut r, 1, 1)?
+    let flags: u8 = if end {
+        5
+    } else {
+        4
+    }
+    if f.flags != flags {
+        return Error("the deadline response HEADERS have the wrong flags")
+    }
+    let mut fields = result.unwrap(hpack.fields(256, 8))
+    if let Ok(Whole) = hpack.decode(mut d, f.payload, 0, list.len(f.payload), 65536,
+        mut fields) {} else {
+        return Error("the deadline response failed HPACK decoding")
+    }
+    if first {
+        if hpack.count(fields) < 2 || hpack.name(fields, 0) != b":status" || hpack.value(fields,
+            0) != b"200" || hpack.name(fields, 1) != b"content-type" || hpack.value(fields, 1) !=
+            b"application/grpc" {
+            return Error("the response head lacks HTTP 200 or application/grpc")
+        }
+    }
+    if end {
+        let status: u64 = if first {
+            2
+        } else {
+            0
+        }
+        if hpack.count(fields) != status + 1 || hpack.name(fields, status) != b"grpc-status" ||
+            hpack.value(fields, status) != b"4" {
+            return Error("the deadline response lacks grpc-status 4")
+        }
+    }
+    Ok(())
+}
+
+fn expect_grpc_deadline(tasks: Tasks, started: bool, half_closed: bool) -> Result[(),
+    String] waits {
+    let world = law_world(tasks)
+    let (take listener, addr) = listen_law(world.net)?
+    let mut o = single_handler_options()
+    if !started {
+        o.handler_timeout_ns = SHORT_DEADLINE
+        o.handler_timeout_expiry = grpc_deadline()
+    }
+    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
+        clock: world.clock, tasks, o: take o, handler: grpc_deadline_handler), serve_one)
+    let Ok(take socket) = host.connect(world.net, addr, Never) else {
+        return Error("the peer could not connect")
+    }
+    let (take r, take w) = net.split(take socket)
+    let mut reader = take r
+    let mut writer = take w
+    let mut start = client_preface()
+    // SETTINGS_INITIAL_WINDOW_SIZE = 4, then ACK of the server's settings.
+    list.append(mut start, raw_frame(4, 0, 0, b"\x00\x04\x00\x00\x00\x04"))
+    list.append(mut start, raw_frame(4, 1, 0, b""))
+    let head = if started {
+        b"\x83\x86\x04\x08/started\x01\x09localhost"
+    } else {
+        b"\x83\x86\x84\x01\x09localhost"
+    }
+    let flags: u8 = if half_closed {
+        5
+    } else {
+        4
+    }
+    list.append(mut start, raw_frame(1, flags, 1, head))
+    if let Error(_) = put(mut writer, start) {
+        return Error("the peer could not write the connection preface")
+    }
+    let mut decoder = result.unwrap(hpack.decoder(4096, 16384))
+    if started {
+        check_deadline_head(mut reader, mut decoder, true, false)?
+        let data = await_frame(mut reader, 0, 1)?
+        if data.flags & 1 != 0 || data.payload != b"sent" {
+            return Error("the stream did not start with the four permitted DATA bytes")
+        }
+    }
+    check_deadline_head(mut reader, mut decoder, !started, true)?
+    if host.mono_ns(world.clock) != SHORT_DEADLINE {
+        return Error("the terminal HEADERS were not sent at the deadline")
+    }
+    if !half_closed {
+        let reset = await_frame(mut reader, 3, 1)?
+        if get_u32(reset.payload, 0) != 0 {
+            return Error("the reset after the complete response was not NO_ERROR")
+        }
+    }
+    let mut follow_up = raw_frame(8, 0, 1, b"\x00\x00\x00\x10")
+    list.append(mut follow_up, raw_frame(1, 5, 3, get_head()))
+    if let Error(_) = put(mut writer, follow_up) {
+        return Error("the peer could not write the follow-up request")
+    }
+    loop {
+        let Ok(take f) = read_frame(mut reader) else {
+            return Error("the peer closed before returning the handler reservation")
+        }
+        if f.stream == 1 || f.kind == 7 {
+            return Error("stream output escaped after the terminal response")
+        }
+        if f.stream == 3 {
+            if f.kind != 1 || f.flags & 1 == 0 {
+                return Error("the next request could not use the last funded handler slot")
+            }
+            break
+        }
+    }
+    let _ = (take reader, take writer)
+    if let Ok(Ok(())) = task.join(take server) {} else {
+        return Error("the server did not close cleanly")
+    }
+    if host.mono_ns(world.clock) >= HANDLER_WAKE {
+        return Error("the handler was not cancelled before its wait expired")
+    }
+    Ok(())
+}
+
+@test
+fn deadline_before_head_sends_grpc_trailers_only(tasks: Tasks) -> Result[(), String] waits {
+    expect_grpc_deadline(tasks, false, false)?
+    expect_grpc_deadline(tasks, false, true)
+}
+
+@test
+fn deadline_after_data_discards_queued_writes_and_sends_grpc_trailers(tasks: Tasks) -> Result[(),
+    String] waits {
+    expect_grpc_deadline(tasks, true, true)?
+    expect_grpc_deadline(tasks, true, false)
+}
+
+// The peer sends the whole request (RFC 9113 §8.1: HEADERS, DATA, trailing HEADERS)
+// before the handler starts reading. With a one-piece channel the head fills it, so
+// reading the head must make room for the DATA, and reading that for the trailers.
+fn read_queued_request(take s: Stream) waits {
+    host.sleep_until(s.clock, SHORT_DEADLINE)
+    let Ok(Head(take head, false)) = next(s) else {
+        return
+    }
+    let Some(method) = hpack.find(head, b":method") else {
+        return
+    }
+    if hpack.value(head, method) != b"POST" {
+        return
+    }
+    let mut body: Bytes = list.new()
+    loop {
+        match next(s) {
+            Ok(Body(take b, false)) => list.append(mut body, b),
+            Ok(Tail(take fields)) => {
+                if hpack.count(fields) != 1 || hpack.name(fields, 0) != b"grpc-status" ||
+                    hpack.value(fields, 0) != b"0" || body != b"payload" {
+                    return
+                }
+                break
+            },
+            _ => return,
+        }
+    }
+    let mut response = result.unwrap(hpack.fields(64, 2))
+    hpack.push(mut response, b":status", b"200", false)
+    hpack.push(mut response, b"grpc-status", b"0", false)
+    let _ = respond(s, response, true)
+}
+
+@test
+fn reading_a_queued_head_unblocks_data_and_request_trailers(tasks: Tasks) -> Result[(),
+    String] waits {
+    let world = law_world(tasks)
+    let (take listener, addr) = listen_law(world.net)?
+    let mut o = single_handler_options()
+    o.stream_cap = 1
+    o.handler_timeout_ns = 2 * SHORT_DEADLINE
+    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
+        clock: world.clock, tasks, o: take o, handler: read_queued_request), serve_one)
+    let Ok(take socket) = host.connect(world.net, addr, Never) else {
+        return Error("the peer could not connect")
+    }
+    let (take r, take w) = net.split(take socket)
+    let mut reader = take r
+    let mut writer = take w
+    let mut request = client_preface()
+    list.append(mut request, raw_frame(4, 0, 0, b""))
+    list.append(mut request, raw_frame(4, 1, 0, b""))
+    list.append(mut request, raw_frame(1, 4, 1, b"\x83\x86\x84\x01\x09localhost"))
+    list.append(mut request, raw_frame(0, 0, 1, b"payload"))
+    list.append(mut request, raw_frame(1, 5, 1, grpc_trailers()))
+    if let Error(_) = put(mut writer, request) {
+        return Error("the peer could not write the request")
+    }
+    let response = await_frame(mut reader, 1, 1)?
+    if response.flags != 5 || host.mono_ns(world.clock) != SHORT_DEADLINE {
+        return Error("the server could not read all the queued pieces before its deadline")
+    }
+    let _ = (take reader, take writer)
+    if let Ok(Ok(())) = task.join(take server) {} else {
+        return Error("the server did not close cleanly")
+    }
+    Ok(())
+}
+
 /// Waits for a connection control frame, skipping initial WINDOW_UPDATE and SETTINGS
 /// traffic when it is legal to receive it before the expected frame.
 fn await_control(mut r: ReadHalf, kind: u8, flags: u8) -> Result[Frame, String] waits {
@@ -796,6 +1043,136 @@ fn client_keepalive_runs_only_while_a_stream_is_active(tasks: Tasks) -> Result[(
         return Error("the scripted peer task failed")
     }
     let _ = close(take owner, until)
+    take seen
+}
+
+// ---------------------------------------------------------------------------------------
+// What a gRPC client derives a status from (gRPC HTTP/2 protocol, "Errors"), read
+// through the client driver:
+// - RFC 9113 §8.1: a server may follow a complete response with RST_STREAM(NO_ERROR)
+//   while the request is still open, and the client must not discard the response.
+// - RFC 9113 §6.4: RST_STREAM carries its error code; REFUSED_STREAM is 0x7.
+// - RFC 9113 §6.8: GOAWAY names the last stream the server acted on. A stream above it
+//   was not processed; a stream at or below it completes.
+fn status_peer(take job: SilentServer) -> Result[(), String] waits {
+    let SilentServer(listener: take l, ..) = take job
+    let mut listener = take l
+    let Ok((take r, take w)) = accept_one(mut listener) else {
+        return Error("the scripted peer could not accept")
+    }
+    let mut reader = take r
+    let mut writer = take w
+    let Ok(_) = read_exact(mut reader, 24) else {
+        return Error("the client did not send its preface")
+    }
+    let mut settings = raw_frame(4, 0, 0, b"")
+    list.append(mut settings, raw_frame(4, 1, 0, b""))
+    if let Error(_) = put(mut writer, settings) {
+        return Error("the scripted peer could not send SETTINGS")
+    }
+    let _ = await_frame(mut reader, 1, 1)?
+    // :status 200 (indexed 8), DATA, trailers with END_STREAM, RST_STREAM(NO_ERROR).
+    let mut whole = raw_frame(1, 4, 1, b"\x88")
+    list.append(mut whole, raw_frame(0, 0, 1, b"msg"))
+    list.append(mut whole, raw_frame(1, 5, 1, grpc_trailers()))
+    list.append(mut whole, raw_frame(3, 0, 1, b"\x00\x00\x00\x00"))
+    if let Error(_) = put(mut writer, whole) {
+        return Error("the scripted peer could not write the complete response")
+    }
+    let _ = await_frame(mut reader, 1, 3)?
+    if let Error(_) = put(mut writer, raw_frame(3, 0, 3, b"\x00\x00\x00\x07")) {
+        return Error("the scripted peer could not refuse the stream")
+    }
+    let _ = await_frame(mut reader, 1, 5)?
+    let _ = await_frame(mut reader, 1, 7)?
+    // GOAWAY(last stream 5, NO_ERROR), then the trailers-only answer on stream 5.
+    let mut going = raw_frame(7, 0, 0, b"\x00\x00\x00\x05\x00\x00\x00\x00")
+    list.append(mut going, raw_frame(1, 5, 5, b"\x88"))
+    if let Error(_) = put(mut writer, going) {
+        return Error("the scripted peer could not write GOAWAY")
+    }
+    loop {
+        if let Error(_) = read_frame(mut reader) {
+            return Ok(())
+        }
+    }
+}
+
+fn read_statuses(client: Client, clock: Clock, until: Until) -> Result[(), String] waits {
+    let head = request_head()
+    let Ok(take first) = open(client, head, false, until) else {
+        return Error("the client could not open the first request")
+    }
+    // The whole response and its reset are in before the first read.
+    host.sleep_until(clock, SHORT_DEADLINE)
+    let Ok(Head(take answer, false)) = next(first) else {
+        return Error("a NO_ERROR reset discarded the response head")
+    }
+    if hpack.count(answer) != 1 || hpack.value(answer, 0) != b"200" {
+        return Error("the response head is not :status 200")
+    }
+    // DATA arrives in as many pieces as the transport delivered it in.
+    let mut body: Bytes = list.new()
+    let mut tail = result.unwrap(hpack.fields(64, 1))
+    loop {
+        match next(first) {
+            Ok(Body(take piece, false)) => list.append(mut body, piece),
+            Ok(Tail(take fields)) => {
+                tail = take fields
+                break
+            },
+            _ => return Error("a NO_ERROR reset discarded the response body or trailers"),
+        }
+    }
+    if body != b"msg" {
+        return Error("the response body changed")
+    }
+    if hpack.count(tail) != 1 || hpack.name(tail, 0) != b"grpc-status" || hpack.value(tail, 0) !=
+        b"0" {
+        return Error("the response trailers changed")
+    }
+    let Ok(take refused) = open(client, head, true, until) else {
+        return Error("the client could not open the second request")
+    }
+    if let Error(Stream(3, RefusedStream)) = next(refused) {} else {
+        return Error("RST_STREAM(REFUSED_STREAM) did not reach the client with its code")
+    }
+    let Ok(take kept) = open(client, head, true, until) else {
+        return Error("the client could not open the third request")
+    }
+    let Ok(take dropped) = open(client, head, true, until) else {
+        return Error("the client could not open the fourth request")
+    }
+    if let Error(GoAway(5, NoError)) = next(dropped) {} else {
+        return Error("the stream above GOAWAY's last stream did not report GoAway(5, NO_ERROR)")
+    }
+    if let Ok(Head(_, true)) = next(kept) {} else {
+        return Error("the stream at GOAWAY's last stream lost its trailers-only response")
+    }
+    Ok(())
+}
+
+@test
+fn a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes(tasks: Tasks) -> Result[(),
+    String] waits {
+    let world = law_world(tasks)
+    let (take listener, addr) = listen_law(world.net)?
+    let peer = task.spawn(tasks, bytes 1048576, SilentServer(listener: take listener,
+        clock: world.clock), status_peer)
+    let target = Target(addr, name: string.from(""), trust: System)
+    let mut o = options()
+    o.task_bytes = 8388608
+    let until = At(world.clock, 2000000000)
+    let Ok((take owner, take client)) = connect_cleartext(world.net, tasks, world.clock, target,
+        take o, until) else {
+        return Error("the client could not connect")
+    }
+    let read = read_statuses(client, world.clock, until)
+    let _ = close(take owner, until)
+    let Ok(take seen) = task.join(take peer) else {
+        return Error("the scripted peer task failed")
+    }
+    read?
     take seen
 }
 

@@ -13,6 +13,18 @@ pub type Target: send {
     trust: Trust
 }
 
+/// The two forms of a final HEADERS (RFC 9113 §8.1). trailers_only is a whole response
+/// head with :status, sent when no response head has gone out; trailers has no
+/// pseudo-fields and is sent after one.
+pub type ExpiryHeaders: send {
+    trailers_only: hpack.Fields,
+    trailers: hpack.Fields
+}
+
+/// What a server stream sends when its deadline passes: RST_STREAM(code), or a final
+/// HEADERS with END_STREAM, followed by RST_STREAM(NO_ERROR) if the request is still open.
+pub type Expiry: send = Reset(h2.Code) | Trailers(ExpiryHeaders)
+
 /// Everything a connection holds. The engine's storage is reserved from limits once;
 /// out_max bounds the bytes waiting for the writer, stream_cap the pieces queued on one
 /// stream's channel.
@@ -40,6 +52,8 @@ pub type Options: send {
     peer_ping_strikes: u64,
     /// Initial server stream timeout measured from request headers. 0 means no timeout.
     handler_timeout_ns: u64,
+    /// What a server stream sends at its deadline until set_deadline replaces it.
+    handler_timeout_expiry: Expiry,
     /// Each server handler task's budget.
     handler_bytes: u64,
     /// Connections serve keeps at once; a connection beyond it is closed on accept.
@@ -50,7 +64,8 @@ pub type Options: send {
 pub fn options() -> Options {
     Options(tuning: h2.tuning(), task_bytes: 33554432, io_bytes: 1048576, read_chunk: 16384,
         out_max: 262144, inbox_cap: 64, stream_cap: 16, keepalive_ns: 0, min_peer_ping_ns: 0,
-        peer_ping_strikes: 2, handler_timeout_ns: 0, handler_bytes: 1048576, connections_max: 256)
+        peer_ping_strikes: 2, handler_timeout_ns: 0, handler_timeout_expiry: Reset(Cancel),
+        handler_bytes: 1048576, connections_max: 256)
 }
 
 pub type Error: send = Net(NetError) | NoAlpn | Protocol(engine.ConnError) | Stream(u32, h2.Code)
@@ -76,8 +91,8 @@ pub opaque type Client: send {
 }
 
 /// One stream. Its deadline bounds every call on it and the stream itself: when it passes,
-/// the connection resets the stream with CANCEL. Dropping a stream resets it too, at the
-/// next tick, and returns its unread bytes to the connection window.
+/// the client resets with CANCEL and the server sends its configured expiry response.
+/// Dropping a stream ends it at the next tick and returns unread connection credit.
 pub opaque type Stream: send {
     tx: Sender[Inbox],
     rx: Receiver[Item],
@@ -91,13 +106,13 @@ type Item: send = Got(Piece) | Gone(Error)
 
 type Done = Sender[Result[(), Error]]
 
-/// How a queued write ends: the stream stays open, DATA carries END_STREAM, or trailers.
-type Ending: send = Open | EndData | Trailers(hpack.Fields)
+/// A queued write's HEADERS or the way its DATA ends.
+type Ending: send = Open | EndData | SendHead(hpack.Fields, bool) | SendTrailers(hpack.Fields)
 
 type Inbox: send = Chunk(Bytes) | Eof | ReadFailed(NetError) | Written(Result[(), NetError])
-    | Opening(hpack.Fields, bool, Until, Sender[Result[Stream, Error]]) | Responding(u32,
-    hpack.Fields, bool, Done) | Writing(u32, Bytes, Ending, Done) | Consumed(u32, u64) | Cancelling(
-    u32) | Deadline(u32, u64, Done) | HandlerDone(u32) | Closing(Until, Done)
+    | Opening(hpack.Fields, bool, Until, Sender[Result[Stream, Error]]) | Writing(u32, Bytes,
+    Ending, Done) | Consumed(u32, u64) | Cancelling(u32) | Deadline(u32, u64, Expiry, Done)
+    | HandlerDone(u32) | Closing(Until, Done)
 
 // ---------------------------------------------------------------------------------------
 // Calls.
@@ -138,7 +153,7 @@ pub fn open(c: Client, head: hpack.Fields, end_stream: bool, until: Until) -> Re
 /// A server's response head, or a 1xx before it.
 pub fn respond(s: Stream, head: hpack.Fields, end_stream: bool) -> Result[(), Error] waits {
     let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
-    submit(s.tx, Responding(s.id, clone(head), end_stream, take tx))?
+    submit(s.tx, Writing(s.id, list.new(), SendHead(clone(head), end_stream), take tx))?
     await_reply(rx, s.until)
 }
 
@@ -158,7 +173,7 @@ pub fn write(s: Stream, body: Bytes, end_stream: bool) -> Result[(), Error] wait
 /// Ends the stream with trailers.
 pub fn finish(s: Stream, trailers: hpack.Fields) -> Result[(), Error] waits {
     let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
-    submit(s.tx, Writing(s.id, list.new(), Trailers(clone(trailers)), take tx))?
+    submit(s.tx, Writing(s.id, list.new(), SendTrailers(clone(trailers)), take tx))?
     await_reply(rx, s.until)
 }
 
@@ -168,12 +183,12 @@ pub fn finish(s: Stream, trailers: hpack.Fields) -> Result[(), Error] waits {
 pub fn next(s: Stream) -> Result[Piece, Error] waits {
     match channel.receive_until(s.rx, s.until) {
         Ok(Got(take piece)) => {
-            if let Body(data, _) = piece {
-                let n = list.len(data)
-                if n > 0 {
-                    submit(s.tx, Consumed(s.id, n))?
-                }
+            let n = match piece {
+                Body(data, _) => list.len(data),
+                _ => 0,
             }
+            // Every piece frees a slot. Only DATA earns flow-control credit.
+            let _ = submit(s.tx, Consumed(s.id, n))
             Ok(take piece)
         },
         Ok(Gone(take error)) => Error(take error),
@@ -188,13 +203,13 @@ pub fn stream_deadline(s: Stream) -> Until {
 }
 
 /// Tightens the stream deadline to an absolute time on the connection's monotonic clock.
-/// Repeated calls keep the earliest deadline.
-pub fn set_deadline(mut s: Stream, at_ns: u64) -> Result[(), Error] waits {
-    let at = std.order.min(at_ns, deadline_of(s.until))
+/// The earliest deadline wins. At an equal time the new response replaces the old one.
+/// A client can only choose Reset(Cancel).
+pub fn set_deadline(mut s: Stream, at_ns: u64, take expiry: Expiry) -> Result[(), Error] waits {
     let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
-    submit(s.tx, Deadline(s.id, at, take tx))?
+    submit(s.tx, Deadline(s.id, at_ns, take expiry, take tx))?
     await_reply(rx, s.until)?
-    s.until = At(s.clock, at)
+    s.until = At(s.clock, std.order.min(at_ns, deadline_of(s.until)))
     Ok(())
 }
 
@@ -378,6 +393,7 @@ type Live {
     /// Body bytes on the channel not yet read.
     unread: u64,
     sending: Option[Sending],
+    expiry: Option[Expiry],
     until: u64,
     alive: Receiver[()],
     /// The peer's side is over: no more pieces come.
@@ -435,7 +451,7 @@ fn make_live(m: Machine, id: u32, until: Until) -> (Live, Stream) {
     let (take tx, take rx): (Sender[Item], Receiver[Item]) = channel.new(m.o.stream_cap)
     let (take alive_tx, take alive_rx): (Sender[()], Receiver[()]) = channel.new(1)
     let live = Live(id, tx: take tx, held: deque.new(), held_bytes: 0, unread: 0, sending: None,
-        until: deadline_of(until), alive: take alive_rx, ended: false)
+        expiry: None, until: deadline_of(until), alive: take alive_rx, ended: false)
     let s = Stream(tx: channel.sender(m.tx), rx: take rx, id, until, clock: m.clock,
         alive: take alive_tx)
     (take live, take s)
@@ -568,12 +584,18 @@ fn end_live(mut m: Machine, i: u64, error: Error) waits {
     }
 }
 
-/// The application dropped slot i's receiver, or cancelled it: RST_STREAM(CANCEL) unless
-/// the stream is already closed, then forget it.
+/// The application dropped slot i's receiver or cancelled it. A completed server
+/// response is followed by NO_ERROR if the request side is still open (RFC 9113 §8.1).
 fn abandon(mut m: Machine, i: u64) waits {
     let id = m.streams[i].id
-    if engine.state(m.c, id) != Closed {
-        let _ = engine.reset(mut m.c, id, Cancel, mut m.out)
+    let state = engine.state(m.c, id)
+    if state != Closed {
+        let code: h2.Code = if m.role == Server && state == HalfClosedLocal {
+            NoError
+        } else {
+            Cancel
+        }
+        let _ = engine.reset(mut m.c, id, code, mut m.out)
     }
     if m.role == Server {
         end_live(mut m, i, Closed)
@@ -778,6 +800,10 @@ fn pump_one(mut m: Machine, i: u64) {
         return
     }
     let Sending(body: take body, at, ending: take ending, done: take done) = take w
+    if let SendHead(head, ends) = ending {
+        send_head(mut m, id, head, ends, done)
+        return
+    }
     let end = list.len(body)
     let data_ends = match ending {
         EndData => true,
@@ -805,14 +831,18 @@ fn pump_one(mut m: Machine, i: u64) {
         return
     }
     match take ending {
-        Trailers(take t) => match engine.send_headers(mut m.c, id, t, true, mut m.out) {
-            Ok(()) => {
-                m.peer_ping_strikes = 0
-                reply(done, Ok(()))
-            },
-            Error(e) => reply(done, Error(Refused(e))),
-        },
+        SendTrailers(take t) => send_head(mut m, id, t, true, done),
         _ => reply(done, Ok(())),
+    }
+}
+
+fn send_head(mut m: Machine, id: u32, fields: hpack.Fields, ends: bool, done: Done) {
+    match engine.send_headers(mut m.c, id, fields, ends, mut m.out) {
+        Ok(()) => {
+            m.peer_ping_strikes = 0
+            reply(done, Ok(()))
+        },
+        Error(e) => reply(done, Error(Refused(e))),
     }
 }
 
@@ -853,15 +883,6 @@ fn on_command(mut m: Machine, take command: Inbox) -> Result[Step, Error] waits 
                 Error(e) => reply(ack, Error(Refused(e))),
             }
         },
-        Responding(id, take head, end_stream, take ack) => {
-            match engine.send_headers(mut m.c, id, head, end_stream, mut m.out) {
-                Ok(()) => {
-                    m.peer_ping_strikes = 0
-                    reply(ack, Ok(()))
-                },
-                Error(e) => reply(ack, Error(Refused(e))),
-            }
-        },
         Writing(id, take body, take ending, take ack) => {
             let Some(i) = find(m, id) else {
                 reply(ack, Error(Refused(NotOpen(engine.state(m.c, id)))))
@@ -876,24 +897,18 @@ fn on_command(mut m: Machine, take command: Inbox) -> Result[Step, Error] waits 
         },
         Consumed(id, n) => {
             if let Some(i) = find(m, id) {
-                engine.consumed(mut m.c, id, n, mut m.out)
-                m.streams[i].unread -= n
+                if n > 0 {
+                    engine.consumed(mut m.c, id, n, mut m.out)
+                    m.streams[i].unread -= n
+                }
                 flush_held(mut m, i)
             }
         },
         Cancelling(id) => if let Some(i) = find(m, id) {
             abandon(mut m, i)
         },
-        Deadline(id, at, take ack) => {
-            if let Some(i) = find(m, id) {
-                if engine.state(m.c, id) != Closed {
-                    m.streams[i].until = std.order.min(m.streams[i].until, at)
-                    reply(ack, Ok(()))
-                    return Ok(Go)
-                }
-            }
-            reply(ack, Error(Closed))
-        },
+        Deadline(id, at, take expiry, take ack) => reply(ack, install_deadline(mut m, id, at,
+            take expiry)),
         HandlerDone(id) => if let Some(take handler) = take_handler(mut m, id) {
             let _ = task.join(take handler)
         },
@@ -903,6 +918,34 @@ fn on_command(mut m: Machine, take command: Inbox) -> Result[Step, Error] waits 
         },
     }
     Ok(Go)
+}
+
+fn check_expiry(c: engine.Connection, role: h2.Role, expiry: Expiry) -> Result[(), Error] {
+    match expiry {
+        Reset(Cancel) => Ok(()),
+        _ if role == Client => Error(Refused(WrongRole)),
+        Reset(_) => Ok(()),
+        Trailers(headers) => match engine.check_terminal_headers(c, headers.trailers_only,
+            headers.trailers) {
+            Ok(()) => Ok(()),
+            Error(e) => Error(Refused(e)),
+        },
+    }
+}
+
+fn install_deadline(mut m: Machine, id: u32, at: u64, take expiry: Expiry) -> Result[(), Error] {
+    let Some(i) = find(m, id) else {
+        return Error(Closed)
+    }
+    if engine.state(m.c, id) == Closed {
+        return Error(Closed)
+    }
+    check_expiry(m.c, m.role, expiry)?
+    if at <= m.streams[i].until {
+        m.streams[i].until = at
+        m.streams[i].expiry = Some(take expiry)
+    }
+    Ok(())
 }
 
 fn client_keepalive(mut m: Machine, t: u64) -> Result[(), Error] {
@@ -933,6 +976,7 @@ fn client_keepalive(mut m: Machine, t: u64) -> Result[(), Error] {
 /// deadlines, and streams whose application side was dropped.
 fn on_time(mut m: Machine) -> Result[(), Error] waits {
     let t = now(m)
+    expire_streams(mut m, t)
     if t >= m.tick_at {
         engine.tick(mut m.c)
         m.tick_at = int.saturating_add(t, TICK_NS)
@@ -944,7 +988,6 @@ fn on_time(mut m: Machine) -> Result[(), Error] waits {
             return Error(Protocol(e))
         }
     }
-    expire_streams(mut m, t)
     if let Some((deadline, _)) = m.closing {
         if t >= deadline {
             return Error(Timeout)
@@ -958,7 +1001,13 @@ fn expire_streams(mut m: Machine, t: u64) waits {
     while i < list.len(m.streams) {
         if t >= m.streams[i].until && engine.state(m.c, m.streams[i].id) != Closed {
             let id = m.streams[i].id
-            let _ = engine.reset(mut m.c, id, Cancel, mut m.out)
+            if m.role == Client {
+                let _ = engine.reset(mut m.c, id, Cancel, mut m.out)
+            } else if let Some(expiry) = m.streams[i].expiry {
+                send_expiry(mut m.c, id, expiry, mut m.out)
+            } else {
+                send_expiry(mut m.c, id, m.o.handler_timeout_expiry, mut m.out)
+            }
             end_live(mut m, i, Timeout)
             if m.role == Server {
                 continue
@@ -966,6 +1015,28 @@ fn expire_streams(mut m: Machine, t: u64) waits {
         }
         i += 1
     }
+}
+
+fn send_expiry(mut c: engine.Connection, id: u32, expiry: Expiry, mut out: Bytes) {
+    let code: h2.Code = match expiry {
+        Reset(code) => code,
+        Trailers(headers) => {
+            if engine.state(c, id) != HalfClosedLocal {
+                if let Error(_) = engine.send_terminal_headers(mut c, id, headers.trailers_only,
+                    headers.trailers, mut out) {
+                    // The peer's header limit or an unfinished Content-Length can rule out
+                    // terminal HEADERS. Never emit an invalid response in that case.
+                    let _ = engine.reset(mut c, id, Internal, mut out)
+                    return
+                }
+            }
+            if engine.state(c, id) == Closed {
+                return
+            }
+            NoError
+        },
+    }
+    let _ = engine.reset(mut c, id, code, mut out)
 }
 
 /// Streams whose Stream value was dropped.
@@ -1036,7 +1107,11 @@ fn settled(m: Machine) -> bool {
 fn run_machine(mut m: Machine, link: Link, inbox: Receiver[Inbox]) -> Result[(), Error] waits {
     loop {
         on_time(mut m)?
-        pump(mut m)
+        // Encode application output only when this turn can hand it to the writer.
+        // The deadline can discard anything still queued without rolling back HPACK.
+        if !m.flight {
+            pump(mut m)
+        }
         client_keepalive(mut m, now(m))?
         sweep(mut m)
         flush(mut m, link, Never)?
@@ -1067,9 +1142,8 @@ fn run_machine(mut m: Machine, link: Link, inbox: Receiver[Inbox]) -> Result[(),
 fn refuse(take command: Inbox) {
     match take command {
         Opening(_, _, _, take ack) => reply(ack, Error(Closed)),
-        Responding(_, _, _, take ack) => reply(ack, Error(Closed)),
         Writing(_, _, _, take ack) => reply(ack, Error(Closed)),
-        Deadline(_, _, take ack) => reply(ack, Error(Closed)),
+        Deadline(_, _, _, take ack) => reply(ack, Error(Closed)),
         Closing(_, take ack) => reply(ack, Ok(())),
         _ => {},
     }
@@ -1162,6 +1236,9 @@ fn drive(take start: Start) -> Result[(), Error] waits {
             }
             return Error(e)
         },
+    }
+    if role == Server && o.handler_timeout_ns != 0 {
+        check_expiry(engine_state, role, o.handler_timeout_expiry)?
     }
     let link = match start_link(tasks, o, tx, take r, take w) {
         Ok(take l) => take l,

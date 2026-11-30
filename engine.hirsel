@@ -1459,6 +1459,38 @@ pub fn send_headers(mut c: Connection, stream: u32, f: hpack.Fields, end_stream:
     Ok(())
 }
 
+/// Checks both forms of a terminal response before the caller arms a deadline.
+pub fn check_terminal_headers(c: Connection, trailers_only: hpack.Fields, trailers: hpack.Fields) ->
+    Result[(), SendRefusal] {
+    let shape = check_send(c, trailers_only, ResponseHead)?
+    if shape.status < 200 {
+        return Error(Message(BadStatus))
+    }
+    if let Some(left) = shape.content_length {
+        if left != 0 {
+            return Error(Message(ContentLengthMismatch))
+        }
+    }
+    let _ = check_send(c, trailers, TrailerBlock)?
+    Ok(())
+}
+
+/// Sends a final HEADERS block in the appropriate form for the server's send phase.
+pub fn send_terminal_headers(mut c: Connection, stream: u32, trailers_only: hpack.Fields,
+    trailers: hpack.Fields, mut out: Bytes) -> Result[(), SendRefusal] {
+    if c.role != Server {
+        return Error(WrongRole)
+    }
+    let Some(i) = find(c, stream) else {
+        return Error(NotOpen(state(c, stream)))
+    }
+    if c.streams[i].send_phase == HeadNext {
+        send_headers(mut c, stream, trailers_only, true, mut out)
+    } else {
+        send_headers(mut c, stream, trailers, true, mut out)
+    }
+}
+
 /// Writes DATA from b[lo..hi) as far as both send windows, the peer's frame size and
 /// budget (bytes appended, frame headers included) allow; the payload bytes taken.
 pub fn send_data(mut c: Connection, stream: u32, b: Bytes, lo: u64, hi: u64, end_stream: bool,
