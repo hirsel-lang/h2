@@ -40,7 +40,8 @@ start() {
     shift
     (cd "$run" && exec "$@" > "$name.port" 2> "$name.err") &
     pids+=($!)
-    read -r -t 30 port < <(tail -F "$run/$name.port" 2> /dev/null | head -n 1) || {
+    # tail ends by signal once head has its line; that is not a failure to report.
+    read -r -t 30 port < <(trap - ERR; tail -F "$run/$name.port" 2> /dev/null | head -n 1) || {
         cat "$run/$name.err" >&2
         exit 1
     }
