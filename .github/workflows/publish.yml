@@ -7,11 +7,9 @@ permissions:
   contents: read
 
 env:
-  # TODO(v0.4.2-pre): the laws need a driver from Hirsel main at d3cb9685 or later. Replace
-  # these three values with v0.4.2-pre and its SHA256SUMS line once that release exists.
-  HIRSEL_VERSION: v0.4.1-pre
-  HIRSEL_TARGET_ARCHIVE: hirsel-v0.4.1-pre-x86_64-unknown-linux-gnu.tar.gz
-  HIRSEL_TARGET_ARCHIVE_SHA256: b76dd38595a96503bc855869fa6056da7689e2a66c73b075cf6ecc3e8d09a302
+  HIRSEL_VERSION: v0.4.2-pre
+  HIRSEL_TARGET_ARCHIVE: hirsel-v0.4.2-pre-x86_64-unknown-linux-gnu.tar.gz
+  HIRSEL_TARGET_ARCHIVE_SHA256: 13c8f8901449d49c1cb628b9911444247d2eb418ab15bc5c08c4446557246272
 
 jobs:
   publish:
@@ -64,14 +62,8 @@ jobs:
       - name: Run the package tests
         run: hirsel test . --locked --rerun --test-timeout 300 -j 2
       - name: Publish the release
-        env:
-          DESCRIPTION: "HTTP/2 framing, HPACK and a sans-IO connection engine for Hirsel"
-        # The scope rebind that adds this repository's subject (subject.json) moves the
-        # hirsel.ai scope from generation 2 to 3; publishing before that rebind is refused.
         run: |
           hirsel registry publish \
-            --generation 3 \
             --oidc-subject subject.json \
             --oidc-token-command ./oidc-token.sh \
-            --description "$DESCRIPTION" \
             --source-commit "$GITHUB_SHA"

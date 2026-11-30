@@ -194,7 +194,7 @@ fn a_missed_settings_ack_closes_with_settings_timeout_at_ten_seconds(tasks: Task
         clock: world.clock), never_acks)
     let target = Target(addr, name: string.from(""), trust: System)
     let mut o = options()
-    o.task_bytes = engine.reservation(o.limits) + 4194304
+    o.task_bytes = engine.reservation(h2.limits()) + 4194304
     let Ok((take owner, take client)) = connect_cleartext(world.net, tasks, world.clock, target,
         take o, At(world.clock, 1000000000)) else {
         return Error("the client could not connect to the scripted server")
@@ -282,9 +282,9 @@ fn a_peer_that_stops_reading_is_calmed_within_the_connection_budget(tasks: Tasks
     // The connection funds its engine, its reader and writer and the one handler, plus a
     // fixed 2 MiB for out_max (256 KiB), the reactions and the inbox; an out that grew with
     // the 8 MiB response would not fit.
-    let o = options()
-    let budget = engine.reservation(o.limits) + 2 * o.io_bytes + o.handler_bytes + 2097152
-    let server = task.spawn(tasks, bytes budget, ServeJob(listener: take listener,
+    let mut o = options()
+    o.task_bytes = engine.reservation(h2.limits()) + 2 * o.io_bytes + o.handler_bytes + 2097152
+    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
         clock: world.clock, tasks, o: take o, handler: eight_mebibytes), serve_one)
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
         return Error("the peer could not connect")
@@ -378,6 +378,89 @@ fn a_cancel_racing_in_flight_trailers_keeps_the_connection(tasks: Tasks) -> Resu
     let raced = racing_client(mut reader, mut writer)
     let _ = (take reader, take writer)
     raced?
+    let Ok(Ok(())) = task.join(take server) else {
+        return Error("the connection did not end cleanly at the client's EOF")
+    }
+    let _ = take world
+    Ok(())
+}
+
+// RFC 9113 §5.1.2: streams up to the advertised limit can run at once. The
+// next stream is refused while all handler reservations remain in use.
+fn hold_handler(take s: Stream) waits {
+    let Ok(Head(..)) = next(s) else {
+        return
+    }
+    let mut head = result.unwrap(hpack.fields(256, 4))
+    hpack.push(mut head, b":status", b"200", false)
+    if let Ok(()) = respond(s, head, false) {
+        let _ = next(s)
+    }
+}
+
+fn advertised_streams(mut r: ReadHalf) -> Result[u32, String] waits {
+    let settings = await_frame(mut r, 4, 0)?
+    for entry in 0u64 .. list.len(settings.payload) / 6 {
+        let at = 6 * entry
+        if settings.payload[at] == 0 && settings.payload[at + 1] == 3 {
+            return Ok(get_u32(settings.payload, at + 2))
+        }
+    }
+    Error("the server did not advertise SETTINGS_MAX_CONCURRENT_STREAMS")
+}
+
+fn use_advertised_streams(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
+    let mut start = client_preface()
+    list.append(mut start, raw_frame(4, 0, 0, b""))
+    list.append(mut start, raw_frame(4, 1, 0, b""))
+    if let Error(_) = put(mut w, start) {
+        return Error("the client could not write its preface")
+    }
+    let advertised = advertised_streams(mut r)?
+    let count: u64 = int.widen(advertised)
+    for i in 0u64 .. count {
+        let id: u32 = int.narrow(2 * i + 1)
+        if let Error(_) = put(mut w, raw_frame(1, 4, id, get_head())) {
+            return Error("the client could not open an advertised stream")
+        }
+        let response = await_frame(mut r, 1, id)?
+        if response.flags & 1 != 0 {
+            return Error("the handler ended a stream before the limit was reached")
+        }
+    }
+    // The 32 MiB budget pays 2 MiB for the I/O tasks and 256 KiB for output.
+    // The engine and the driver records take less than the remaining 768 KiB,
+    // so 29 one-MiB handler reservations fit and 30 do not.
+    if advertised != 29 {
+        return Error("default SETTINGS_MAX_CONCURRENT_STREAMS did not match the budget")
+    }
+    let extra: u32 = int.narrow(2 * count + 1)
+    if let Error(_) = put(mut w, raw_frame(1, 4, extra, get_head())) {
+        return Error("the client could not write the excess stream")
+    }
+    let reset = await_frame(mut r, 3, extra)?
+    if get_u32(reset.payload, 0) != 7 {
+        return Error("the excess stream was not reset with REFUSED_STREAM")
+    }
+    Ok(())
+}
+
+@test
+fn default_options_fund_every_advertised_stream(tasks: Tasks) -> Result[(), String] waits {
+    let world = law_world(tasks)
+    let (take listener, addr) = listen_law(world.net)?
+    let o = options()
+    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
+        clock: world.clock, tasks, o: take o, handler: hold_handler), serve_one)
+    let Ok(take socket) = host.connect(world.net, addr, Never) else {
+        return Error("the peer could not connect")
+    }
+    let (take r, take w) = net.split(take socket)
+    let mut reader = take r
+    let mut writer = take w
+    let accepted = use_advertised_streams(mut reader, mut writer)
+    let _ = (take reader, take writer)
+    accepted?
     let Ok(Ok(())) = task.join(take server) else {
         return Error("the connection did not end cleanly at the client's EOF")
     }

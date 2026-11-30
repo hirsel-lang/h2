@@ -141,31 +141,31 @@ const DEFAULT_WINDOW: i64 = 65535
 const WINDOW_MAX: i64 = 2147483647
 
 fn decoder_storage(l: h2.Limits) -> u64 {
-    if l.header_table_size < 4096 {
+    if l.tuning.header_table_size < 4096 {
         4096
     } else {
-        l.header_table_size
+        l.tuning.header_table_size
     }
 }
 
 fn stream_slots(l: h2.Limits) -> u64 {
-    l.max_concurrent_streams + l.local_streams_max
+    l.max_concurrent_streams + l.tuning.local_streams_max
 }
 
 /// The send scratch: a header block encodes to at most its RFC 7541 size plus two size
 /// updates, and blocks are refused above header_block_max.
 fn send_block_len(l: h2.Limits) -> u64 {
-    l.header_block_max + 16
+    l.tuning.header_block_max + 16
 }
 
 /// The exact logical charge of new(role, l) under charge-v1, for l within check_limits.
 pub fn reservation(l: h2.Limits) -> u64 {
-    option.unwrap(charge.seq(1, l.header_block_max)) + hpack.decoder_charge(decoder_storage(l),
-        l.header_block_max) + hpack.encoder_charge(l.encoder_table_max) + hpack.fields_charge(
-        l.max_header_list_size, l.max_header_list_size / hpack.FIELD_OVERHEAD) + option.unwrap(
-        charge.seq(1, send_block_len(l))) + option.unwrap(charge.seq(bytes[Stream], stream_slots(
-        l))) + option.unwrap(charge.seq(4, l.peer_closed_memory)) + option.unwrap(charge.seq(1,
-        l.goaway_debug_max))
+    option.unwrap(charge.seq(1, l.tuning.header_block_max)) + hpack.decoder_charge(decoder_storage(
+        l), l.tuning.header_block_max) + hpack.encoder_charge(l.tuning.encoder_table_max) +
+        hpack.fields_charge(l.tuning.max_header_list_size, l.tuning.max_header_list_size /
+        hpack.FIELD_OVERHEAD) + option.unwrap(charge.seq(1, send_block_len(l))) + option.unwrap(
+        charge.seq(bytes[Stream], stream_slots(l))) + option.unwrap(charge.seq(4,
+        l.tuning.peer_closed_memory)) + option.unwrap(charge.seq(1, l.tuning.goaway_debug_max))
 }
 
 /// A connection for role with every buffer reserved from l. Nothing a peer sends changes
@@ -183,20 +183,20 @@ pub fn new(role: h2.Role, take l: h2.Limits) -> Result[Connection, Refusal] {
 
 fn build(role: h2.Role, l: h2.Limits) -> Result[Connection, Capacity] {
     let mut block: Bytes = list.new()
-    list.try_reserve(mut block, l.header_block_max)?
-    let decoder = hpack.decoder(decoder_storage(l), l.header_block_max)?
-    let encoder = hpack.encoder(l.encoder_table_max)?
-    let field_list = hpack.fields(l.max_header_list_size, l.max_header_list_size /
+    list.try_reserve(mut block, l.tuning.header_block_max)?
+    let decoder = hpack.decoder(decoder_storage(l), l.tuning.header_block_max)?
+    let encoder = hpack.encoder(l.tuning.encoder_table_max)?
+    let field_list = hpack.fields(l.tuning.max_header_list_size, l.tuning.max_header_list_size /
         hpack.FIELD_OVERHEAD)?
     let mut send_block: Bytes = list.new()
     list.try_reserve(mut send_block, send_block_len(l))?
     let mut streams: List[Stream] = list.new()
     list.try_reserve(mut streams, stream_slots(l))?
     let mut memory: List[u32] = list.new()
-    list.try_reserve(mut memory, l.peer_closed_memory)?
-    list.fill(mut memory, l.peer_closed_memory, 0)
+    list.try_reserve(mut memory, l.tuning.peer_closed_memory)?
+    list.fill(mut memory, l.tuning.peer_closed_memory, 0)
     let mut debug_text: Bytes = list.new()
-    list.try_reserve(mut debug_text, l.goaway_debug_max)?
+    list.try_reserve(mut debug_text, l.tuning.goaway_debug_max)?
     let rx: Rx = match role {
         Server => RxPreface(got: 0),
         Client => RxHeader(got: 0),
@@ -205,7 +205,7 @@ fn build(role: h2.Role, l: h2.Limits) -> Result[Connection, Capacity] {
         Client => 1,
         Server => 2,
     }
-    let conn_recv: i64 = int.narrow(l.connection_window)
+    let conn_recv: i64 = int.narrow(l.tuning.connection_window)
     Ok(Connection(role, l, rx, carry: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         expect: AnyFrame, started: false, got_settings: false, block: take block, block_stream: 0,
         block_end_stream: false, block_dependency: None, decoder: take decoder,
@@ -228,15 +228,15 @@ pub fn start(mut c: Connection, mut out: Bytes) {
         list.append(mut out, string.as_bytes(frame.PREFACE))
     }
     frame.write_header(frame.Header(length: 36, kind: frame.SETTINGS, flags: 0, stream: 0), mut out)
-    setting(frame.SETTINGS_HEADER_TABLE_SIZE, c.l.header_table_size, mut out)
+    setting(frame.SETTINGS_HEADER_TABLE_SIZE, c.l.tuning.header_table_size, mut out)
     setting(frame.SETTINGS_ENABLE_PUSH, 0, mut out)
     setting(frame.SETTINGS_MAX_CONCURRENT_STREAMS, c.l.max_concurrent_streams, mut out)
-    setting(frame.SETTINGS_INITIAL_WINDOW_SIZE, c.l.initial_window_size, mut out)
-    setting(frame.SETTINGS_MAX_FRAME_SIZE, c.l.max_frame_size, mut out)
-    setting(frame.SETTINGS_MAX_HEADER_LIST_SIZE, c.l.max_header_list_size, mut out)
+    setting(frame.SETTINGS_INITIAL_WINDOW_SIZE, c.l.tuning.initial_window_size, mut out)
+    setting(frame.SETTINGS_MAX_FRAME_SIZE, c.l.tuning.max_frame_size, mut out)
+    setting(frame.SETTINGS_MAX_HEADER_LIST_SIZE, c.l.tuning.max_header_list_size, mut out)
     c.unacked = true
-    if c.l.connection_window > 65535 {
-        frame.write_window_update(0, int.narrow(c.l.connection_window - 65535), mut out)
+    if c.l.tuning.connection_window > 65535 {
+        frame.write_window_update(0, int.narrow(c.l.tuning.connection_window - 65535), mut out)
     }
 }
 
@@ -323,7 +323,7 @@ fn drop_slot(mut c: Connection, i: u64) {
 
 fn insert(mut c: Connection, id: u32, st: StreamState, local: bool) -> u64 {
     let recv: i64 = if c.acked {
-        int.narrow(c.l.initial_window_size)
+        int.narrow(c.l.tuning.initial_window_size)
     } else {
         DEFAULT_WINDOW
     }
@@ -369,7 +369,7 @@ fn die(mut c: Connection, e: ConnError, debug_text: Bytes, mut out: Bytes) {
 /// One engine-made frame was appended by receive.
 fn react(mut c: Connection, mut out: Bytes) -> Result[(), ConnError] {
     c.reactions += 1
-    if c.reactions > c.l.reaction_max {
+    if c.reactions > c.l.tuning.reaction_max {
         return Error(conn_error(mut c, Backlog, mut out))
     }
     Ok(())
@@ -377,7 +377,7 @@ fn react(mut c: Connection, mut out: Bytes) -> Result[(), ConnError] {
 
 fn nuisance(mut c: Connection, mut out: Bytes) -> Result[(), ConnError] {
     c.nuisance += 1
-    if c.nuisance > c.l.nuisance_max {
+    if c.nuisance > c.l.tuning.nuisance_max {
         return Error(conn_error(mut c, Flood, mut out))
     }
     Ok(())
@@ -400,7 +400,7 @@ fn stream_error(mut c: Connection, id: u32, why: StreamReason, mut out: Bytes) -
 // Receive-side flow control.
 fn recv_target(c: Connection) -> u64 {
     if c.acked {
-        c.l.initial_window_size
+        c.l.tuning.initial_window_size
     } else {
         65535
     }
@@ -409,7 +409,7 @@ fn recv_target(c: Connection) -> u64 {
 /// Returns n bytes of connection credit; a WINDOW_UPDATE once half the window is owed.
 fn credit_conn(mut c: Connection, n: u64, reaction: bool, mut out: Bytes) -> Result[(), ConnError] {
     c.conn_unacked += n
-    if c.conn_unacked > 0 && c.conn_unacked >= c.l.connection_window / 2 {
+    if c.conn_unacked > 0 && c.conn_unacked >= c.l.tuning.connection_window / 2 {
         frame.write_window_update(0, int.narrow(c.conn_unacked), mut out)
         let k: i64 = int.narrow(c.conn_unacked)
         c.conn_recv += k
@@ -588,7 +588,7 @@ pub fn receive(mut c: Connection, input: Bytes, mut at: u64, mut out: Bytes) -> 
                 } else {
                     left
                 }
-                let room = c.l.goaway_debug_max - list.len(c.debug)
+                let room = c.l.tuning.goaway_debug_max - list.len(c.debug)
                 let keep = if n < room {
                     n
                 } else {
@@ -658,7 +658,7 @@ fn skip(mut c: Connection, n: u64) {
 fn on_header(mut c: Connection, h: frame.Header, mut out: Bytes) -> Result[Option[Event],
     ConnError] {
     let length: u64 = int.widen(h.length)
-    if length > c.l.max_frame_size {
+    if length > c.l.tuning.max_frame_size {
         return Error(conn_error(mut c, FrameTooLarge, mut out))
     }
     if let Continuation(stream: s, ..) = c.expect {
@@ -724,7 +724,7 @@ fn on_header(mut c: Connection, h: frame.Header, mut out: Bytes) -> Result[Optio
         let Continuation(stream: s, frames) = c.expect else {
             return Error(conn_error(mut c, ContinuationUnexpected, mut out))
         }
-        if frames + 1 > c.l.continuation_max {
+        if frames + 1 > c.l.tuning.continuation_max {
             return Error(conn_error(mut c, ContinuationFlood, mut out))
         }
         c.expect = Continuation(stream: s, frames: frames + 1)
@@ -980,7 +980,7 @@ fn peer_ended(mut c: Connection, id: u32, ev: Event, mut out: Bytes) -> Result[E
 /// A header block fragment of fragment bytes and pad bytes of padding follows.
 fn block_start(mut c: Connection, h: frame.Header, fragment: u64, pad: u64, mut out: Bytes) ->
     Result[Option[Event], ConnError] {
-    if list.len(c.block) + fragment > c.l.header_block_max {
+    if list.len(c.block) + fragment > c.l.tuning.header_block_max {
         return Error(conn_error(mut c, HeaderBlockTooLarge, mut out))
     }
     let end_headers = h.flags & frame.END_HEADERS != 0
@@ -998,7 +998,7 @@ fn block_start(mut c: Connection, h: frame.Header, fragment: u64, pad: u64, mut 
 /// END_HEADERS: decode the block once, whatever the stream's fate, then apply §3.5.
 fn finish_block(mut c: Connection, mut out: Bytes) -> Result[Event, ConnError] {
     let fit = match hpack.decode(mut c.decoder, c.block, 0, list.len(c.block),
-        c.l.max_header_list_size, mut c.fields) {
+        c.l.tuning.max_header_list_size, mut c.fields) {
         Ok(f) => f,
         Error(e) => return Error(conn_error(mut c, Hpack(e), mut out)),
     }
@@ -1232,12 +1232,12 @@ fn settings_done(mut c: Connection, mut out: Bytes) -> Result[Event, ConnError] 
 /// Our SETTINGS were acknowledged: the decoder may see the advertised table size, and
 /// every live stream's receive window moves from 65535 to the advertised initial window.
 fn settings_acked(mut c: Connection) {
-    hpack.allow(mut c.decoder, c.l.header_table_size)
+    hpack.allow(mut c.decoder, c.l.tuning.header_table_size)
     if c.acked {
         return
     }
     c.acked = true
-    let target: i64 = int.narrow(c.l.initial_window_size)
+    let target: i64 = int.narrow(c.l.tuning.initial_window_size)
     let delta = target - DEFAULT_WINDOW
     for i in 0u64 .. list.len(c.streams) {
         c.streams[i].recv_window += delta
@@ -1328,8 +1328,8 @@ fn check_send(c: Connection, f: hpack.Fields, kind: Kind) -> Result[Shape, SendR
             return Error(HeaderListTooLarge(limit))
         }
     }
-    if size > c.l.header_block_max {
-        return Error(HeaderListTooLarge(c.l.header_block_max))
+    if size > c.l.tuning.header_block_max {
+        return Error(HeaderListTooLarge(c.l.tuning.header_block_max))
     }
     Ok(shape)
 }
@@ -1368,7 +1368,7 @@ pub fn open(mut c: Connection, f: hpack.Fields, end_stream: bool, mut out: Bytes
     if let Some(_) = c.goaway_sent {
         return Error(GoingAway)
     }
-    let mut cap = c.l.local_streams_max
+    let mut cap = c.l.tuning.local_streams_max
     if let Some(m) = c.peer.max_concurrent_streams {
         let peer: u64 = int.widen(m)
         if peer < cap {

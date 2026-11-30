@@ -17,10 +17,10 @@ pub type Target: send {
 /// out_max bounds the bytes waiting for the writer, stream_cap the pieces queued on one
 /// stream's channel.
 pub type Options: send {
-    limits: h2.Limits,
-    /// The connection task's budget. It funds engine.reservation(limits), the reader and
-    /// the writer (io_bytes each), out, and on a server each handler (handler_bytes); a
-    /// request whose handler it cannot fund is refused with REFUSED_STREAM.
+    tuning: h2.Tuning,
+    /// The connection budget funds the engine, I/O tasks and connection buffers. A
+    /// server advertises as many concurrent streams as the remainder funds in handler
+    /// reservations and per-stream storage.
     task_bytes: u64,
     /// The reader's and the writer's budgets.
     io_bytes: u64,
@@ -37,19 +37,15 @@ pub type Options: send {
     keepalive_ns: u64,
     /// Each server handler task's budget.
     handler_bytes: u64,
-    /// Handler tasks alive at once; a request beyond it is refused with REFUSED_STREAM.
-    handlers_max: u64,
     /// Connections serve keeps at once; a connection beyond it is closed on accept.
     connections_max: u64
 }
 
-/// The defaults: h2.limits(), 32 MiB for the connection task, 1 MiB for each of the
-/// reader and the writer, 16 KiB chunks, 256 KiB of output, 64 inbox entries, 16 pieces
-/// per stream, no keepalive, 1 MiB per handler, 100 handlers and 256 connections.
+/// The default connection settings.
 pub fn options() -> Options {
-    Options(limits: h2.limits(), task_bytes: 33554432, io_bytes: 1048576, read_chunk: 16384,
+    Options(tuning: h2.tuning(), task_bytes: 33554432, io_bytes: 1048576, read_chunk: 16384,
         out_max: 262144, inbox_cap: 64, stream_cap: 16, keepalive_ns: 0, handler_bytes: 1048576,
-        handlers_max: 100, connections_max: 256)
+        connections_max: 256)
 }
 
 pub type Error: send = Net(NetError) | NoAlpn | Protocol(engine.ConnError) | Stream(u32, h2.Code)
@@ -373,6 +369,7 @@ type Machine {
     secured: bool,
     streams: List[Live],
     handlers: List[(u32, Task[()])],
+    handler_slots: u64,
     handler: Option[Handler],
     tasks: Tasks,
     clock: Clock,
@@ -632,13 +629,13 @@ fn run_handler(take job: HandlerJob) waits {
     let _ = channel.send(tx, HandlerDone(id))
 }
 
-/// A request head on a new stream: a handler task, or REFUSED_STREAM when handlers_max
-/// handlers are alive or the task cannot be funded.
+/// Starts a handler for a request. The same funded count bounds the handler tasks
+/// and the peer streams.
 fn accept_stream(mut m: Machine, id: u32, take head: hpack.Fields, end_stream: bool) {
     let Some(run) = m.handler else {
         return
     }
-    if list.len(m.handlers) >= m.o.handlers_max {
+    if list.len(m.handlers) >= m.handler_slots {
         let _ = engine.reset(mut m.c, id, RefusedStream, mut m.out)
         return
     }
@@ -1006,6 +1003,7 @@ fn wind_down(mut m: Machine, take link: Link, inbox: Receiver[Inbox], error: Err
 
 type Start: send {
     role: h2.Role,
+    limits: h2.Limits,
     o: Options,
     secured: bool,
     tasks: Tasks,
@@ -1019,15 +1017,16 @@ type Start: send {
 }
 
 fn drive(take start: Start) -> Result[(), Error] waits {
-    let Start(role, o: take o, secured, tasks, clock, read: take r, write: take w, handler,
+    let Start(role, limits, o: take o, secured, tasks, clock, read: take r, write: take w, handler,
         tx: take tx, inbox: take inbox, ready: take ready) = take start
     // The engine is built here so that this task, which owns it, funds its reservation.
-    let engine_state = match engine.new(role, o.limits) {
+    let handler_slots = limits.max_concurrent_streams
+    let engine_state = match engine.new(role, limits) {
         Ok(take c) => take c,
         Error(refusal) => {
             let e = match refusal {
                 NoRoom(capacity) => NoRoom(capacity),
-                BadLimit(_) => core.fail("h2.conn: Options.limits fails h2.check_limits"),
+                BadLimit(_) => core.fail("h2.conn: invalid engine limits"),
             }
             if let Some(take ack) = take ready {
                 reply(ack, Error(e))
@@ -1047,7 +1046,8 @@ fn drive(take start: Start) -> Result[(), Error] waits {
     let t = host.mono_ns(clock)
     let ping_at = int.saturating_add(t, o.keepalive_ns)
     let mut m = Machine(role, o: take o, c: take engine_state, out: list.new(), flight: false,
-        secured, streams: list.new(), handlers: list.new(), handler, tasks, clock, tx: take tx,
+        secured, streams: list.with_capacity(handler_slots), handlers: list.with_capacity(
+        handler_slots), handler_slots, handler, tasks, clock, tx: take tx,
         tick_at: int.saturating_add(t, TICK_NS), settings_at: int.saturating_add(t,
         SETTINGS_TIMEOUT_NS), ping_at, ping_out: false, closing: None, peer_goaway: None)
     engine.start(mut m.c, mut m.out)
@@ -1063,16 +1063,87 @@ fn drive(take start: Start) -> Result[(), Error] waits {
     result
 }
 
-fn machine_start(role: h2.Role, secured: bool, tasks: Tasks, clock: Clock, take r: ReadHalf,
-    take w: WriteHalf, take o: Options, handler: Option[Handler], take ready: Option[Done]) ->
-    Result[(Start, Sender[Inbox]), Error] {
-    if let Error(_) = h2.check_limits(o.limits) {
-        core.fail("h2.conn: Options.limits fails h2.check_limits")
+// Charge the allocations common to the connection before counting handler slots.
+fn connection_charge(o: Options) -> Option[u64] {
+    let reader_bytes = charge.task(bytes[ReadHalf], o.io_bytes)?
+    let writer_bytes = charge.task(bytes[WriteHalf], o.io_bytes)?
+    let inbox = charge.channel(bytes[Inbox], o.inbox_cap)?
+    let packets = charge.channel(bytes[WritePacket], 1)?
+    let chunk = charge.seq(1, o.read_chunk)?
+    let output = charge.seq(1, o.out_max)?
+    let io = int.checked_add(reader_bytes, writer_bytes)?
+    let queues = int.checked_add(inbox, packets)?
+    let buffers = int.checked_add(chunk, output)?
+    int.checked_add(int.checked_add(io, queues)?, buffers)
+}
+
+// The engine reserves a record for each peer stream, so its charge depends on the
+// candidate count. Check the real reservation at each step of the search.
+fn funds_handlers(limits: h2.Limits, budget: u64, per_handler: u64) -> bool {
+    let count = limits.max_concurrent_streams
+    let engine_bytes = engine.reservation(limits)
+    let streams = option.unwrap(charge.seq(bytes[Live], count))
+    let handlers = option.unwrap(charge.seq(bytes[(u32, Task[()])], count))
+    let own_bytes = engine_bytes + streams + handlers
+    own_bytes <= budget && count <= (budget - own_bytes) / per_handler
+}
+
+fn funded_limits(o: Options, role: h2.Role) -> h2.Limits {
+    let mut limits = h2.Limits(tuning: o.tuning, max_concurrent_streams: 0)
+    if let Error(_) = h2.check_limits(limits) {
+        core.fail("h2.conn: invalid engine limits")
     }
+    if role == Client {
+        return limits
+    }
+    let Some(own_bytes) = connection_charge(o) else {
+        core.fail("h2.conn: connection reservation overflows")
+    }
+    let Some(budget) = int.checked_sub(o.task_bytes, own_bytes) else {
+        core.fail("h2.conn: Options.task_bytes cannot fund one handler")
+    }
+    let Some(task_bytes) = charge.task(bytes[()], o.handler_bytes) else {
+        core.fail("h2.conn: handler reservation overflows")
+    }
+    let Some(pieces) = charge.channel(bytes[Item], o.stream_cap) else {
+        core.fail("h2.conn: stream channel reservation overflows")
+    }
+    let alive = option.unwrap(charge.channel(bytes[()], 1))
+    let Some(stream_bytes) = int.checked_add(pieces, alive) else {
+        core.fail("h2.conn: stream channel reservation overflows")
+    }
+    let Some(per_handler) = int.checked_add(stream_bytes, task_bytes) else {
+        core.fail("h2.conn: handler and stream reservation overflows")
+    }
+    let mut low: u64 = 0
+    let mut high = h2.STORAGE_MAX + 1
+    while high - low > 1 {
+        let mid = low + (high - low) / 2
+        limits.max_concurrent_streams = mid
+        if funds_handlers(limits, budget, per_handler) {
+            low = mid
+        } else {
+            high = mid
+        }
+    }
+    if low == 0 {
+        core.fail("h2.conn: Options.task_bytes cannot fund one handler")
+    }
+    limits.max_concurrent_streams = h2.STORAGE_MAX + 1
+    if low == h2.STORAGE_MAX && funds_handlers(limits, budget, per_handler) {
+        core.fail("h2.conn: funded handlers exceed the engine stream limit")
+    }
+    limits.max_concurrent_streams = low
+    limits
+}
+
+fn machine_start(role: h2.Role, limits: h2.Limits, secured: bool, tasks: Tasks, clock: Clock,
+    take r: ReadHalf, take w: WriteHalf, take o: Options, handler: Option[Handler],
+    take ready: Option[Done]) -> (Start, Sender[Inbox]) {
     let (take tx, take inbox): (Sender[Inbox], Receiver[Inbox]) = channel.new(o.inbox_cap)
     let owner = channel.sender(tx)
-    Ok((Start(role, o: take o, secured, tasks, clock, read: take r, write: take w, handler,
-        tx: take tx, inbox: take inbox, ready: take ready), take owner))
+    (Start(role, limits, o: take o, secured, tasks, clock, read: take r, write: take w, handler,
+        tx: take tx, inbox: take inbox, ready: take ready), take owner)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1081,8 +1152,9 @@ fn client_on(tasks: Tasks, clock: Clock, secured: bool, take r: ReadHalf, take w
     take o: Options, until: Until) -> Result[(Connection, Client), Error] waits {
     let budget = o.task_bytes
     let (take ack, take accepted): (Done, Receiver[Result[(), Error]]) = channel.new(1)
-    let (take start, take tx) = machine_start(Client, secured, tasks, clock, take r, take w, take o,
-        None, Some(take ack))?
+    let limits = funded_limits(o, Client)
+    let (take start, take tx) = machine_start(Client, limits, secured, tasks, clock, take r, take w,
+        take o, None, Some(take ack))
     let worker = match task.try_spawn(tasks, bytes budget, take start, drive) {
         Ok(take t) => take t,
         Error((e, _)) => return Error(NoRoom(e)),
@@ -1132,13 +1204,14 @@ pub fn connect_cleartext(n: Net, tasks: Tasks, clock: Clock, t: Target, take o: 
 /// settles, else the connection's error; live handlers are then cancelled.
 pub fn serve_connection(tasks: Tasks, clock: Clock, take r: ReadHalf, take w: WriteHalf,
     take o: Options, handler: Handler) -> Result[(), Error] waits {
-    serve_transport(tasks, clock, false, take r, take w, take o, handler)
+    let limits = funded_limits(o, Server)
+    serve_transport(tasks, clock, limits, false, take r, take w, take o, handler)
 }
 
-fn serve_transport(tasks: Tasks, clock: Clock, secured: bool, take r: ReadHalf, take w: WriteHalf,
-    take o: Options, handler: Handler) -> Result[(), Error] waits {
-    let (take start, take tx) = machine_start(Server, secured, tasks, clock, take r, take w, take o,
-        Some(handler), None)?
+fn serve_transport(tasks: Tasks, clock: Clock, limits: h2.Limits, secured: bool, take r: ReadHalf,
+    take w: WriteHalf, take o: Options, handler: Handler) -> Result[(), Error] waits {
+    let (take start, take tx) = machine_start(Server, limits, secured, tasks, clock, take r, take w,
+        take o, Some(handler), None)
     let _ = take tx
     drive(take start)
 }
@@ -1248,24 +1321,25 @@ type ConnJob: send {
     tasks: Tasks,
     clock: Clock,
     o: Options,
+    limits: h2.Limits,
     handler: Handler,
     index: u64,
     tx: Sender[Accepted]
 }
 
 fn serve_socket(take job: ConnJob) -> Result[(), Error] waits {
-    let ConnJob(socket: take s, ids: take ids, tasks, clock, o: take o, handler, index,
+    let ConnJob(socket: take s, ids: take ids, tasks, clock, o: take o, limits, handler, index,
         tx: take tx) = take job
     let result = match take ids {
         None => {
             let (take r, take w) = net.split(take s)
-            serve_transport(tasks, clock, false, take r, take w, take o, handler)
+            serve_transport(tasks, clock, limits, false, take r, take w, take o, handler)
         },
         Some(take held) => {
             let until = At(clock, int.saturating_add(host.mono_ns(clock), SETTINGS_TIMEOUT_NS))
             match accept_h2(take s, held, until) {
-                Ok((take r, take w)) => serve_transport(tasks, clock, true, take r, take w, take o,
-                    handler),
+                Ok((take r, take w)) => serve_transport(tasks, clock, limits, true, take r, take w,
+                    take o, handler),
                 Error(e) => Error(e),
             }
         },
@@ -1278,9 +1352,17 @@ fn serve_socket(take job: ConnJob) -> Result[(), Error] waits {
 /// ALPN h2 when identities is not empty (the first is the default, the client's server
 /// name selects among them), else cleartext with prior knowledge. At most
 /// connections_max connections are served at once; others are closed on accept. Returns
-/// when every listener has failed, with the last failure.
+/// when every listener has failed, with the last failure. A budget that cannot fund
+/// one handler fails the task before it accepts connections.
 pub fn serve(take listeners: List[Listener], clock: Clock, tasks: Tasks, take identities: List[
     std.https.Identity], take o: Options, handler: Handler) -> Result[(), Error] waits {
+    let limits = funded_limits(o, Server)
+    let Some(transport_bytes) = int.checked_mul(4, o.io_bytes) else {
+        core.fail("h2.conn: transport reservation overflows")
+    }
+    let Some(budget) = int.checked_add(o.task_bytes, transport_bytes) else {
+        core.fail("h2.conn: connection task reservation overflows")
+    }
     let count = list.len(listeners)
     if count == 0 {
         return Ok(())
@@ -1325,9 +1407,8 @@ pub fn serve(take listeners: List[Listener], clock: Clock, tasks: Tasks, take id
                     Some(i) => Some(share_identities(i)),
                     None => None,
                 }
-                let job = ConnJob(socket: take s, ids: take held, tasks, clock, o: clone(o),
+                let job = ConnJob(socket: take s, ids: take held, tasks, clock, o: clone(o), limits,
                     handler, index: next_index, tx: channel.sender(tx))
-                let budget = o.task_bytes + 4 * o.io_bytes
                 match task.try_spawn(tasks, bytes budget, take job, serve_socket) {
                     Ok(take t) => list.push(mut live, (next_index, take t)),
                     Error(_) => {},

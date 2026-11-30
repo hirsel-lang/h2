@@ -419,7 +419,7 @@ fn show_model_script(sc: StreamScript, mut out: String) {
 
 fn engine_conforms(sc: StreamScript) -> Result[(), String] {
     let mut l = h2.limits()
-    l.peer_closed_memory = 1
+    l.tuning.peer_closed_memory = 1
     let mut p = server(l, 65535)
     let mut opened: Inline[bool, 2] =[false, false]
     let mut trace: List[std.model.Seen[Act, Obs]] = list.new()

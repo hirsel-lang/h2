@@ -77,16 +77,16 @@ default). With no identities it serves cleartext with prior knowledge. Both form
 
 ### Budgets
 
-`Options.task_bytes` funds the connection task. That covers `engine.reservation(limits)`, the
-reader and the writer (`io_bytes` each), `out`, and on a server each handler task
-(`handler_bytes`). A request whose handler cannot be funded, or that would exceed
-`handlers_max`, gets `REFUSED_STREAM`. `serve` reserves `task_bytes + 4 * io_bytes` from its
-own allowance for each connection and closes connections beyond `connections_max` on accept.
-Limits that fail `h2.check_limits` are a programming error and fail the task.
+The server sets `SETTINGS_MAX_CONCURRENT_STREAMS` to the number of handlers that fit in
+`Options.task_bytes` after paying for the engine, I/O tasks, and connection buffers.
+Each stream also needs driver storage and a handler task with a `handler_bytes` allowance.
+The server refuses excess streams with `REFUSED_STREAM` (RFC 9113 §5.1.2). If the budget
+funds zero handlers, `serve` and `serve_connection` fail the task before driving a
+connection. The client disables push and advertises zero peer-initiated streams.
 
-The defaults fund fewer than 30 one-MiB handlers per connection while advertising 100
-concurrent streams, so a server with small handlers should lower `handler_bytes`. The interop example uses
-4 MiB per connection and 64 KiB per handler.
+`serve` reserves `task_bytes + 4 * io_bytes` from its own allowance for each connection.
+It closes connections beyond `connections_max` on accept. When calling `serve_connection`
+directly, give the calling task at least `task_bytes` of its own allowance.
 
 ## Laws
 
@@ -103,6 +103,8 @@ concurrent streams, so a server with small handlers should lower `handler_bytes`
 - The closed-stream cancel race.
 - Flood counts, exact funding, send-side validation and GOAWAY.
 - `conn`, over `std.sim` sockets:
+  - Every advertised stream can keep its handler allowance live at once. The next
+    stream gets `REFUSED_STREAM`.
   - A missed SETTINGS ACK closes the connection with `SETTINGS_TIMEOUT` at exactly 10 s.
   - A peer that stops reading while a handler writes 8 MiB is calmed inside the
     connection's budget.

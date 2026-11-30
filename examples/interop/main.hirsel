@@ -56,8 +56,8 @@ fn serve(n: Net, c: Clock, tasks: Tasks, d: Dir, r: Random, out: Stdout, tls: bo
     string.push_u64(mut line, int.widen(addr.port))
     string.push_char(mut line, '\n')
     result.unwrap(stdout.write(out, line))
-    // Every connection reserves task_bytes + 4 io_bytes of the root allowance; h2spec keeps
-    // some connections open while it starts the next.
+    // Fund h2load's ten streams per connection with 64 KiB handlers. The connection
+    // budget also has to leave room for concurrent connections under the root allowance.
     let mut o = h2.conn.options()
     o.task_bytes = 4194304
     o.io_bytes = 262144

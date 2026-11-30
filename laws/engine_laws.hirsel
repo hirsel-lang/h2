@@ -380,7 +380,7 @@ pub fn engine_send_windows_match_the_shadow() -> Result[(), String] {
 @test
 pub fn engine_receive_credit_is_exact() -> Result[(), String] {
     let mut l = h2.limits()
-    l.connection_window = 65535
+    l.tuning.connection_window = 65535
     let mut p = server(l, 65535)
     remote_headers(mut p, 1, common("POST"), false)
     let from = list.len(p.out)
@@ -428,7 +428,7 @@ pub fn engine_receive_credit_is_exact() -> Result[(), String] {
 @test
 pub fn engine_connection_overrun_is_flow_control() -> Result[(), String] {
     let mut l = h2.limits()
-    l.connection_window = 65535
+    l.tuning.connection_window = 65535
     let mut p = server(l, 65535)
     remote_headers(mut p, 1, common("POST"), false)
     remote_headers(mut p, 3, common("POST"), false)
@@ -454,7 +454,7 @@ pub fn engine_connection_overrun_is_flow_control() -> Result[(), String] {
 @test
 pub fn engine_cancel_race_is_ignored() -> Result[(), String] {
     let mut l = h2.limits()
-    l.connection_window = 65535
+    l.tuning.connection_window = 65535
     let mut p = client(l)
     let s1 = result.unwrap(engine.open(mut p.c, request(), true, mut p.out))
     result.unwrap(engine.reset(mut p.c, s1, Cancel, mut p.out))
@@ -519,7 +519,7 @@ pub fn engine_continuation_flood_is_calm() -> Result[(), String] {
     let mut p = server(l, 65535)
     push_frame(mut p, frame.HEADERS, frame.END_STREAM, 1, b"\x82")
     // continuation_max (8) CONTINUATION frames are admitted; the 9th is the flood.
-    for _ in 0u64 .. l.continuation_max {
+    for _ in 0u64 .. l.tuning.continuation_max {
         push_frame(mut p, frame.CONTINUATION, 0, 1, b"\x84")
     }
     if let Some(_) = p.err {
@@ -548,7 +548,7 @@ pub fn engine_rapid_reset_is_calm() -> Result[(), String] {
     let l = h2.limits()
     let mut p = server(l, 65535)
     let mut id: u32 = 1
-    let n: u32 = int.narrow(l.nuisance_max)
+    let n: u32 = int.narrow(l.tuning.nuisance_max)
     for k in 1u32 .. n + 1 {
         remote_headers(mut p, id, common("GET"), false)
         let mut b: Bytes = list.new()
@@ -576,9 +576,9 @@ pub fn engine_ping_backlog_is_calm() -> Result[(), String] {
     let l = h2.limits()
     let mut p = server(l, 65535)
     let before = list.len(p.out)
-    for k in 1u64 .. l.reaction_max + 1 {
+    for k in 1u64 .. l.tuning.reaction_max + 1 {
         ping_raw(mut p)
-        if k < l.reaction_max {
+        if k < l.tuning.reaction_max {
             if let Some(_) = p.err {
                 return fail(string.from("ping"), string.from("failed before the backlog bound"))
             }
@@ -587,7 +587,7 @@ pub fn engine_ping_backlog_is_calm() -> Result[(), String] {
     if !calm(p) {
         return fail(string.from("ping"), string.from("not calm at reaction_max PINGs"))
     }
-    if list.len(p.out) - before > l.reaction_max * 17 + 9 + 17 {
+    if list.len(p.out) - before > l.tuning.reaction_max * 17 + 9 + 17 {
         return fail(string.from("ping"), string.from("out grew past the backlog bound"))
     }
     Ok(())
@@ -609,7 +609,7 @@ pub fn engine_storms_without_tick_are_calm() -> Result[(), String] {
         if kind == 2 {
             remote_headers(mut p, 1, common("POST"), false)
         }
-        for k in 1u64 .. l.nuisance_max + 1 {
+        for k in 1u64 .. l.tuning.nuisance_max + 1 {
             match kind {
                 0 => ping_raw(mut p),
                 1 => {
@@ -620,7 +620,7 @@ pub fn engine_storms_without_tick_are_calm() -> Result[(), String] {
                 _ => remote_data(mut p, 1, list.new(), false),
             }
             engine.drained(mut p.c)
-            if k < l.nuisance_max {
+            if k < l.tuning.nuisance_max {
                 if let Some(_) = p.err {
                     return fail(string.from("storm"), string.from("failed before the budget"))
                 }
@@ -632,7 +632,7 @@ pub fn engine_storms_without_tick_are_calm() -> Result[(), String] {
     }
     // The same storm with tick after every frame never ends the connection.
     let mut q = server(l, 65535)
-    for _ in 0u64 .. 2 * l.nuisance_max {
+    for _ in 0u64 .. 2 * l.tuning.nuisance_max {
         ping_raw(mut q)
         engine.drained(mut q.c)
         engine.tick(mut q.c)
