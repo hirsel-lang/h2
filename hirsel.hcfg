@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/h2",
-    version: "3.0.0",
+    version: "4.0.0",
     description: Some(
         "HTTP/2 framing, HPACK, a connection engine, and client and server drivers for Hirsel"),
     charge: ChargeV1,

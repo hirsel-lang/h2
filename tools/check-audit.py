@@ -32,7 +32,7 @@ conn_expected = {
 with open(sys.argv[1], encoding="utf-8") as source:
     package, = json.load(source)["packages"]
 
-if package["id"] != "hirsel.ai/h2@3":
+if package["id"] != "hirsel.ai/h2@4":
     raise SystemExit(f"expected the packed h2 binding, got {package['id']}")
 
 card = package["card"]

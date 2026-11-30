@@ -13,7 +13,7 @@ fi
 sed "s/@H2_ROOT@/$digest/" "$root/examples/consumer/hirsel.hcfg.in" > "$scratch/hirsel.hcfg"
 cp "$root/examples/consumer/main.hirsel" "$scratch/"
 hirsel lock "$scratch"
-hirsel run "$scratch" --locked
+hirsel run "$scratch" --locked --grant Tasks
 hirsel audit "$scratch" --json > "$scratch/audit.json"
 cat "$scratch/audit.json"
 python3 "$root/tools/check-audit.py" "$scratch/audit.json"

@@ -13,6 +13,19 @@ authority, and the `conn` drivers that run it over sockets.
 - `conn`: the client (`connect` over TLS, `connect_cleartext` with prior knowledge) and the
   server (`serve`, `serve_connection`).
 
+```
+pub fn serve[S: shareable + send](take listeners: List[Listener], clock: Clock, tasks: Tasks,
+    take identities: List[std.https.Identity], take o: Options, take state: S,
+    handler: fn(S, take Stream) waits) -> Result[(), Error] waits
+pub fn serve_connection[S: shareable + send](tasks: Tasks, clock: Clock, take r: ReadHalf,
+    take w: WriteHalf, take o: Options, take state: S,
+    handler: fn(S, take Stream) waits) -> Result[(), Error] waits
+```
+
+A handler is a plain function and captures nothing. Everything it needs (a clock, `Tasks`,
+clients, its service table) comes in `state`, as with `std.http.serve`. The server holds one
+`state` and every handler on every connection is called with a view of it.
+
 `engine.new(role, limits)` reserves every byte the connection will ever hold. After that, no
 input from the peer can make the engine allocate. Floods end in `ENHANCE_YOUR_CALM` after
 counts taken from `Limits`. The engine has one function per input (`receive`, `open`,
@@ -26,7 +39,7 @@ padding on send, and integration with `std.http`'s router or `std.http_client`.
 ## Capability row
 
 ```
-("h2", Published(package: "hirsel.ai/h2", major: 3, root: "sha256:…", locator: …,
+("h2", Published(package: "hirsel.ai/h2", major: 4, root: "sha256:…", locator: …,
     authority: [Net, Clock, Tasks, Secret])),
 ```
 
@@ -34,7 +47,8 @@ padding on send, and integration with `std.http`'s router or `std.http_client`.
 `serve_connection` reach `Net`, `Clock` and `Tasks`; `conn.close` reaches `Tasks`. Only
 `conn.serve` reaches `Secret`, through the `std.https.Identity` keys it is given. A consumer
 that never calls `serve` with identities still writes the row above, because a binding covers
-every kind the package reaches.
+every kind the package reaches. What the handler reaches through `state` is the caller's
+own authority and is not part of this row.
 
 ## Connections (`conn`)
 
@@ -107,11 +121,22 @@ keeps its response; at an equal time the new response replaces the old one. A cl
 accepts only `Reset(Cancel)`. `conn.stream_deadline(s)` returns the effective `Until` for
 calls on the stream or for the handler to pass to other waiting operations.
 
+### Handler failure
+
+A handler that fails (FAIL-11, for example `core.fail` or a bounds fault)
+ends its stream with `Options.on_handler_failure`, an `Expiry` sent exactly as a deadline's
+is: the same code path, with the same trailers-only, trailers and `RST_STREAM(NO_ERROR)`
+cases above. The default is `Reset(Cancel)`. The driver sends it when the handler task ends,
+not at the next tick, and drops the output the handler had queued. The failure's own text
+stays in the server: no part of it is sent to the peer. A handler that returns normally is
+not a failure, and neither is one the driver cancelled. The connection and its other
+streams carry on, and the failed handler's allowance returns to the connection's budget.
+
 `next` frees its piece's place in the stream's queue for every kind of piece, so a request
 whose HEADERS, DATA and trailers all arrived before the handler read anything is delivered
 in full even with `stream_cap: 1`.
 
-### Keepalive policy
+### Keepalive, deadline and failure policy
 
 These settings follow SPEC-RULE-1128. Callers can override each default in `Options`.
 
@@ -122,6 +147,7 @@ These settings follow SPEC-RULE-1128. Callers can override each default in `Opti
 | `peer_ping_strikes` | `2` | The server tolerates two strikes and closes on the third with `GOAWAY(ENHANCE_YOUR_CALM, "too_many_pings")`. Sending response HEADERS or DATA clears the strikes. |
 | `handler_timeout_ns` | `0` | Server streams have no initial deadline. A handler can still set one after reading the request head. |
 | `handler_timeout_expiry` | `Reset(Cancel)` | The response to the configured deadline, and to a handler deadline that does not beat it. |
+| `on_handler_failure` | `Reset(Cancel)` | The response when a handler fails. `Trailers` here is checked when the server starts, as a deadline's is when it is set. |
 
 The engine ACKs inbound PINGs and reports `PeerPing`. Its existing frame and reaction
 budgets also apply, regardless of the interval policy.
@@ -166,11 +192,15 @@ directly, give the calling task at least `task_bytes` of its own allowance.
     connection's budget.
   - A server-side cancel racing the client's in-flight DATA and trailers leaves the
     connection serving its next stream.
+  - A handler that fails gets the configured `on_handler_failure` response at once, as
+    trailers-only or trailers, without its failure text, and its slot serves the next
+    stream.
 
-`tools/check-packed` packs the package, binds it from `examples/consumer` and checks the
-authority card from `hirsel audit --json`. Every state-model export must reach nothing, each
+`tools/check-packed` packs the package, binds it from `examples/consumer`, runs it and checks
+the authority card from `hirsel audit --json`. Every state-model export must reach nothing, each
 `conn` export must reach exactly the kinds listed above, and the verdict must equal the
-binding row.
+binding row. The consumer serves through both `serve` and `serve_connection` with a state
+value whose clock and `Tasks` the handler uses to answer.
 
 `tools/interop` builds `examples/interop` and runs three checks:
 

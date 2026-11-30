@@ -9,7 +9,8 @@ fn field(mut f: h2.hpack.Fields, name: String, value: String) {
     h2.hpack.push(mut f, string.as_bytes(name), string.as_bytes(value), false)
 }
 
-fn answer(take s: h2.conn.Stream) waits {
+/// The served state is the response body.
+fn answer(body: Bytes, take s: h2.conn.Stream) waits {
     loop {
         match h2.conn.next(s) {
             Ok(Head(_, true)) => break,
@@ -24,7 +25,7 @@ fn answer(take s: h2.conn.Stream) waits {
     if let Error(_) = h2.conn.respond(s, head, false) {
         return
     }
-    let _ = h2.conn.write(s, b"twin response body", true)
+    let _ = h2.conn.write(s, body, true)
 }
 
 fn names(take first: std.x509_build.San, take second: std.x509_build.San) -> List[
@@ -62,7 +63,8 @@ fn serve(n: Net, c: Clock, tasks: Tasks, d: Dir, r: Random, out: Stdout, tls: bo
     o.task_bytes = 4194304
     o.io_bytes = 262144
     o.handler_bytes = 65536
-    match h2.conn.serve(take listeners, c, tasks, take identities, take o, answer) {
+    let body: Bytes = b"twin response body"
+    match h2.conn.serve(take listeners, c, tasks, take identities, take o, take body, answer) {
         Ok(()) => Ok(()),
         Error(_) => Error(Exit(status: 1)),
     }
