@@ -2,7 +2,8 @@
 # The h2.conn interop law: h2spec (strict, all 147 cases) against serve over TLS and over
 # prior-knowledge cleartext, h2load against both, and the client against nghttpd over both.
 # Needs hirsel, h2spec, nghttpd, h2load and openssl on PATH (or H2SPEC / NGHTTP2_BIN).
-set -euo pipefail
+set -Eeuo pipefail
+trap 'printf "tools/interop: exit %s at line %s: %s\n" "$?" "$LINENO" "$BASH_COMMAND" >&2' ERR
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 h2spec=${H2SPEC:-h2spec}
 ng=${NGHTTP2_BIN:+$NGHTTP2_BIN/}
@@ -74,22 +75,46 @@ echo "serve: h2spec -S 147/147 and h2load 2000/2000, cleartext and TLS"
 # The client against nghttpd, with a CA-issued leaf for localhost.
 cd "$run"
 printf 'nghttpd index body' > docs/index.html
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca.key \
-    -out roots.pem -days 1 -subj '/CN=h2 interop CA' 2> /dev/null
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout leaf.key -out leaf.csr \
-    -subj /CN=localhost 2> /dev/null
+ssl() { # openssl is quiet unless it fails.
+    openssl "$@" 2> openssl.err || {
+        cat openssl.err >&2
+        return 1
+    }
+}
+ssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca.key -out roots.pem \
+    -days 1 -subj '/CN=h2 interop CA'
+ssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout leaf.key -out leaf.csr \
+    -subj /CN=localhost
 printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' \
     > leaf.cnf
-openssl x509 -req -in leaf.csr -CA roots.pem -CAkey ca.key -CAcreateserial -out leaf.pem -days 1 \
-    -extfile leaf.cnf 2> /dev/null
-plain=$((40000 + RANDOM % 10000))
+ssl x509 -req -in leaf.csr -CA roots.pem -CAkey ca.key -CAcreateserial -out leaf.pem -days 1 \
+    -extfile leaf.cnf
+# Below the kernel's ephemeral range, so neither port can be one the kernel gave to serve.
+plain=$((20000 + RANDOM % 10000))
 secure=$((plain + 1))
-# nghttpd -D returns once it listens (it daemonizes after binding, from /).
-"${ng}nghttpd" -D -d "$run/docs" --no-tls "$plain"
-"${ng}nghttpd" -D -d "$run/docs" "$secure" "$run/leaf.key" "$run/leaf.pem"
-for port in "$plain" "$secure"; do
-    pids+=("$(ss -ltnpH "sport = :$port" | grep -m 1 -o 'pid=[0-9]*' | cut -d= -f2)")
-done
+# peer <port> <nghttpd arguments>: start nghttpd and return once it accepts on the port.
+# nghttpd -D detaches before it binds, so it runs here as a job whose pid and stderr we keep.
+peer() {
+    local port=$1 pid
+    shift
+    "${ng}nghttpd" -d "$run/docs" "$@" > "nghttpd-$port.err" 2>&1 &
+    pid=$!
+    pids+=("$pid")
+    for _ in {1..200}; do
+        if ! kill -0 "$pid" 2> /dev/null; then
+            break
+        fi
+        if (exec 3<> "/dev/tcp/127.0.0.1/$port") 2> /dev/null; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    printf 'nghttpd did not accept on port %s\n' "$port" >&2
+    cat "nghttpd-$port.err" >&2
+    return 1
+}
+peer "$plain" --no-tls "$plain"
+peer "$secure" "$secure" "$run/leaf.key" "$run/leaf.pem"
 roots=$(sha256sum roots.pem | cut -d' ' -f1)
 build "$scratch/h2-get" ";Tls localhost 1-65535 Roots=sha256:$roots"
 for mode in "clear" "tls localhost roots.pem"; do

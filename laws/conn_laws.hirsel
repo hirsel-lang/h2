@@ -798,3 +798,182 @@ fn client_keepalive_runs_only_while_a_stream_is_active(tasks: Tasks) -> Result[(
     let _ = close(take owner, until)
     take seen
 }
+
+// ---------------------------------------------------------------------------------------
+// Rapid reset through the driver (CVE-2023-44487): a client opens a request and resets it,
+// over and over, against handlers that wait on the clock. The expected numbers:
+// - The default Options fund 29 handlers (default_options_fund_every_advertised_stream),
+//   and a 30th one-MiB reservation does not fit. 28 streams stay open for the whole law,
+//   so each cycle's stream is the 29th: it gets a handler only if the handler of the
+//   stream reset just before it gave its slot and its whole reservation back.
+// - RFC 9113 §5.1.2: with 29 streams open, one more HEADERS is refused (REFUSED_STREAM,
+//   0x7), so no 30th handler ever runs.
+// - Flood rule (H2-DESIGN §3.7, Tuning.nuisance_max = 400 per tick window): the client's
+//   non-ACK SETTINGS is nuisance frame 1 and each RST_STREAM of a client stream is one
+//   more. The connection ends on frame 401, which is RST_STREAM number 400. Simulated I/O
+//   takes no time, so the whole flood falls inside the first one-second window.
+// - RFC 9113 §6.8: the GOAWAY names the last client stream the server acted on (the one
+//   reset last), ENHANCE_YOUR_CALM (0xb), and the debug text frame_flood.
+const RESET_FLOOD: u64 = 400
+
+fn clock_blocked(take s: Stream) waits {
+    let Ok(Head(..)) = next(s) else {
+        return
+    }
+    let mut head = result.unwrap(hpack.fields(256, 4))
+    hpack.push(mut head, b":status", b"200", false)
+    if let Ok(()) = respond(s, head, false) {
+        host.sleep_until(s.clock, HANDLER_WAKE)
+        let _ = write(s, b"the handler timer fired", true)
+    }
+}
+
+type ServeTwice: send {
+    listener: Listener,
+    clock: Clock,
+    tasks: Tasks,
+    o: Options,
+    handler: Handler
+}
+
+/// Serves two connections, one after the other, from one task's budget.
+fn serve_twice(take job: ServeTwice) -> (Result[(), Error], Result[(), Error]) waits {
+    let ServeTwice(listener: take l, clock, tasks, o: take o, handler) = take job
+    let mut listener = take l
+    let first = match accept_one(mut listener) {
+        Ok((take r, take w)) => serve_connection(tasks, clock, take r, take w, clone(o), handler),
+        Error(e) => Error(Net(e)),
+    }
+    let second = match accept_one(mut listener) {
+        Ok((take r, take w)) => serve_connection(tasks, clock, take r, take w, take o, handler),
+        Error(e) => Error(Net(e)),
+    }
+    (take first, take second)
+}
+
+/// The next frame on stream; a GOAWAY first is an error.
+fn stream_frame(mut r: ReadHalf, stream: u32) -> Result[Frame, String] waits {
+    loop {
+        let Ok(take f) = read_frame(mut r) else {
+            return Error("the server closed the connection before the flood bound")
+        }
+        if f.kind == 7 {
+            return Error("the server sent GOAWAY before the flood bound")
+        }
+        if f.stream == stream {
+            return Ok(take f)
+        }
+    }
+}
+
+/// Opens a complete GET on stream and waits for its handler's response head.
+fn open_blocked(mut r: ReadHalf, mut w: WriteHalf, stream: u32) -> Result[(), String] waits {
+    if let Error(_) = put(mut w, raw_frame(1, 5, stream, get_head())) {
+        return Error("the client could not open a stream")
+    }
+    let f = stream_frame(mut r, stream)?
+    if f.kind == 3 && get_u32(f.payload, 0) == 7 {
+        return Error("a reset stream's handler still held its funded slot or its budget")
+    }
+    if f.kind != 1 || f.flags & 1 != 0 {
+        return Error("a funded stream did not get its handler's response head")
+    }
+    Ok(())
+}
+
+fn reset_flood(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
+    let mut start = client_preface()
+    list.append(mut start, raw_frame(4, 0, 0, b""))
+    list.append(mut start, raw_frame(4, 1, 0, b""))
+    if let Error(_) = put(mut w, start) {
+        return Error("the client could not write its preface")
+    }
+    if advertised_streams(mut r)? != 29 {
+        return Error("default SETTINGS_MAX_CONCURRENT_STREAMS did not match the budget")
+    }
+    let mut id: u32 = 1
+    for _ in 0u64 .. 28 {
+        open_blocked(mut r, mut w, id)?
+        id += 2
+    }
+    let mut last: u32 = 0
+    for cycle in 1u64 .. RESET_FLOOD + 1 {
+        last = id
+        open_blocked(mut r, mut w, last)?
+        id += 2
+        if cycle < RESET_FLOOD {
+            if let Error(_) = put(mut w, raw_frame(1, 5, id, get_head())) {
+                return Error("the client could not write the excess stream")
+            }
+            let refused = stream_frame(mut r, id)?
+            if refused.kind != 3 || get_u32(refused.payload, 0) != 7 {
+                return Error("a thirtieth handler ran beside the 29 funded ones")
+            }
+            id += 2
+        }
+        // RST_STREAM with CANCEL (0x8).
+        if let Error(_) = put(mut w, raw_frame(3, 0, last, b"\x00\x00\x00\x08")) {
+            return Error("the client could not reset a stream")
+        }
+    }
+    let Ok(take go) = read_frame(mut r) else {
+        return Error("the flood bound closed the connection without a GOAWAY")
+    }
+    let mut calm: Bytes = list.new()
+    put_u32(mut calm, last)
+    put_u32(mut calm, 0xb)
+    list.append(mut calm, b"frame_flood")
+    if go.kind != 7 || go.stream != 0 || go.payload != calm {
+        return Error("reset 400 did not draw GOAWAY(ENHANCE_YOUR_CALM) with frame_flood")
+    }
+    let mut rest: Bytes = list.with_capacity(1)
+    match host.recv_bounded(mut r, mut rest, 1, Never) {
+        Ok(0) => Ok(()),
+        _ => Error("the connection stayed open after its GOAWAY"),
+    }
+}
+
+@test
+fn a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound(tasks: Tasks) -> Result[(),
+    String] waits {
+    let world = law_world(tasks)
+    let (take listener, addr) = listen_law(world.net)?
+    let o = options()
+    let server = task.spawn(tasks, bytes o.task_bytes, ServeTwice(listener: take listener,
+        clock: world.clock, tasks, o: take o, handler: clock_blocked), serve_twice)
+    let Ok(take socket) = host.connect(world.net, addr, Never) else {
+        return Error("the peer could not connect")
+    }
+    let (take r, take w) = net.split(take socket)
+    let mut reader = take r
+    let mut writer = take w
+    let flooded = reset_flood(mut reader, mut writer)
+    let _ = (take reader, take writer)
+    flooded?
+    let Ok(take fresh_socket) = host.connect(world.net, addr, Never) else {
+        return Error("a new connection could not connect after the flood")
+    }
+    let (take fresh_r, take fresh_w) = net.split(take fresh_socket)
+    let mut fresh_reader = take fresh_r
+    let mut fresh_writer = take fresh_w
+    start_request(mut fresh_writer)?
+    let served = await_frame(mut fresh_reader, 1, 1)
+    let _ = (take fresh_reader, take fresh_writer)
+    if let Error(_) = served {
+        return Error("a fresh request on a new connection was not served after the flood")
+    }
+    let Ok((take first, take second)) = task.join(take server) else {
+        return Error("the server task failed: the flood outgrew its budget")
+    }
+    match take first {
+        Error(Protocol(e)) if e.code == EnhanceYourCalm && e.why == Flood => {},
+        _ => return Error("the flooded connection did not end with ENHANCE_YOUR_CALM for Flood"),
+    }
+    if let Error(_) = second {
+        return Error("the fresh connection did not end cleanly at the client's EOF")
+    }
+    if host.mono_ns(world.clock) >= HANDLER_WAKE {
+        return Error("the server waited for a handler's clock instead of cancelling it")
+    }
+    Ok(())
+}

@@ -2,6 +2,7 @@ hirsel.laws 1
 hirsel.ai/h2@2/conn/a_cancel_racing_in_flight_trailers_keeps_the_connection src=d976f75ae3e87f75 sig=f9a3884cdad1c902 run=c7b2a52baff70a63 bug=- oracle=- rows=pending
 hirsel.ai/h2@2/conn/a_missed_settings_ack_closes_with_settings_timeout_at_ten_seconds src=d8cd9868a2b3cdf7 sig=6665f100ecda1298 run=c7b2a52baff70a63 bug=- oracle=- rows=pending
 hirsel.ai/h2@2/conn/a_peer_that_stops_reading_is_calmed_within_the_connection_budget src=0854ef0f76ae42d0 sig=abddc7b5410b726e run=c7b2a52baff70a63 bug=- oracle=- rows=pending
+hirsel.ai/h2@2/conn/a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound src=27cd1edd8e7e6d6d sig=aa3ed1939f9e8dc6 run=c7b2a52baff70a63 bug=- oracle=- rows=pending
 hirsel.ai/h2@2/conn/client_keepalive_runs_only_while_a_stream_is_active src=d4fcda1974a30b98 sig=bc65fa9bdf4f22e3 run=c7b2a52baff70a63 bug=- oracle=- rows=pending
 hirsel.ai/h2@2/conn/default_options_fund_every_advertised_stream src=6553cf4950dad659 sig=c0d3234c8dedf05e run=c7b2a52baff70a63 bug=- oracle=- rows=pending
 hirsel.ai/h2@2/conn/early_stream_ends_cancel_handlers_waiting_outside_stream_io src=1dc5307068b19290 sig=f091aab1897321bc run=c7b2a52baff70a63 bug=- oracle=- rows=pending
