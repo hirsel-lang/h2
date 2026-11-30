@@ -10,7 +10,7 @@ pub type Event: key = NeedMore | Ignored | PeerSettings | SettingsAcked | Head(s
     end_stream: bool) | Informational(stream: u32) | Trailers(stream: u32) | Data(stream: u32,
     lo: u64, hi: u64, end_stream: bool) | PeerReset(stream: u32, code: h2.Code) | StreamError(
     stream: u32, code: h2.Code, why: StreamReason) | Writable(stream: u32) | Pong(Inline[u8, 8])
-    | GoAway(last_stream: u32, code: h2.Code) | Unprocessed(stream: u32)
+    | PeerPing | GoAway(last_stream: u32, code: h2.Code) | Unprocessed(stream: u32)
 
 pub type ConnError: key {
     code: h2.Code,
@@ -356,7 +356,13 @@ fn idle(c: Connection, id: u32) -> bool {
 // Errors and reactions.
 fn conn_error(mut c: Connection, why: ConnReason, mut out: Bytes) -> ConnError {
     let e = ConnError(code: conn_code(why), why)
-    die(mut c, e, b"", mut out)
+    let debug_text = match why {
+        Flood => b"frame_flood",
+        Backlog => b"reaction_backlog",
+        ContinuationFlood => b"continuation_flood",
+        _ => b"",
+    }
+    die(mut c, e, debug_text, mut out)
     e
 }
 
@@ -841,7 +847,7 @@ fn on_fixed(mut c: Connection, h: frame.Header, mut out: Bytes) -> Result[Option
         frame.write_ping(true, ping_data, mut out)
         react(mut c, mut out)?
         nuisance(mut c, mut out)?
-        return Ok(Some(Ignored))
+        return Ok(Some(PeerPing))
     }
     if k == frame.GOAWAY {
         let last = carry_word(c, 0) & 0x7fffffff

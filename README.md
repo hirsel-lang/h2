@@ -26,7 +26,7 @@ padding on send, and integration with `std.http`'s router or `std.http_client`.
 ## Capability row
 
 ```
-("h2", Published(package: "hirsel.ai/h2", major: 1, root: "sha256:…", locator: …,
+("h2", Published(package: "hirsel.ai/h2", major: 2, root: "sha256:…", locator: …,
     authority: [Net, Clock, Tasks, Secret])),
 ```
 
@@ -60,15 +60,44 @@ One connection is three tasks:
   no more DATA. Frames the engine makes in reply, such as PING and SETTINGS ACKs, count
   against `Limits.reaction_max` until the writer drains them. A peer that never reads
   therefore cannot grow memory: it ends in `GOAWAY(ENHANCE_YOUR_CALM)`, still inside the
-  connection's budget.
+  connection's budget. The GOAWAY debug text identifies the cause as `frame_flood`,
+  `reaction_backlog`, or `continuation_flood`.
 - `Connection` owns the engine `Task`; `Client` is the cloneable sender for `open`. `close`
   sends `GOAWAY(NO_ERROR)`, lets live streams finish until its deadline, closes the
   transport, and joins the task.
 
-Timers all come from one `channel.receive_until(inbox, At(clock, next))`. They are:
-`engine.tick` every second; `SETTINGS_TIMEOUT` when our SETTINGS go unacknowledged for 10 s;
-a keepalive PING every `keepalive_ns` (0 turns it off), where an unanswered PING ends the
-connection with `Timeout`; and stream deadlines.
+The connection task uses one clock for its timers. It ticks the engine every second and
+reports `SETTINGS_TIMEOUT` if the peer has not acknowledged its SETTINGS within 10 seconds.
+
+### Deadlines and cancellation
+
+A stream deadline resets the stream with `CANCEL`. The driver also cancels the server
+handler on `RST_STREAM`, fatal GOAWAY, transport loss, or local abandonment of the stream.
+The handler observes cancellation at its next cancellation point. The driver joins it to
+reclaim its allowance and discards further output for the stream. A peer's graceful
+`GOAWAY(NO_ERROR)` lets eligible streams finish. It ends locally initiated streams above the
+peer's last-stream ID with `GoAway(last, code)`.
+
+`open` takes a client deadline on the connection's clock. `Options.handler_timeout_ns`
+gives each server stream a relative deadline starting when its request head arrives. It
+defaults to `0`, which leaves the server deadline unset. A handler can read the request head,
+compute an absolute monotonic time, and call `conn.set_deadline(mut s, at_ns)` to tighten the
+deadline. `conn.stream_deadline(s)` returns the effective `Until` for calls on the stream or
+for the handler to pass to other waiting operations.
+
+### Keepalive policy
+
+These settings follow SPEC-RULE-1128. Callers can override each default in `Options`.
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `keepalive_ns` | `0` | Client keepalive is off. With a positive interval, the first PING is due one interval after a stream opens on an idle connection. A PING without a matching ACK by the next interval ends the connection with `Timeout`. When the last stream closes, the timer stops and the connection forgets any outstanding PING. |
+| `min_peer_ping_ns` | `0` | Server interval enforcement is off. With a positive minimum, each peer PING that follows the previous one too soon adds a strike. The first peer PING starts the interval measurement. |
+| `peer_ping_strikes` | `2` | The server tolerates two strikes and closes on the third with `GOAWAY(ENHANCE_YOUR_CALM, "too_many_pings")`. Sending response HEADERS or DATA clears the strikes. |
+| `handler_timeout_ns` | `0` | Server streams have no initial deadline. A handler can still set one after reading the request head. |
+
+The engine ACKs inbound PINGs and reports `PeerPing`. Its existing frame and reaction
+budgets also apply, regardless of the interval policy.
 
 TLS offers only ALPN `h2`. If the peer does not select it, the result is `NoAlpn`, before any
 preface byte. `serve` with identities picks one by the client's server name (the first is the

@@ -22,7 +22,9 @@ conn_expected = {
     "conn/respond": set(),
     "conn/serve": {"Net", "Clock", "Tasks", "Secret"},
     "conn/serve_connection": {"Net", "Clock", "Tasks"},
+    "conn/set_deadline": set(),
     "conn/share": set(),
+    "conn/stream_deadline": set(),
     "conn/stream_id": set(),
     "conn/write": set(),
 }
@@ -30,7 +32,7 @@ conn_expected = {
 with open(sys.argv[1], encoding="utf-8") as source:
     package, = json.load(source)["packages"]
 
-if package["id"] != "hirsel.ai/h2@1":
+if package["id"] != "hirsel.ai/h2@2":
     raise SystemExit(f"expected the packed h2 binding, got {package['id']}")
 
 card = package["card"]

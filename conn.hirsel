@@ -32,9 +32,14 @@ pub type Options: send {
     inbox_cap: u64,
     /// Pieces queued on one stream's channel before the connection task holds them.
     stream_cap: u64,
-    /// A PING after this much time with no PING outstanding; an unanswered PING at the
-    /// next interval ends the connection with Timeout. 0 turns keepalive off.
+    /// Client PING interval while streams are active. 0 turns keepalive off.
     keepalive_ns: u64,
+    /// Server minimum interval between peer PINGs. 0 turns interval enforcement off.
+    min_peer_ping_ns: u64,
+    /// Number of too-early peer PINGs tolerated before closing the connection.
+    peer_ping_strikes: u64,
+    /// Initial server stream timeout measured from request headers. 0 means no timeout.
+    handler_timeout_ns: u64,
     /// Each server handler task's budget.
     handler_bytes: u64,
     /// Connections serve keeps at once; a connection beyond it is closed on accept.
@@ -44,8 +49,8 @@ pub type Options: send {
 /// The default connection settings.
 pub fn options() -> Options {
     Options(tuning: h2.tuning(), task_bytes: 33554432, io_bytes: 1048576, read_chunk: 16384,
-        out_max: 262144, inbox_cap: 64, stream_cap: 16, keepalive_ns: 0, handler_bytes: 1048576,
-        connections_max: 256)
+        out_max: 262144, inbox_cap: 64, stream_cap: 16, keepalive_ns: 0, min_peer_ping_ns: 0,
+        peer_ping_strikes: 2, handler_timeout_ns: 0, handler_bytes: 1048576, connections_max: 256)
 }
 
 pub type Error: send = Net(NetError) | NoAlpn | Protocol(engine.ConnError) | Stream(u32, h2.Code)
@@ -78,6 +83,7 @@ pub opaque type Stream: send {
     rx: Receiver[Item],
     id: u32,
     until: Until,
+    clock: Clock,
     alive: Sender[()]
 }
 
@@ -91,7 +97,7 @@ type Ending: send = Open | EndData | Trailers(hpack.Fields)
 type Inbox: send = Chunk(Bytes) | Eof | ReadFailed(NetError) | Written(Result[(), NetError])
     | Opening(hpack.Fields, bool, Until, Sender[Result[Stream, Error]]) | Responding(u32,
     hpack.Fields, bool, Done) | Writing(u32, Bytes, Ending, Done) | Consumed(u32, u64) | Cancelling(
-    u32) | HandlerDone(u32) | Closing(Until, Done)
+    u32) | Deadline(u32, u64, Done) | HandlerDone(u32) | Closing(Until, Done)
 
 // ---------------------------------------------------------------------------------------
 // Calls.
@@ -174,6 +180,22 @@ pub fn next(s: Stream) -> Result[Piece, Error] waits {
         Error(Empty) => Error(Timeout),
         Error(Closed) => Error(Closed),
     }
+}
+
+/// The deadline for calls on this stream, including a deadline tightened by its handler.
+pub fn stream_deadline(s: Stream) -> Until {
+    s.until
+}
+
+/// Tightens the stream deadline to an absolute time on the connection's monotonic clock.
+/// Repeated calls keep the earliest deadline.
+pub fn set_deadline(mut s: Stream, at_ns: u64) -> Result[(), Error] waits {
+    let at = std.order.min(at_ns, deadline_of(s.until))
+    let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
+    submit(s.tx, Deadline(s.id, at, take tx))?
+    await_reply(rx, s.until)?
+    s.until = At(s.clock, at)
+    Ok(())
 }
 
 /// The stream's id.
@@ -277,10 +299,12 @@ fn write_loop(take job: WriteJob) -> WriteHalf waits {
     while let Ok(WritePacket(body: take b, until)) = channel.receive(rx) {
         match write_all(mut half, b, until) {
             Ok(()) => {
-                let _ = channel.try_send(tx, Written(Ok(())))
+                if let Error(_) = channel.send(tx, Written(Ok(()))) {
+                    break
+                }
             },
             Error(error) => {
-                let _ = channel.try_send(tx, Written(Error(error)))
+                let _ = channel.send(tx, Written(Error(error)))
                 break
             },
         }
@@ -377,7 +401,9 @@ type Machine {
     tick_at: u64,
     settings_at: u64,
     ping_at: u64,
-    ping_out: bool,
+    ping_out: Option[Inline[u8, 8]],
+    last_peer_ping: Option[u64],
+    peer_ping_strikes: u64,
     closing: Option[(u64, Done)],
     peer_goaway: Option[Error]
 }
@@ -410,7 +436,8 @@ fn make_live(m: Machine, id: u32, until: Until) -> (Live, Stream) {
     let (take alive_tx, take alive_rx): (Sender[()], Receiver[()]) = channel.new(1)
     let live = Live(id, tx: take tx, held: deque.new(), held_bytes: 0, unread: 0, sending: None,
         until: deadline_of(until), alive: take alive_rx, ended: false)
-    let s = Stream(tx: channel.sender(m.tx), rx: take rx, id, until, alive: take alive_tx)
+    let s = Stream(tx: channel.sender(m.tx), rx: take rx, id, until, clock: m.clock,
+        alive: take alive_tx)
     (take live, take s)
 }
 
@@ -503,9 +530,37 @@ fn drop_live(mut m: Machine, i: u64, error: Error) {
     }
 }
 
-/// The peer's side of slot i is over with error: the last item is error, and a pending
-/// write is refused with it.
-fn end_live(mut m: Machine, i: u64, error: Error) {
+fn take_handler(mut m: Machine, id: u32) -> Option[Task[()]] {
+    for j in 0u64 .. list.len(m.handlers) {
+        if m.handlers[j].0 == id {
+            let (_, take handler) = list.swap_remove(mut m.handlers, j)
+            return Some(take handler)
+        }
+    }
+    None
+}
+
+fn cancel_handler(take worker: Task[()]) waits {
+    let mut handler = take worker
+    task.cancel(mut handler)
+    let _ = task.join(take handler)
+}
+
+/// An early end refuses queued output and cancels the server handler. A client can
+/// still read queued pieces before the terminal error.
+fn end_live(mut m: Machine, i: u64, error: Error) waits {
+    if m.role == Server {
+        let handler = take_handler(mut m, m.streams[i].id)
+        if let Some(take worker) = take handler {
+            let mut child = take worker
+            task.cancel(mut child)
+            drop_live(mut m, i, error)
+            let _ = task.join(take child)
+        } else {
+            drop_live(mut m, i, error)
+        }
+        return
+    }
     let _ = deliver(mut m, i, Gone(error))
     m.streams[i].ended = true
     if let Some(Sending(done: take done, ..)) = replace(mut m.streams[i].sending, None) {
@@ -515,12 +570,16 @@ fn end_live(mut m: Machine, i: u64, error: Error) {
 
 /// The application dropped slot i's receiver, or cancelled it: RST_STREAM(CANCEL) unless
 /// the stream is already closed, then forget it.
-fn abandon(mut m: Machine, i: u64) {
+fn abandon(mut m: Machine, i: u64) waits {
     let id = m.streams[i].id
     if engine.state(m.c, id) != Closed {
         let _ = engine.reset(mut m.c, id, Cancel, mut m.out)
     }
-    drop_live(mut m, i, Closed)
+    if m.role == Server {
+        end_live(mut m, i, Closed)
+    } else {
+        drop_live(mut m, i, Closed)
+    }
 }
 
 /// Slot i is finished on both sides with nothing left for the application to read.
@@ -544,7 +603,7 @@ fn sweep(mut m: Machine) {
     }
 }
 
-fn on_event(mut m: Machine, ev: engine.Event, chunk: Bytes) {
+fn on_event(mut m: Machine, ev: engine.Event, chunk: Bytes) -> Result[(), Error] waits {
     match ev {
         Head(stream, end_stream) => {
             let head: hpack.Fields = clone(engine.fields(m.c))
@@ -554,7 +613,7 @@ fn on_event(mut m: Machine, ev: engine.Event, chunk: Bytes) {
                 } else if end_stream {
                     m.streams[i].ended = true
                 }
-                return
+                return Ok(())
             }
             if m.role == Server {
                 accept_stream(mut m, stream, take head, end_stream)
@@ -576,7 +635,7 @@ fn on_event(mut m: Machine, ev: engine.Event, chunk: Bytes) {
                 if hi > lo {
                     engine.consumed(mut m.c, stream, hi - lo, mut m.out)
                 }
-                return
+                return Ok(())
             }
             let mut data: Bytes = list.with_capacity(hi - lo)
             list.append(mut data, list.slice(chunk, lo, hi))
@@ -604,9 +663,13 @@ fn on_event(mut m: Machine, ev: engine.Event, chunk: Bytes) {
         },
         GoAway(last_stream, code) => {
             m.peer_goaway = Some(GoAway(last_stream, code))
+            if code != NoError {
+                return Error(GoAway(last_stream, code))
+            }
         },
-        Pong(_) => {
-            m.ping_out = false
+        PeerPing => enforce_peer_ping(mut m)?,
+        Pong(data) => if m.ping_out == Some(data) {
+            m.ping_out = None
         },
         Writable(..) => {},
         PeerSettings => {},
@@ -614,6 +677,25 @@ fn on_event(mut m: Machine, ev: engine.Event, chunk: Bytes) {
         Ignored => {},
         NeedMore => {},
     }
+    Ok(())
+}
+
+fn enforce_peer_ping(mut m: Machine) -> Result[(), Error] {
+    if m.role != Server || m.o.min_peer_ping_ns == 0 {
+        return Ok(())
+    }
+    let t = now(m)
+    let last = replace(mut m.last_peer_ping, Some(t))
+    if let Some(previous) = last {
+        if t - previous < m.o.min_peer_ping_ns {
+            if m.peer_ping_strikes == m.o.peer_ping_strikes {
+                let e = engine.fail(mut m.c, EnhanceYourCalm, b"too_many_pings", mut m.out)
+                return Error(Protocol(e))
+            }
+            m.peer_ping_strikes += 1
+        }
+    }
+    Ok(())
 }
 
 type HandlerJob: send {
@@ -639,7 +721,12 @@ fn accept_stream(mut m: Machine, id: u32, take head: hpack.Fields, end_stream: b
         let _ = engine.reset(mut m.c, id, RefusedStream, mut m.out)
         return
     }
-    let (take live, take s) = make_live(m, id, Never)
+    let until = if m.o.handler_timeout_ns == 0 {
+        Never
+    } else {
+        At(m.clock, int.saturating_add(now(m), m.o.handler_timeout_ns))
+    }
+    let (take live, take s) = make_live(m, id, until)
     list.push(mut m.streams, take live)
     let i = list.len(m.streams) - 1
     let _ = deliver(mut m, i, Got(Head(take head, end_stream)))
@@ -657,12 +744,12 @@ fn accept_stream(mut m: Machine, id: u32, take head: hpack.Fields, end_stream: b
 }
 
 /// Feeds one chunk: events until NeedMore.
-fn feed(mut m: Machine, chunk: Bytes) -> Result[(), Error] {
+fn feed(mut m: Machine, chunk: Bytes) -> Result[(), Error] waits {
     let mut at: u64 = 0
     loop {
         match engine.receive(mut m.c, chunk, mut at, mut m.out) {
             Ok(NeedMore) => return Ok(()),
-            Ok(ev) => on_event(mut m, ev, chunk),
+            Ok(ev) => on_event(mut m, ev, chunk)?,
             Error(e) => return Error(Protocol(e)),
         }
     }
@@ -701,6 +788,9 @@ fn pump_one(mut m: Machine, i: u64) {
         match engine.send_data(mut m.c, id, body, pos, end, data_ends, room(m), mut m.out) {
             Ok(n) => {
                 pos += n
+                if n > 0 || (data_ends && local_ended(m, id)) {
+                    m.peer_ping_strikes = 0
+                }
             },
             Error(e) => {
                 reply(done, Error(Refused(e)))
@@ -716,7 +806,10 @@ fn pump_one(mut m: Machine, i: u64) {
     }
     match take ending {
         Trailers(take t) => match engine.send_headers(mut m.c, id, t, true, mut m.out) {
-            Ok(()) => reply(done, Ok(())),
+            Ok(()) => {
+                m.peer_ping_strikes = 0
+                reply(done, Ok(()))
+            },
             Error(e) => reply(done, Error(Refused(e))),
         },
         _ => reply(done, Ok(())),
@@ -762,7 +855,10 @@ fn on_command(mut m: Machine, take command: Inbox) -> Result[Step, Error] waits 
         },
         Responding(id, take head, end_stream, take ack) => {
             match engine.send_headers(mut m.c, id, head, end_stream, mut m.out) {
-                Ok(()) => reply(ack, Ok(())),
+                Ok(()) => {
+                    m.peer_ping_strikes = 0
+                    reply(ack, Ok(()))
+                },
                 Error(e) => reply(ack, Error(Refused(e))),
             }
         },
@@ -779,8 +875,8 @@ fn on_command(mut m: Machine, take command: Inbox) -> Result[Step, Error] waits 
                 done: take ack))
         },
         Consumed(id, n) => {
-            engine.consumed(mut m.c, id, n, mut m.out)
             if let Some(i) = find(m, id) {
+                engine.consumed(mut m.c, id, n, mut m.out)
                 m.streams[i].unread -= n
                 flush_held(mut m, i)
             }
@@ -788,14 +884,18 @@ fn on_command(mut m: Machine, take command: Inbox) -> Result[Step, Error] waits 
         Cancelling(id) => if let Some(i) = find(m, id) {
             abandon(mut m, i)
         },
-        HandlerDone(id) => {
-            for j in 0u64 .. list.len(m.handlers) {
-                if m.handlers[j].0 == id {
-                    let (_, take t) = list.swap_remove(mut m.handlers, j)
-                    let _ = task.join(take t)
-                    break
+        Deadline(id, at, take ack) => {
+            if let Some(i) = find(m, id) {
+                if engine.state(m.c, id) != Closed {
+                    m.streams[i].until = std.order.min(m.streams[i].until, at)
+                    reply(ack, Ok(()))
+                    return Ok(Go)
                 }
             }
+            reply(ack, Error(Closed))
+        },
+        HandlerDone(id) => if let Some(take handler) = take_handler(mut m, id) {
+            let _ = task.join(take handler)
         },
         Closing(until, take ack) => {
             engine.goaway(mut m.c, NoError, b"", mut m.out)
@@ -805,9 +905,33 @@ fn on_command(mut m: Machine, take command: Inbox) -> Result[Step, Error] waits 
     Ok(Go)
 }
 
+fn client_keepalive(mut m: Machine, t: u64) -> Result[(), Error] {
+    if m.role != Client || m.o.keepalive_ns == 0 || engine.live_streams(m.c) == 0 {
+        m.ping_at = NEVER
+        m.ping_out = None
+        return Ok(())
+    }
+    if m.ping_at == NEVER {
+        m.ping_at = int.saturating_add(t, m.o.keepalive_ns)
+    } else if t >= m.ping_at {
+        if let Some(_) = m.ping_out {
+            let _ = engine.fail(mut m.c, NoError, b"keepalive", mut m.out)
+            return Error(Timeout)
+        }
+        let mut data: Inline[u8, 8] =[0, 0, 0, 0, 0, 0, 0, 0]
+        for i in 0u64 .. 8 {
+            data[i] = int.narrow((t >> (8 * i)) & 0xff)
+        }
+        let _ = engine.ping(mut m.c, data, mut m.out)
+        m.ping_out = Some(data)
+        m.ping_at = int.saturating_add(t, m.o.keepalive_ns)
+    }
+    Ok(())
+}
+
 /// Timers: tick, the SETTINGS ACK deadline (RFC 9113 §6.5.3), keepalive, stream
 /// deadlines, and streams whose application side was dropped.
-fn on_time(mut m: Machine) -> Result[(), Error] {
+fn on_time(mut m: Machine) -> Result[(), Error] waits {
     let t = now(m)
     if t >= m.tick_at {
         engine.tick(mut m.c)
@@ -820,24 +944,7 @@ fn on_time(mut m: Machine) -> Result[(), Error] {
             return Error(Protocol(e))
         }
     }
-    if m.o.keepalive_ns > 0 && t >= m.ping_at {
-        if m.ping_out {
-            let _ = engine.fail(mut m.c, NoError, b"keepalive", mut m.out)
-            return Error(Timeout)
-        }
-        let _ = engine.ping(mut m.c,[104, 105, 114, 115, 101, 108, 0, 0], mut m.out)
-        m.ping_out = true
-        m.ping_at = int.saturating_add(t, m.o.keepalive_ns)
-    }
-    let mut i: u64 = 0
-    while i < list.len(m.streams) {
-        if t >= m.streams[i].until && engine.state(m.c, m.streams[i].id) != Closed {
-            let id = m.streams[i].id
-            let _ = engine.reset(mut m.c, id, Cancel, mut m.out)
-            end_live(mut m, i, Timeout)
-        }
-        i += 1
-    }
+    expire_streams(mut m, t)
     if let Some((deadline, _)) = m.closing {
         if t >= deadline {
             return Error(Timeout)
@@ -846,8 +953,23 @@ fn on_time(mut m: Machine) -> Result[(), Error] {
     Ok(())
 }
 
+fn expire_streams(mut m: Machine, t: u64) waits {
+    let mut i: u64 = 0
+    while i < list.len(m.streams) {
+        if t >= m.streams[i].until && engine.state(m.c, m.streams[i].id) != Closed {
+            let id = m.streams[i].id
+            let _ = engine.reset(mut m.c, id, Cancel, mut m.out)
+            end_live(mut m, i, Timeout)
+            if m.role == Server {
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
 /// Streams whose Stream value was dropped.
-fn reap(mut m: Machine) {
+fn reap(mut m: Machine) waits {
     let mut i: u64 = 0
     while i < list.len(m.streams) {
         let gone = match channel.try_receive(m.streams[i].alive) {
@@ -867,7 +989,7 @@ fn next_wake(m: Machine) -> u64 {
     if m.settings_at < w {
         w = m.settings_at
     }
-    if m.o.keepalive_ns > 0 && m.ping_at < w {
+    if m.ping_at < w {
         w = m.ping_at
     }
     for s in m.streams {
@@ -913,7 +1035,9 @@ fn settled(m: Machine) -> bool {
 
 fn run_machine(mut m: Machine, link: Link, inbox: Receiver[Inbox]) -> Result[(), Error] waits {
     loop {
+        on_time(mut m)?
         pump(mut m)
+        client_keepalive(mut m, now(m))?
         sweep(mut m)
         flush(mut m, link, Never)?
         if settled(m) && !m.flight {
@@ -926,14 +1050,16 @@ fn run_machine(mut m: Machine, link: Link, inbox: Receiver[Inbox]) -> Result[(),
             At(m.clock, wake)
         }
         match channel.receive_until(inbox, until) {
-            Ok(take command) => match on_command(mut m, take command)? {
-                Go => {},
-                Stop(take end) => return take end,
+            Ok(take command) => {
+                expire_streams(mut m, now(m))
+                match on_command(mut m, take command)? {
+                    Go => {},
+                    Stop(take end) => return take end,
+                }
             },
             Error(Empty) => {},
             Error(Closed) => return Error(Closed),
         }
-        on_time(mut m)?
     }
 }
 
@@ -943,6 +1069,7 @@ fn refuse(take command: Inbox) {
         Opening(_, _, _, take ack) => reply(ack, Error(Closed)),
         Responding(_, _, _, take ack) => reply(ack, Error(Closed)),
         Writing(_, _, _, take ack) => reply(ack, Error(Closed)),
+        Deadline(_, _, take ack) => reply(ack, Error(Closed)),
         Closing(_, take ack) => reply(ack, Ok(())),
         _ => {},
     }
@@ -980,10 +1107,14 @@ fn settle_writer(mut m: Machine, link: Link, inbox: Receiver[Inbox], deadline: u
 fn wind_down(mut m: Machine, take link: Link, inbox: Receiver[Inbox], error: Error) waits {
     while list.len(m.streams) > 0 {
         let last = list.len(m.streams) - 1
-        if !m.streams[last].ended {
+        if m.role == Server {
             end_live(mut m, last, error)
+        } else {
+            if !m.streams[last].ended || engine.state(m.c, m.streams[last].id) != Closed {
+                end_live(mut m, last, error)
+            }
+            let _ = list.pop(mut m.streams)
         }
-        let _ = list.pop(mut m.streams)
     }
     if let Some((_, take ack)) = replace(mut m.closing, None) {
         reply(ack, Ok(()))
@@ -992,9 +1123,7 @@ fn wind_down(mut m: Machine, take link: Link, inbox: Receiver[Inbox], error: Err
     let idle = settle_writer(mut m, link, inbox, deadline)
     finish_link(take link, idle, m.secured, m.clock, deadline)
     while let Some((_, take t)) = list.pop(mut m.handlers) {
-        let mut h = take t
-        task.cancel(mut h)
-        let _ = task.join(take h)
+        cancel_handler(take t)
     }
     while let Ok(take other) = channel.try_receive(inbox) {
         refuse(take other)
@@ -1044,12 +1173,12 @@ fn drive(take start: Start) -> Result[(), Error] waits {
         },
     }
     let t = host.mono_ns(clock)
-    let ping_at = int.saturating_add(t, o.keepalive_ns)
     let mut m = Machine(role, o: take o, c: take engine_state, out: list.new(), flight: false,
         secured, streams: list.with_capacity(handler_slots), handlers: list.with_capacity(
         handler_slots), handler_slots, handler, tasks, clock, tx: take tx,
         tick_at: int.saturating_add(t, TICK_NS), settings_at: int.saturating_add(t,
-        SETTINGS_TIMEOUT_NS), ping_at, ping_out: false, closing: None, peer_goaway: None)
+        SETTINGS_TIMEOUT_NS), ping_at: NEVER, ping_out: None, last_peer_ping: None,
+        peer_ping_strikes: 0, closing: None, peer_goaway: None)
     engine.start(mut m.c, mut m.out)
     if let Some(take ack) = take ready {
         reply(ack, Ok(()))

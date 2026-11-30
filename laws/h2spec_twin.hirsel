@@ -145,6 +145,7 @@ fn on_event(mut t: Twin, b: Bytes, ev: engine.Event) {
         Unprocessed(stream) => line(mut t, "unprocessed", int.widen(stream)),
         PeerSettings => line(mut t, "peer-settings", 0),
         SettingsAcked => line(mut t, "settings-acked", 0),
+        PeerPing => line(mut t, "ignored", 0),
         Ignored => line(mut t, "ignored", 0),
         NeedMore => {},
     }

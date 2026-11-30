@@ -569,8 +569,8 @@ pub fn engine_rapid_reset_is_calm() -> Result[(), String] {
 }
 
 /// PING without drained: SETTINGS ACK and each PING ACK are reactions; the PING that makes
-/// reaction_max + 1 is number reaction_max. out grows by at most reaction_max x 17 + 9
-/// engine-made bytes plus the final GOAWAY (17).
+/// reaction_max + 1 is number reaction_max. Each ACK is 9 + 8 bytes. The
+/// terminating GOAWAY has an eight-byte fixed payload followed by its debug text.
 @test
 pub fn engine_ping_backlog_is_calm() -> Result[(), String] {
     let l = h2.limits()
@@ -587,8 +587,12 @@ pub fn engine_ping_backlog_is_calm() -> Result[(), String] {
     if !calm(p) {
         return fail(string.from("ping"), string.from("not calm at reaction_max PINGs"))
     }
-    if list.len(p.out) - before > l.tuning.reaction_max * 17 + 9 + 17 {
-        return fail(string.from("ping"), string.from("out grew past the backlog bound"))
+    let go = before + l.tuning.reaction_max * 17
+    if list.len(p.out) != go + 17 + list.len(b"reaction_backlog") || frame.read_header(p.out,
+        go).kind != frame.GOAWAY || list.slice(p.out, go + 17, list.len(p.out)) != list.slice(
+        b"reaction_backlog", 0, 16) {
+        return fail(string.from("ping"), string.from(
+            "the bounded GOAWAY did not explain the backlog"))
     }
     Ok(())
 }
