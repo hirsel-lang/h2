@@ -254,7 +254,8 @@ pub fn close(take c: Connection, until: Until) -> Result[(), Error] waits {
 type ReadJob: send {
     read: ReadHalf,
     chunk: u64,
-    tx: Sender[Inbox]
+    tx: Sender[Inbox],
+    buffers: Receiver[Bytes]
 }
 
 type WritePacket: send {
@@ -282,10 +283,16 @@ fn net_error(error: NetError) -> Error {
 }
 
 fn read_loop(take job: ReadJob) -> ReadHalf waits {
-    let ReadJob(read: take start, chunk, tx: take tx) = take job
+    let ReadJob(read: take start, chunk, tx: take tx, buffers: take buffers) = take job
     let mut read = take start
     loop {
-        let mut data: Bytes = list.with_capacity(chunk)
+        // The connection task funds the one read buffer and hands it back after each
+        // feed. The reader allocates nothing, so chunks waiting in the inbox cannot
+        // exhaust its budget.
+        let Ok(take buffer) = channel.receive(buffers) else {
+            break
+        }
+        let mut data: Bytes = take buffer
         match host.recv_bounded(mut read, mut data, chunk, Never) {
             Ok(0) => {
                 let _ = channel.send(tx, Eof)
@@ -338,10 +345,11 @@ fn write_loop(take job: WriteJob) -> WriteHalf waits {
     take half
 }
 
-fn start_link(tasks: Tasks, o: Options, tx: Sender[Inbox], take r: ReadHalf, take w: WriteHalf) ->
-    Result[Link, Error] {
+fn start_link(tasks: Tasks, o: Options, tx: Sender[Inbox], take buffers: Receiver[Bytes],
+    take r: ReadHalf, take w: WriteHalf) -> Result[Link, Error] {
     let (take output, take packets): (Sender[WritePacket], Receiver[WritePacket]) = channel.new(1)
-    let job = ReadJob(read: take r, chunk: o.read_chunk, tx: channel.sender(tx))
+    let job = ReadJob(read: take r, chunk: o.read_chunk, tx: channel.sender(tx),
+        buffers: take buffers)
     let reader = match task.try_spawn(tasks, bytes o.io_bytes, take job, read_loop) {
         Ok(take t) => take t,
         Error((e, _)) => return Error(NoRoom(e)),
@@ -424,6 +432,8 @@ type Machine {
     tasks: Tasks,
     clock: Clock,
     tx: Sender[Inbox],
+    /// Returns the read buffer to the reader after each fed chunk.
+    spare: Sender[Bytes],
     tick_at: u64,
     settings_at: u64,
     ping_at: u64,
@@ -891,7 +901,13 @@ fn local_ended(m: Machine, id: u32) -> bool {
 fn on_command[S: shareable + send](mut m: Machine, serving: Option[Serving[S]],
     take command: Inbox) -> Result[Step, Error] waits {
     match take command {
-        Chunk(take data) => feed(mut m, serving, data)?,
+        Chunk(take data) => {
+            let fed = feed(mut m, serving, data)
+            let mut buffer = take data
+            list.clear(mut buffer)
+            let _ = channel.try_send(m.spare, take buffer)
+            fed?
+        },
         Eof => {
             let end: Result[(), Error] = match m.peer_goaway {
                 Some(_) => Ok(()),
@@ -1311,7 +1327,10 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
         }
         check_expiry(engine_state, role, o.on_handler_failure)?
     }
-    let link = match start_link(tasks, o, tx, take r, take w) {
+    // The read buffer is charged here, to the connection budget (connection_charge).
+    let (take spare, take buffers): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let _ = channel.try_send(spare, list.with_capacity(o.read_chunk))
+    let link = match start_link(tasks, o, tx, take buffers, take r, take w) {
         Ok(take l) => take l,
         Error(e) => {
             if let Some(take ack) = take ready {
@@ -1323,10 +1342,10 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
     let t = host.mono_ns(clock)
     let mut m = Machine(role, o: take o, c: take engine_state, out: list.new(), flight: false,
         secured, streams: list.with_capacity(handler_slots), handlers: list.with_capacity(
-        handler_slots), handler_slots, tasks, clock, tx: take tx, tick_at: int.saturating_add(t,
-        TICK_NS), settings_at: int.saturating_add(t, SETTINGS_TIMEOUT_NS), ping_at: NEVER,
-        ping_out: None, last_peer_ping: None, peer_ping_strikes: 0, closing: None,
-        peer_goaway: None)
+        handler_slots), handler_slots, tasks, clock, tx: take tx, spare: take spare,
+        tick_at: int.saturating_add(t, TICK_NS), settings_at: int.saturating_add(t,
+        SETTINGS_TIMEOUT_NS), ping_at: NEVER, ping_out: None, last_peer_ping: None,
+        peer_ping_strikes: 0, closing: None, peer_goaway: None)
     engine.start(mut m.c, mut m.out)
     if let Some(take ack) = take ready {
         reply(ack, Ok(()))

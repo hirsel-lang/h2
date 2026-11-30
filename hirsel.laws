@@ -1,4 +1,5 @@
 hirsel.laws 1
+hirsel.ai/h2@4/conn/a_burst_past_the_limit_is_refused_whatever_the_reader_budget src=3145108c202726fa sig=2bcbb6f63c65ede2 run=c7b2a52baff70a63 bug=- oracle=- rows=pending
 hirsel.ai/h2@4/conn/a_cancel_racing_in_flight_trailers_keeps_the_connection src=479bd87b808fb1dd sig=dc470d1369153b25 run=c7b2a52baff70a63 bug=- oracle=- rows=pending
 hirsel.ai/h2@4/conn/a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes src=066ed09fca89abae sig=d993408c3a646fdb run=c7b2a52baff70a63 bug=- oracle=- rows=pending
 hirsel.ai/h2@4/conn/a_failed_handler_ends_its_stream_with_the_configured_response src=31fb0f64e1f39247 sig=98c52285f4f5d0f6 run=c7b2a52baff70a63 bug=- oracle=- rows=pending

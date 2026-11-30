@@ -65,11 +65,14 @@ One connection is three tasks:
 - The reader passes raw byte chunks (at most `read_chunk`) into the connection inbox. The
   connection task calls `engine.receive` on them, so the parser lives with the state it
   checks. A stream's DATA is copied once, into that stream's bounded channel.
+- The connection budget funds one read buffer. The reader fills it, and the connection task
+  hands it back after `engine.receive`, so the reader reads again only when the last chunk
+  is consumed and allocates nothing from `io_bytes`.
 - The writer writes one `out` buffer at a time and reports `Written`. When nothing is queued
   for it, the connection task calls `engine.drained`.
-- The inbox (`inbox_cap`) and each stream channel (`stream_cap`) are bounded. A full inbox
-  stops the reader, and TCP pushes back on the peer. A stream's receive window is returned
-  only when its consumer takes the bytes with `next`.
+- The inbox (`inbox_cap`) and each stream channel (`stream_cap`) are bounded. A chunk that
+  is not yet consumed stops the reader, and TCP pushes back on the peer. A stream's receive
+  window is returned only when its consumer takes the bytes with `next`.
 - Output waiting for the writer is bounded by `out_max`. Past it, the connection task writes
   no more DATA. Frames the engine makes in reply, such as PING and SETTINGS ACKs, count
   against `Limits.reaction_max` until the writer drains them. A peer that never reads

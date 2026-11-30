@@ -468,6 +468,82 @@ fn default_options_fund_every_advertised_stream(tasks: Tasks) -> Result[(), Stri
     Ok(())
 }
 
+// RFC 9113 §5.1.2: a burst opens every advertised stream and three more in one write,
+// and each of the three is refused with REFUSED_STREAM while the handlers hold their
+// reservations. The reader's budget is below one read chunk: the connection budget funds
+// the read buffer, so chunks waiting in the inbox cannot fail the reader. 4.0.0 charged
+// every chunk to the reader, which failed while the connection task was behind, and the
+// peer never saw the refusal.
+fn burst_past_the_limit(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
+    let mut start = client_preface()
+    list.append(mut start, raw_frame(4, 0, 0, b""))
+    if let Error(_) = put(mut w, start) {
+        return Error("the client could not write its preface")
+    }
+    // The I/O tasks cost 2 MiB less 8 KiB below the default and the budget is lower by
+    // as much, so the remainder funds the default's 29 handlers.
+    if advertised_streams(mut r)? != 29 {
+        return Error("SETTINGS_MAX_CONCURRENT_STREAMS did not match the budget")
+    }
+    // Streams 1 to 57 are the 29 within the limit; 59, 61 and 63 are past it.
+    let mut burst = raw_frame(4, 1, 0, b"")
+    for i in 0u32 .. 32 {
+        list.append(mut burst, raw_frame(1, 4, 2 * i + 1, get_head()))
+    }
+    if let Error(_) = put(mut w, burst) {
+        return Error("the client could not write the burst")
+    }
+    let mut answered: u64 = 0
+    let mut refused: u64 = 0
+    while answered < 29 || refused < 3 {
+        let Ok(take f) = read_frame(mut r) else {
+            return Error("the server closed the connection")
+        }
+        if f.kind == 7 {
+            return Error("the server sent GOAWAY")
+        }
+        if f.kind == 1 {
+            if f.stream > 57 {
+                return Error("the server answered a stream past the limit")
+            }
+            answered += 1
+        }
+        if f.kind == 3 {
+            if f.stream < 59 || get_u32(f.payload, 0) != 7 {
+                return Error("the server reset a stream without REFUSED_STREAM past the limit")
+            }
+            refused += 1
+        }
+    }
+    Ok(())
+}
+
+@test
+fn a_burst_past_the_limit_is_refused_whatever_the_reader_budget(tasks: Tasks) -> Result[(),
+    String] waits {
+    let world = law_world(tasks)
+    let (take listener, addr) = listen_law(world.net)?
+    let mut o = options()
+    o.task_bytes = o.task_bytes - 2 * (o.io_bytes - 4096)
+    o.io_bytes = 4096
+    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
+        clock: world.clock, tasks, o: take o, handler: hold_handler), serve_one)
+    let Ok(take socket) = host.connect(world.net, addr, Never) else {
+        return Error("the peer could not connect")
+    }
+    let (take r, take w) = net.split(take socket)
+    let mut reader = take r
+    let mut writer = take w
+    let refused = burst_past_the_limit(mut reader, mut writer)
+    let _ = (take reader, take writer)
+    refused?
+    let Ok(Ok(())) = task.join(take server) else {
+        return Error("the connection did not end cleanly at the client's EOF")
+    }
+    let _ = take world
+    Ok(())
+}
+
 // A handler reserves 8 MiB from a 16 MiB connection and waits on a clock, with
 // no stream I/O pending. Only one handler can fit after the connection's own charges.
 const HANDLER_WAKE: u64 = 60000000000
