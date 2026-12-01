@@ -1,4 +1,4 @@
-// RFC 7541 HPACK over std.field_coding's prefixed integers and Huffman coding. Both
+// RFC 7541 HPACK over field_coding's prefixed integers and Huffman coding. Both
 // dynamic tables are bounded rings reserved at construction; decoding and encoding never
 // allocate engine storage afterwards.
 // ---------------------------------------------------------------------------------------
@@ -316,7 +316,7 @@ pub fn allow(mut d: Decoder, max: u64) {
     }
 }
 
-fn need(r: Result[Option[u64], std.field_coding.CodingError]) -> Result[u64, HpackError] {
+fn need(r: Result[Option[u64], field_coding.CodingError]) -> Result[u64, HpackError] {
     match r {
         Ok(Some(n)) => Ok(n),
         Ok(None) => Error(Truncated),
@@ -330,13 +330,12 @@ fn read_string(input: Bytes, mut at: u64, end: u64, mut scratch: Bytes) -> Resul
         return Error(Truncated)
     }
     let huffman = input[at] & 0x80 != 0
-    let len = need(std.field_coding.read_prefixed(input, mut at, end, 7))?
+    let len = need(field_coding.read_prefixed(input, mut at, end, 7))?
     if len > end - at {
         return Error(Truncated)
     }
     if huffman {
-        match std.field_coding.huffman_decode(input, at, at + len, 18446744073709551615,
-            mut scratch) {
+        match field_coding.huffman_decode(input, at, at + len, 18446744073709551615, mut scratch) {
             Ok(()) => {},
             Error(_) => return Error(Huffman),
         }
@@ -390,7 +389,7 @@ pub fn decode(mut d: Decoder, input: Bytes, at: u64, end: u64, list_max: u64, mu
             if fields_seen {
                 return Error(SizeUpdateMisplaced)
             }
-            let n = need(std.field_coding.read_prefixed(input, mut i, end, 5))?
+            let n = need(field_coding.read_prefixed(input, mut i, end, 5))?
             if n > d.allowed {
                 return Error(SizeUpdateTooLarge)
             }
@@ -407,7 +406,7 @@ pub fn decode(mut d: Decoder, input: Bytes, at: u64, end: u64, list_max: u64, mu
         let mut never = false
         let name_end: u64 = if b & 0x80 != 0 {
             // Indexed field: 1 index(7).
-            let index = need(std.field_coding.read_prefixed(input, mut i, end, 7))?
+            let index = need(field_coding.read_prefixed(input, mut i, end, 7))?
             index_name(d.table, index, mut d.scratch)?
             let name_end = list.len(d.scratch)
             index_value(d.table, index, mut d.scratch)
@@ -420,7 +419,7 @@ pub fn decode(mut d: Decoder, input: Bytes, at: u64, end: u64, list_max: u64, mu
                 never = b & 0x10 != 0
                 4
             }
-            let index = need(std.field_coding.read_prefixed(input, mut i, end, bits))?
+            let index = need(field_coding.read_prefixed(input, mut i, end, bits))?
             if index == 0 {
                 read_string(input, mut i, end, mut d.scratch)?
             } else {
@@ -524,12 +523,12 @@ pub fn limit(mut e: Encoder, peer_max: u64) {
 /// Huffman unless it is longer than the raw string: on a tie RFC 7541 Appendix C.4 and C.6
 /// encode with Huffman (C.6.2 ":status: 307" is 0x83 64 0e ff, not 0x03 "307").
 fn write_string(s: Bytes, mut out: Bytes) {
-    let h = std.field_coding.huffman_len(s)
+    let h = field_coding.huffman_len(s)
     if h <= list.len(s) && list.len(s) > 0 {
-        std.field_coding.write_prefixed(h, 7, 0x80, mut out)
-        std.field_coding.huffman_encode(s, mut out)
+        field_coding.write_prefixed(h, 7, 0x80, mut out)
+        field_coding.huffman_encode(s, mut out)
     } else {
-        std.field_coding.write_prefixed(list.len(s), 7, 0, mut out)
+        field_coding.write_prefixed(list.len(s), 7, 0, mut out)
         list.append(mut out, s)
     }
 }
@@ -566,12 +565,12 @@ fn find_entry(t: Table, nm: Bytes, val: Bytes) -> (Option[u64], Option[u64]) {
 /// then the final value when the size dipped and rose, else the final value.
 fn write_updates(mut e: Encoder, mut out: Bytes) {
     if e.low < e.effective && e.low < e.signaled {
-        std.field_coding.write_prefixed(e.low, 5, 0x20, mut out)
+        field_coding.write_prefixed(e.low, 5, 0x20, mut out)
         set_max(mut e.table, e.low)
         e.signaled = e.low
     }
     if e.effective != e.signaled {
-        std.field_coding.write_prefixed(e.effective, 5, 0x20, mut out)
+        field_coding.write_prefixed(e.effective, 5, 0x20, mut out)
         e.signaled = e.effective
     }
     set_max(mut e.table, e.effective)
@@ -590,7 +589,7 @@ pub fn encode(mut e: Encoder, f: Fields, mut out: Bytes) {
         let (exact, by_name) = find_entry(e.table, n, v)
         if sensitive(f, i) {
             match by_name {
-                Some(k) => std.field_coding.write_prefixed(k, 4, 0x10, mut out),
+                Some(k) => field_coding.write_prefixed(k, 4, 0x10, mut out),
                 None => {
                     list.push(mut out, 0x10)
                     write_string(n, mut out)
@@ -600,7 +599,7 @@ pub fn encode(mut e: Encoder, f: Fields, mut out: Bytes) {
             continue
         }
         if let Some(k) = exact {
-            std.field_coding.write_prefixed(k, 7, 0x80, mut out)
+            field_coding.write_prefixed(k, 7, 0x80, mut out)
             continue
         }
         let fits = list.len(n) + list.len(v) + FIELD_OVERHEAD <= e.table.max
@@ -610,7 +609,7 @@ pub fn encode(mut e: Encoder, f: Fields, mut out: Bytes) {
             (4, 0x00)
         }
         match by_name {
-            Some(k) => std.field_coding.write_prefixed(k, bits, flags, mut out),
+            Some(k) => field_coding.write_prefixed(k, bits, flags, mut out),
             None => {
                 list.push(mut out, flags)
                 write_string(n, mut out)

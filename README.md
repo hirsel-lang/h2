@@ -6,7 +6,7 @@ authority, and the `conn` drivers that run it over sockets.
 - `h2`: error codes, roles, settings, and the `Limits` a connection is built from.
 - `frame`: the stateless codec, the 9-byte header and an encoder for each of the ten frame types.
 - `hpack`: `Fields`, the static table, a bounded dynamic table, one `Decoder` and one
-  `Encoder` over `std.field_coding`.
+  `Encoder` over the package's `field_coding` module.
 - `engine`: the connection state machine for either role. It handles the preface, header-block
   reassembly, stream states, flow control in both directions, settings, PING, GOAWAY and
   message validation.

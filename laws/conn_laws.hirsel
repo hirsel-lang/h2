@@ -17,7 +17,7 @@ fn law_network(take link: LawLink) waits {
     let mut plan = take initial
     let mut network = std.sim.net.new(std.sim.net.Config(queue_bytes: 16, fragment_bytes: 3,
         latency_ns: 0))
-    std.sim.net.set_source(mut network, V4(2130706433))
+    std.sim.net.set_source(mut network, V4(127, 0, 0, 1))
     let _ = std.sim.net.serve(network, mut plan, clock, take port)
 }
 
@@ -144,7 +144,7 @@ fn serve_one(take job: ServeJob) -> Result[(), Error] waits {
 }
 
 fn listen_law(n: Net) -> Result[(Listener, Addr), String] waits {
-    match host.listen(n, Addr(ip: V4(2130706433), port: 0), 1) {
+    match host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 1) {
         Ok(take pair) => Ok(take pair),
         Error(_) => Error("the scripted listener could not listen"),
     }

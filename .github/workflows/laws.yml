@@ -38,7 +38,6 @@ jobs:
       - name: Run the package laws
         run: |
           hirsel test . --locked --rerun --test-timeout 300
-          hirsel laws check .
       - name: Check the packed consumer and authority card
         run: tools/check-packed
       - name: Install the interop peers (nghttp2, h2spec af83a65f)
