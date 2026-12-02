@@ -8,11 +8,12 @@ pub type Fault: key = UppercaseName | BadName | BadValue | PseudoAfterRegular | 
 /// What a field list is: a request head, a response head (final or 1xx), or trailers.
 type Kind: key = RequestHead | ResponseHead | TrailerBlock
 
-/// What a valid head tells the stream: the response status (0 for a request) and the
-/// declared content-length.
+/// What a valid head tells the stream: the response status (0 for a request), the
+/// declared content-length, and whether a request is HEAD (its response has no content).
 type Shape: key {
     status: u16,
-    content_length: Option[u64]
+    content_length: Option[u64],
+    head: bool
 }
 
 /// RFC 9113 §8.2.1: a nonempty token name without uppercase; a leading colon is allowed
@@ -103,6 +104,7 @@ fn check_fields(f: hpack.Fields, kind: Kind) -> Result[Shape, Fault] {
     let mut length: Option[u64] = None
     let mut status: u16 = 0
     let mut connect = false
+    let mut head = false
     let mut path_empty = false
     for i in 0u64 .. hpack.count(f) {
         let n = hpack.name(f, i)
@@ -129,6 +131,9 @@ fn check_fields(f: hpack.Fields, kind: Kind) -> Result[Shape, Fault] {
             seen[p] = true
             if p == 0 && is(v, "CONNECT") {
                 connect = true
+            }
+            if p == 0 && is(v, "HEAD") {
+                head = true
             }
             if p == 2 && list.len(v) == 0 {
                 path_empty = true
@@ -192,5 +197,5 @@ fn check_fields(f: hpack.Fields, kind: Kind) -> Result[Shape, Fault] {
         },
         TrailerBlock => {},
     }
-    Ok(Shape(status, content_length: length))
+    Ok(Shape(status, content_length: length, head))
 }

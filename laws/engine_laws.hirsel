@@ -779,6 +779,58 @@ pub fn engine_send_validation_refuses_every_fault() -> Result[(), String] {
     Ok(())
 }
 
+/// bug: a response defined to have no content (to HEAD, or 304) that declares its
+/// representation's content-length is refused as a length mismatch, or carries DATA bytes.
+/// oracle: RFC 9113 §8.1.1 ("can have a non-zero content-length header field, even though
+/// no content is included in DATA frames") and RFC 9110 §6.4.1, §9.3.2, §15.4.5.
+@test
+pub fn engine_no_content_response_keeps_its_content_length() -> Result[(), String] {
+    let label = string.from("no content")
+    let declared = text_fields(b":status: 200\ncontent-length: 5\n")
+    // Server, HEAD: the head ends the stream with its content-length.
+    let mut p = server(h2.limits(), 65535)
+    remote_headers(mut p, 1, common("HEAD"), true)
+    let before = list.len(p.out)
+    if let Error(_) = engine.send_headers(mut p.c, 1, declared, true, mut p.out) {
+        return fail(label, string.from("HEAD response with content-length refused"))
+    }
+    let h = frame.read_header(p.out, before)
+    if h.kind != frame.HEADERS || h.flags & frame.END_STREAM == 0 {
+        return fail(label, string.from("HEAD response head did not end the stream"))
+    }
+    // Server, HEAD, head open: no DATA byte may follow; an empty END_STREAM may.
+    remote_headers(mut p, 3, common("HEAD"), true)
+    result.unwrap(engine.send_headers(mut p.c, 3, declared, false, mut p.out))
+    if engine.send_data(mut p.c, 3, b"x", 0, 1, false, 65536, mut p.out) != Error(Message(
+        ContentLengthMismatch)) {
+        return fail(label, string.from("DATA bytes accepted on a HEAD response"))
+    }
+    if engine.send_data(mut p.c, 3, b"", 0, 0, true, 65536, mut p.out) != Ok(0) {
+        return fail(label, string.from("empty END_STREAM refused on a HEAD response"))
+    }
+    // Server, 304 to GET.
+    remote_headers(mut p, 5, common("GET"), true)
+    if let Error(_) = engine.send_headers(mut p.c, 5, text_fields(
+        b":status: 304\ncontent-length: 5\n"), true, mut p.out) {
+        return fail(label, string.from("304 with content-length refused"))
+    }
+    // Client, HEAD: the response head and an empty END_STREAM DATA end the stream cleanly.
+    let mut q = client(h2.limits())
+    let id = result.unwrap(engine.open(mut q.c, text_fields(string.as_bytes(common("HEAD"))), true,
+        mut q.out))
+    remote_headers(mut q, id, string.from(":status: 200\ncontent-length: 5\n"), false)
+    remote_data(mut q, id, b"", true)
+    for ev in q.events {
+        if let StreamError(..) = ev {
+            return fail(label, string.from("client reset a HEAD response without content"))
+        }
+    }
+    if engine.state(q.c, id) != Closed && engine.state(q.c, id) != Idle {
+        return fail(label, string.from("client HEAD stream did not close"))
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------
 // A15: GOAWAY.
 @test
