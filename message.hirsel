@@ -1,9 +1,24 @@
 // RFC 9113 §8.1-§8.3 message validation, applied to every header block received and to
 // every field list the application sends. One rule set serves both directions.
-pub type Fault: key = UppercaseName | BadName | BadValue | PseudoAfterRegular | UnknownPseudo
-    | DuplicatePseudo | MissingPseudo | WrongDirectionPseudo | EmptyPath | ConnectionSpecific
-    | TeNotTrailers | PseudoInTrailers | TrailersWithoutEndStream | BadContentLength
-    | ContentLengthMismatch | BadStatus | DataBeforeHead | HeadAfterEnd
+pub type Fault: key =
+    UppercaseName
+    | BadName
+    | BadValue
+    | PseudoAfterRegular
+    | UnknownPseudo
+    | DuplicatePseudo
+    | MissingPseudo
+    | WrongDirectionPseudo
+    | EmptyPath
+    | ConnectionSpecific
+    | TeNotTrailers
+    | PseudoInTrailers
+    | TrailersWithoutEndStream
+    | BadContentLength
+    | ContentLengthMismatch
+    | BadStatus
+    | DataBeforeHead
+    | HeadAfterEnd
 
 /// What a field list is: a request head, a response head (final or 1xx), or trailers.
 type Kind: key = RequestHead | ResponseHead | TrailerBlock

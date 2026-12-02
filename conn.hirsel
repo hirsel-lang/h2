@@ -72,8 +72,16 @@ pub fn options() -> Options {
         on_handler_failure: Reset(Cancel), handler_bytes: 65536, connections_max: 256)
 }
 
-pub type Error: send = Net(NetError) | NoAlpn | Protocol(engine.ConnError) | Stream(u32, h2.Code)
-    | Refused(engine.SendRefusal) | GoAway(u32, h2.Code) | Timeout | Closed | NoRoom(Capacity)
+pub type Error: send =
+    Net(NetError)
+    | NoAlpn
+    | Protocol(engine.ConnError)
+    | Stream(u32, h2.Code)
+    | Refused(engine.SendRefusal)
+    | GoAway(u32, h2.Code)
+    | Timeout
+    | Closed
+    | NoRoom(Capacity)
 
 /// One piece of a stream's incoming message, in arrival order: the head (the response
 /// head on a client, the request head on a server), body bytes, and trailers. The flag
@@ -122,10 +130,20 @@ type Done = Sender[Result[(), Error]]
 /// A queued write's HEADERS or the way its DATA ends.
 type Ending: send = Open | EndData | SendHead(hpack.Fields, bool) | SendTrailers(hpack.Fields)
 
-type Inbox: send = ReadReady | Chunk(Bytes) | Eof | ReadFailed(NetError) | Written(Result[(),
-    NetError]) | Opening(hpack.Fields, bool, Until, Sender[Result[Stream, Error]]) | Writing(u32,
-    Bytes, Ending, Done) | Consumed(u32, u64) | Cancelling(u32) | Deadline(u32, u64, Expiry, Done)
-    | Reprioritize(u32, absprio.Priority, Done) | HandlerDone(u32) | Closing(Until, Done)
+type Inbox: send =
+    ReadReady
+    | Chunk(Bytes)
+    | Eof
+    | ReadFailed(NetError)
+    | Written(Result[(), NetError])
+    | Opening(hpack.Fields, bool, Until, Sender[Result[Stream, Error]])
+    | Writing(u32, Bytes, Ending, Done)
+    | Consumed(u32, u64)
+    | Cancelling(u32)
+    | Deadline(u32, u64, Expiry, Done)
+    | Reprioritize(u32, absprio.Priority, Done)
+    | HandlerDone(u32)
+    | Closing(Until, Done)
 
 // ---------------------------------------------------------------------------------------
 // Calls.

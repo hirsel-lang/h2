@@ -8,11 +8,22 @@ pub type StreamState: key = Idle | Open | HalfClosedLocal | HalfClosedRemote | C
 
 pub type Refusal = BadLimit(h2.LimitField) | NoRoom(Capacity)
 
-pub type Event: key = NeedMore | Ignored | PeerSettings | SettingsAcked | Head(stream: u32,
-    end_stream: bool) | Informational(stream: u32) | Trailers(stream: u32) | Data(stream: u32,
-    lo: u64, hi: u64, end_stream: bool) | PeerReset(stream: u32, code: h2.Code) | StreamError(
-    stream: u32, code: h2.Code, why: StreamReason) | Writable(stream: u32) | Pong(Inline[u8, 8])
-    | PeerPing | GoAway(last_stream: u32, code: h2.Code) | Unprocessed(stream: u32)
+pub type Event: key =
+    NeedMore
+    | Ignored
+    | PeerSettings
+    | SettingsAcked
+    | Head(stream: u32, end_stream: bool)
+    | Informational(stream: u32)
+    | Trailers(stream: u32)
+    | Data(stream: u32, lo: u64, hi: u64, end_stream: bool)
+    | PeerReset(stream: u32, code: h2.Code)
+    | StreamError(stream: u32, code: h2.Code, why: StreamReason)
+    | Writable(stream: u32)
+    | Pong(Inline[u8, 8])
+    | PeerPing
+    | GoAway(last_stream: u32, code: h2.Code)
+    | Unprocessed(stream: u32)
     | PriorityUpdate(stream: u32, priority: absprio.Priority)
 
 pub type ConnError: key {
@@ -20,18 +31,61 @@ pub type ConnError: key {
     why: ConnReason
 }
 
-pub type ConnReason: key = BadPreface | FrameTooLarge | FrameLength(u8) | StreamZero(u8)
-    | NonZeroStream(u8) | BadPadding | ContinuationExpected | ContinuationUnexpected | IdleStream(
-    u8) | EvenStream | StreamIdRegressed | ClosedStream | Push | Hpack(hpack.HpackError)
-    | HeaderBlockTooLarge | ContinuationFlood | SettingValue(u16) | UnsolicitedAck | WindowOverflow
-    | ZeroIncrement | ReceiveWindow | GoAwayRaised | Flood | Backlog | SettingsTimeout | Local
-    | UnexpectedPriorityUpdate | RapidReset | TooManyResets | MalformedStreams | DataFrameFlood
+pub type ConnReason: key =
+    BadPreface
+    | FrameTooLarge
+    | FrameLength(u8)
+    | StreamZero(u8)
+    | NonZeroStream(u8)
+    | BadPadding
+    | ContinuationExpected
+    | ContinuationUnexpected
+    | IdleStream(u8)
+    | EvenStream
+    | StreamIdRegressed
+    | ClosedStream
+    | Push
+    | Hpack(hpack.HpackError)
+    | HeaderBlockTooLarge
+    | ContinuationFlood
+    | SettingValue(u16)
+    | UnsolicitedAck
+    | WindowOverflow
+    | ZeroIncrement
+    | ReceiveWindow
+    | GoAwayRaised
+    | Flood
+    | Backlog
+    | SettingsTimeout
+    | Local
+    | UnexpectedPriorityUpdate
+    | RapidReset
+    | TooManyResets
+    | MalformedStreams
+    | DataFrameFlood
 
-pub type StreamReason: key = Malformed(Fault) | HeaderListTooLarge | HalfClosed | Closed | Refused
-    | WindowOverflow | ZeroIncrement | ReceiveWindow | FrameLength | SelfDependency
+pub type StreamReason: key =
+    Malformed(Fault)
+    | HeaderListTooLarge
+    | HalfClosed
+    | Closed
+    | Refused
+    | WindowOverflow
+    | ZeroIncrement
+    | ReceiveWindow
+    | FrameLength
+    | SelfDependency
 
-pub type SendRefusal: key = Dead | GoingAway | StreamLimit | IdsExhausted | NotOpen(StreamState)
-    | WrongRole | Message(Fault) | HeaderListTooLarge(u64) | Phase
+pub type SendRefusal: key =
+    Dead
+    | GoingAway
+    | StreamLimit
+    | IdsExhausted
+    | NotOpen(StreamState)
+    | WrongRole
+    | Message(Fault)
+    | HeaderListTooLarge(u64)
+    | Phase
 
 /// The wire code of a connection error reason (RFC 9113 §7). Local carries the caller's.
 pub fn conn_code(r: ConnReason) -> h2.Code {
@@ -105,10 +159,17 @@ type WorkSlot: key {
 }
 
 /// The receive phase: what the next input bytes are.
-type Rx: key = RxPreface(got: u64) | RxHeader(got: u64) | RxFixed(h: frame.Header, need: u64,
-    got: u64) | RxData(stream: u32, left: u64, pad: u64, end_stream: bool) | RxBlock(left: u64,
-    pad: u64, end_headers: bool) | RxEntries(left: u64, got: u64) | RxDebug(left: u64) | RxPriority(
-    left: u64) | RxSkip(left: u64) | RxDead
+type Rx: key =
+    RxPreface(got: u64)
+    | RxHeader(got: u64)
+    | RxFixed(h: frame.Header, need: u64, got: u64)
+    | RxData(stream: u32, left: u64, pad: u64, end_stream: bool)
+    | RxBlock(left: u64, pad: u64, end_headers: bool)
+    | RxEntries(left: u64, got: u64)
+    | RxDebug(left: u64)
+    | RxPriority(left: u64)
+    | RxSkip(left: u64)
+    | RxDead
 
 type Expect: key = AnyFrame | Continuation(stream: u32, frames: u64)
 
@@ -460,8 +521,8 @@ fn insert(mut c: Connection, id: u32, st: StreamState, local: bool, prio: abspri
     let send: i64 = int.widen(c.peer.initial_window_size)
     list.push(mut c.streams, Stream(id, state: st, send_window: send, recv_window: recv,
         recv_unacked: 0, delivered: 0, recv_phase: HeadNext, send_phase: HeadNext,
-        recv_length: None, data_seen: false, send_length: None, priority: prio,
-        no_content: false, wake: false, gone: false))
+        recv_length: None, data_seen: false, send_length: None, priority: prio, no_content: false,
+        wake: false, gone: false))
     c.live += 1
     if local {
         c.local_live += 1

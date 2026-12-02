@@ -919,8 +919,13 @@ pub fn engine_goaway_sent_gives_minimal_processing() -> Result[(), String] {
 // ---------------------------------------------------------------------------------------
 // A16: A4 work-coupled stream credit (seeded adversary: open, peer RST_STREAM, server
 // StreamError via malformed/WINDOW_UPDATE overflow, release_stream in any order).
-type A4Op: key = OpenStream | PeerResetWork(u64) | ProvokeWindowOverflow(u64) | ProvokeZeroWindow(
-    u64) | ProvokeHalfClosedData(u64) | ReleaseWork(u64)
+type A4Op: key =
+    OpenStream
+    | PeerResetWork(u64)
+    | ProvokeWindowOverflow(u64)
+    | ProvokeZeroWindow(u64)
+    | ProvokeHalfClosedData(u64)
+    | ReleaseWork(u64)
 
 type A4Script {
     cap: u64,

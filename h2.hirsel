@@ -4,9 +4,22 @@
 pub type Role: key = Client | Server
 
 /// RFC 9113 §7 error codes. Unknown codes are kept, never an error (§7, last paragraph).
-pub type Code: key = NoError | Protocol | Internal | FlowControl | SettingsTimeout | StreamClosed
-    | FrameSize | RefusedStream | Cancel | Compression | Connect | EnhanceYourCalm
-    | InadequateSecurity | Http11Required | Unknown(u32)
+pub type Code: key =
+    NoError
+    | Protocol
+    | Internal
+    | FlowControl
+    | SettingsTimeout
+    | StreamClosed
+    | FrameSize
+    | RefusedStream
+    | Cancel
+    | Compression
+    | Connect
+    | EnhanceYourCalm
+    | InadequateSecurity
+    | Http11Required
+    | Unknown(u32)
 
 /// The 32-bit wire value of c: 0x0 to 0xd, and n for Unknown(n).
 pub fn code_wire(c: Code) -> u32 {
@@ -174,11 +187,27 @@ pub fn limits() -> Limits {
     Limits(tuning: tuning(), max_concurrent_streams: 100)
 }
 
-pub type LimitField: key = HeaderTableSize | MaxConcurrentStreams | InitialWindowSize
-    | ConnectionWindow | MaxFrameSize | MaxHeaderListSize | HeaderBlockMax | ContinuationMax
-    | EncoderTableMax | LocalStreamsMax | PeerClosedMemory | ReactionMax | NuisanceMax
-    | GoawayDebugMax | PendingResetMax | LocalErrorResetMax | MaxMalformedStreams
-    | DataFrameBudgetLimit | DataFrameOverheadThreshold | EmptyDataMax
+pub type LimitField: key =
+    HeaderTableSize
+    | MaxConcurrentStreams
+    | InitialWindowSize
+    | ConnectionWindow
+    | MaxFrameSize
+    | MaxHeaderListSize
+    | HeaderBlockMax
+    | ContinuationMax
+    | EncoderTableMax
+    | LocalStreamsMax
+    | PeerClosedMemory
+    | ReactionMax
+    | NuisanceMax
+    | GoawayDebugMax
+    | PendingResetMax
+    | LocalErrorResetMax
+    | MaxMalformedStreams
+    | DataFrameBudgetLimit
+    | DataFrameOverheadThreshold
+    | EmptyDataMax
 
 /// 2^31 - 1: the largest flow-control window and stream id.
 pub const WINDOW_MAX: u64 = 2147483647

@@ -287,8 +287,14 @@ fn value_at(t: Table, e: Entry) -> u64 {
 
 // ---------------------------------------------------------------------------------------
 // Decoding.
-pub type HpackError: key = Index | Integer | Huffman | Truncated | SizeUpdateTooLarge
-    | SizeUpdateMisplaced | SizeUpdateMissing
+pub type HpackError: key =
+    Index
+    | Integer
+    | Huffman
+    | Truncated
+    | SizeUpdateTooLarge
+    | SizeUpdateMisplaced
+    | SizeUpdateMissing
 
 /// Whole: every field is in out. Over(size): the decoded list's size passed list_max; out
 /// holds the fields that fit before it, and the block was still decoded to its end.

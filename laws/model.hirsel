@@ -8,11 +8,27 @@ type St: key = Idle | Open | HalfLocal | HalfRemote | Closed
 /// The remembered stream: closed by a signal the peer has seen, or reset by us.
 type Mem: key = Seen(u64) | Ours(u64)
 
-type Obs: key = Quiet | Head | Trailers | Delivered | Reset | Ignored | StreamErr(u32) | ConnErr(
-    u32) | Sent | Refused
+type Obs: key =
+    Quiet
+    | Head
+    | Trailers
+    | Delivered
+    | Reset
+    | Ignored
+    | StreamErr(u32)
+    | ConnErr(u32)
+    | Sent
+    | Refused
 
-type Act: key = Start | PeerHeaders(u64, bool) | PeerData(u64, bool) | PeerRst(u64) | PeerUpdate(
-    u64) | PeerPriority(u64) | Respond(u64) | LocalReset(u64)
+type Act: key =
+    Start
+    | PeerHeaders(u64, bool)
+    | PeerData(u64, bool)
+    | PeerRst(u64)
+    | PeerUpdate(u64)
+    | PeerPriority(u64)
+    | Respond(u64)
+    | LocalReset(u64)
 
 type Ref: key {
     st: Inline[St, 2],
