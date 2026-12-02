@@ -472,6 +472,8 @@ type Machine {
     role: h2.Role,
     o: Options,
     c: engine.Connection,
+    pool: engine.StreamPool,
+    scratch: engine.Scratch,
     out: Bytes,
     flight: bool,
     secured: bool,
@@ -614,7 +616,7 @@ fn drop_live(mut m: Machine, i: u64, error: Error) {
     }
     let n = held_bytes + unread
     if n > 0 {
-        engine.consumed(mut m.c, id, n, mut m.out)
+        engine.consumed(mut m.c, mut m.pool, id, n)
     }
 }
 
@@ -647,7 +649,7 @@ fn cancel_handler(take worker: Task[()]) -> bool waits {
 /// then releases its A4 stream credit. A client can still read queued pieces first.
 fn end_live(mut m: Machine, i: u64, error: Error) waits {
     let id = m.streams[i].id
-    engine.unschedule_stream(mut m.c, id)
+    engine.unschedule_stream(mut m.c, mut m.pool, id)
     if m.role == Server {
         let handler = take_handler(mut m, id)
         if let Some(take worker) = take handler {
@@ -658,7 +660,7 @@ fn end_live(mut m: Machine, i: u64, error: Error) waits {
         } else {
             drop_live(mut m, i, error)
         }
-        let _ = engine.release_stream(mut m.c, id)
+        let _ = engine.release_stream(mut m.c, mut m.pool, id)
         return
     }
     let _ = deliver(mut m, i, Gone(error))
@@ -672,14 +674,14 @@ fn end_live(mut m: Machine, i: u64, error: Error) waits {
 /// response is followed by NO_ERROR if the request side is still open (RFC 9113 §8.1).
 fn abandon(mut m: Machine, i: u64) waits {
     let id = m.streams[i].id
-    let state = engine.state(m.c, id)
+    let state = engine.state(m.c, m.pool, id)
     if state != Closed {
         let code: h2.Code = if m.role == Server && state == HalfClosedLocal {
             NoError
         } else {
             Cancel
         }
-        let _ = engine.reset(mut m.c, id, code, mut m.out)
+        let _ = engine.reset(mut m.c, mut m.pool, id, code, mut m.out)
     }
     if m.role == Server {
         end_live(mut m, i, Closed)
@@ -695,7 +697,8 @@ fn retired(m: Machine, i: u64) -> bool {
         Some(_) => false,
         None => true,
     }
-    s.ended && quiet && deque.len(s.held) == 0 && s.unread == 0 && engine.state(m.c, s.id) == Closed
+    s.ended && quiet && deque.len(s.held) == 0 && s.unread == 0 && engine.state(m.c, m.pool,
+        s.id) == Closed
 }
 
 fn sweep(mut m: Machine) {
@@ -723,8 +726,7 @@ fn on_event[S: shareable + send](mut m: Machine, serving: Option[Serving[S]], ev
     chunk: Bytes) -> Result[(), Error] waits {
     match ev {
         Head(stream, end_stream) => {
-            let head: hpack.Fields = clone(engine.fields(m.c))
-            engine.release_fields(mut m.c)
+            let head: hpack.Fields = clone(engine.scratch_fields(m.scratch))
             if let Some(i) = find(m, stream) {
                 if !deliver(mut m, i, Got(Head(take head, end_stream))) {
                     abandon(mut m, i)
@@ -737,10 +739,9 @@ fn on_event[S: shareable + send](mut m: Machine, serving: Option[Serving[S]], ev
                 accept_stream(mut m, run, stream, take head, end_stream)
             }
         },
-        Informational(..) => engine.release_fields(mut m.c),
+        Informational(..) => {},
         Trailers(stream) => {
-            let tail: hpack.Fields = clone(engine.fields(m.c))
-            engine.release_fields(mut m.c)
+            let tail: hpack.Fields = clone(engine.scratch_fields(m.scratch))
             if let Some(i) = find(m, stream) {
                 if !deliver(mut m, i, Got(Tail(take tail))) {
                     abandon(mut m, i)
@@ -752,7 +753,7 @@ fn on_event[S: shareable + send](mut m: Machine, serving: Option[Serving[S]], ev
         Data(stream, lo, hi, end_stream) => {
             let Some(i) = find(m, stream) else {
                 if hi > lo {
-                    engine.consumed(mut m.c, stream, hi - lo, mut m.out)
+                    engine.consumed(mut m.c, mut m.pool, stream, hi - lo)
                 }
                 return Ok(())
             }
@@ -760,7 +761,7 @@ fn on_event[S: shareable + send](mut m: Machine, serving: Option[Serving[S]], ev
             list.append(mut data, list.slice(chunk, lo, hi))
             if !deliver(mut m, i, Got(Body(take data, end_stream))) {
                 if hi > lo {
-                    engine.consumed(mut m.c, stream, hi - lo, mut m.out)
+                    engine.consumed(mut m.c, mut m.pool, stream, hi - lo)
                 }
                 abandon(mut m, i)
             } else if end_stream {
@@ -798,12 +799,12 @@ fn on_event[S: shareable + send](mut m: Machine, serving: Option[Serving[S]], ev
         Writable(stream) => if stream == 0 {
             for k in 0u64 .. list.len(m.streams) {
                 if let Some(_) = m.streams[k].sending {
-                    engine.schedule_stream(mut m.c, m.streams[k].id)
+                    engine.schedule_stream(mut m.c, mut m.pool, m.streams[k].id)
                 }
             }
         } else if let Some(i) = find(m, stream) {
             if let Some(_) = m.streams[i].sending {
-                engine.schedule_stream(mut m.c, stream)
+                engine.schedule_stream(mut m.c, mut m.pool, stream)
             }
         },
         PriorityUpdate(..) => {},
@@ -867,8 +868,8 @@ fn run_handler[S: shareable + send](take job: HandlerJob[S]) waits {
 fn accept_stream[S: shareable + send](mut m: Machine, serving: Serving[S], id: u32,
     take head: hpack.Fields, end_stream: bool) {
     if list.len(m.handlers) >= m.handler_slots {
-        let _ = engine.reset(mut m.c, id, RefusedStream, mut m.out)
-        let _ = engine.release_stream(mut m.c, id)
+        let _ = engine.reset(mut m.c, mut m.pool, id, RefusedStream, mut m.out)
+        let _ = engine.release_stream(mut m.c, mut m.pool, id)
         return
     }
     let until = if m.o.handler_timeout_ns == 0 {
@@ -876,7 +877,7 @@ fn accept_stream[S: shareable + send](mut m: Machine, serving: Serving[S], id: u
     } else {
         At(m.clock, int.saturating_add(now(m), m.o.handler_timeout_ns))
     }
-    let prio = engine.stream_priority(m.c, id)
+    let prio = engine.stream_priority(m.c, m.pool, id)
     let (take live, take s) = make_live(m, id, prio, until)
     list.push(mut m.streams, take live)
     let i = list.len(m.streams) - 1
@@ -887,8 +888,8 @@ fn accept_stream[S: shareable + send](mut m: Machine, serving: Serving[S], id: u
     match task.try_spawn(m.tasks, bytes m.o.handler_bytes, take job, run_handler) {
         Ok(take t) => list.push(mut m.handlers, (id, take t)),
         Error(_) => {
-            let _ = engine.reset(mut m.c, id, RefusedStream, mut m.out)
-            let _ = engine.release_stream(mut m.c, id)
+            let _ = engine.reset(mut m.c, mut m.pool, id, RefusedStream, mut m.out)
+            let _ = engine.release_stream(mut m.c, mut m.pool, id)
             if let Some(j) = find(m, id) {
                 drop_live(mut m, j, Closed)
             }
@@ -901,7 +902,7 @@ fn feed[S: shareable + send](mut m: Machine, serving: Option[Serving[S]], chunk:
     (), Error] waits {
     let mut at: u64 = 0
     loop {
-        match engine.receive(mut m.c, chunk, mut at, mut m.out) {
+        match engine.receive(mut m.c, mut m.pool, chunk, mut at, mut m.scratch, mut m.out) {
             Ok(NeedMore) => return Ok(()),
             Ok(ev) => on_event(mut m, serving, ev, chunk)?,
             Error(e) => return Error(Protocol(e)),
@@ -923,21 +924,23 @@ fn room(m: Machine) -> u64 {
 /// high/low split): non-incremental streams finish lowest-id first; incremental streams
 /// interleave by one frame quantum at a time.
 fn pump(mut m: Machine) {
+    let available = room(m)
+    let _ = engine.write_credit(mut m.c, mut m.pool, available, mut m.out)
     loop {
-        let Some(id) = engine.next_scheduled(mut m.c) else {
+        let Some(id) = engine.next_scheduled(mut m.c, mut m.pool) else {
             break
         }
         let Some(i) = find(m, id) else {
-            engine.unschedule_stream(mut m.c, id)
+            engine.unschedule_stream(mut m.c, mut m.pool, id)
             continue
         }
         let Some(take w) = replace(mut m.streams[i].sending, None) else {
-            engine.unschedule_stream(mut m.c, id)
+            engine.unschedule_stream(mut m.c, mut m.pool, id)
             continue
         }
         let Sending(body: take body, at, ending: take ending, done: take done) = take w
         if let SendHead(head, ends) = ending {
-            engine.unschedule_stream(mut m.c, id)
+            engine.unschedule_stream(mut m.c, mut m.pool, id)
             send_head(mut m, id, head, ends, done)
             continue
         }
@@ -954,19 +957,20 @@ fn pump(mut m: Machine) {
                     done: take done))
                 break
             }
-            if pos < end && engine.send_room(m.c, id) == 0 {
+            if pos < end && engine.send_room(m.c, m.pool, id) == 0 {
                 m.streams[i].sending = Some(Sending(body: take body, at: pos, ending: take ending,
                     done: take done))
-                engine.unschedule_stream(mut m.c, id)
+                engine.unschedule_stream(mut m.c, mut m.pool, id)
                 continue
             }
             let max_frame: u64 = int.widen(engine.peer_settings(m.c).max_frame_size)
-            let budget = if engine.stream_priority(m.c, id).incremental {
+            let budget = if engine.stream_priority(m.c, m.pool, id).incremental {
                 std.order.min(avail, max_frame + frame.HEADER_LEN)
             } else {
                 avail
             }
-            match engine.send_data(mut m.c, id, body, pos, end, data_ends, budget, mut m.out) {
+            match engine.send_data(mut m.c, mut m.pool, id, body, pos, end, data_ends, budget,
+                mut m.out) {
                 Ok(n) => {
                     pos += n
                     if n > 0 || (data_ends && local_ended(m, id)) {
@@ -976,8 +980,8 @@ fn pump(mut m: Machine) {
                     if !complete {
                         m.streams[i].sending = Some(Sending(body: take body, at: pos,
                             ending: take ending, done: take done))
-                        if engine.send_room(m.c, id) == 0 {
-                            engine.unschedule_stream(mut m.c, id)
+                        if engine.send_room(m.c, m.pool, id) == 0 {
+                            engine.unschedule_stream(mut m.c, mut m.pool, id)
                         } else if n == 0 {
                             break
                         }
@@ -985,13 +989,13 @@ fn pump(mut m: Machine) {
                     }
                 },
                 Error(e) => {
-                    engine.unschedule_stream(mut m.c, id)
+                    engine.unschedule_stream(mut m.c, mut m.pool, id)
                     reply(done, Error(Refused(e)))
                     continue
                 },
             }
         }
-        engine.unschedule_stream(mut m.c, id)
+        engine.unschedule_stream(mut m.c, mut m.pool, id)
         match take ending {
             SendTrailers(take t) => send_head(mut m, id, t, true, done),
             _ => reply(done, Ok(())),
@@ -1000,7 +1004,7 @@ fn pump(mut m: Machine) {
 }
 
 fn send_head(mut m: Machine, id: u32, fields: hpack.Fields, ends: bool, done: Done) {
-    match engine.send_headers(mut m.c, id, fields, ends, mut m.out) {
+    match engine.send_headers(mut m.c, mut m.pool, id, fields, ends, mut m.scratch, mut m.out) {
         Ok(()) => {
             m.peer_ping_strikes = 0
             reply(done, Ok(()))
@@ -1011,7 +1015,7 @@ fn send_head(mut m: Machine, id: u32, fields: hpack.Fields, ends: bool, done: Do
 
 /// Our side of id is over.
 fn local_ended(m: Machine, id: u32) -> bool {
-    let s = engine.state(m.c, id)
+    let s = engine.state(m.c, m.pool, id)
     s == HalfClosedLocal || s == Closed
 }
 
@@ -1079,9 +1083,9 @@ fn on_command[S: shareable + send](mut m: Machine, serving: Option[Serving[S]],
                 reply(ack, Error(Closed))
                 return Ok(Go)
             }
-            match engine.open(mut m.c, head, end_stream, mut m.out) {
+            match engine.open(mut m.c, mut m.pool, head, end_stream, mut m.scratch, mut m.out) {
                 Ok(id) => {
-                    let prio = engine.stream_priority(m.c, id)
+                    let prio = engine.stream_priority(m.c, m.pool, id)
                     let (take live, take s) = make_live(m, id, prio, until)
                     list.push(mut m.streams, take live)
                     reply(ack, Ok(take s))
@@ -1091,7 +1095,7 @@ fn on_command[S: shareable + send](mut m: Machine, serving: Option[Serving[S]],
         },
         Writing(id, take body, take ending, take ack) => {
             let Some(i) = find(m, id) else {
-                reply(ack, Error(Refused(NotOpen(engine.state(m.c, id)))))
+                reply(ack, Error(Refused(NotOpen(engine.state(m.c, m.pool, id)))))
                 return Ok(Go)
             }
             if let Some(_) = m.streams[i].sending {
@@ -1100,12 +1104,12 @@ fn on_command[S: shareable + send](mut m: Machine, serving: Option[Serving[S]],
             }
             m.streams[i].sending = Some(Sending(body: take body, at: 0, ending: take ending,
                 done: take ack))
-            engine.schedule_stream(mut m.c, id)
+            engine.schedule_stream(mut m.c, mut m.pool, id)
         },
         Consumed(id, n) => {
             if let Some(i) = find(m, id) {
                 if n > 0 {
-                    engine.consumed(mut m.c, id, n, mut m.out)
+                    engine.consumed(mut m.c, mut m.pool, id, n)
                     m.streams[i].unread -= n
                 }
                 flush_held(mut m, i)
@@ -1117,9 +1121,9 @@ fn on_command[S: shareable + send](mut m: Machine, serving: Option[Serving[S]],
         Deadline(id, at, take expiry, take ack) => reply(ack, install_deadline(mut m, id, at,
             take expiry)),
         Reprioritize(id, prio, take ack) => {
-            engine.set_priority(mut m.c, id, prio)
+            engine.set_priority(mut m.c, mut m.pool, id, prio)
             if m.role == Client {
-                match engine.send_priority_update(mut m.c, id, prio, mut m.out) {
+                match engine.send_priority_update(mut m.c, mut m.pool, id, prio, mut m.out) {
                     Ok(()) => reply(ack, Ok(())),
                     Error(e) => reply(ack, Error(Refused(e))),
                 }
@@ -1133,7 +1137,7 @@ fn on_command[S: shareable + send](mut m: Machine, serving: Option[Serving[S]],
                     terminate(mut m, i, true)
                 }
             }
-            let _ = engine.release_stream(mut m.c, id)
+            let _ = engine.release_stream(mut m.c, mut m.pool, id)
         },
         Closing(until, take ack) => {
             let d = deadline_of(until)
@@ -1167,7 +1171,7 @@ fn install_deadline(mut m: Machine, id: u32, at: u64, take expiry: Expiry) -> Re
     let Some(i) = find(m, id) else {
         return Error(Closed)
     }
-    if engine.state(m.c, id) == Closed {
+    if engine.state(m.c, m.pool, id) == Closed {
         return Error(Closed)
     }
     check_expiry(m.c, m.role, expiry)?
@@ -1233,12 +1237,12 @@ fn on_time(mut m: Machine) -> Result[(), Error] waits {
 fn expire_streams(mut m: Machine, t: u64) waits {
     let mut i: u64 = 0
     while i < list.len(m.streams) {
-        if t >= m.streams[i].until && engine.state(m.c, m.streams[i].id) != Closed {
+        if t >= m.streams[i].until && engine.state(m.c, m.pool, m.streams[i].id) != Closed {
             if m.role == Server {
                 terminate(mut m, i, false)
                 continue
             }
-            let _ = engine.reset(mut m.c, m.streams[i].id, Cancel, mut m.out)
+            let _ = engine.reset(mut m.c, mut m.pool, m.streams[i].id, Cancel, mut m.out)
             end_live(mut m, i, Timeout)
         }
         i += 1
@@ -1251,13 +1255,14 @@ fn expire_streams(mut m: Machine, t: u64) waits {
 /// handler is cancelled and joined, and its queued output is dropped.
 fn terminate(mut m: Machine, i: u64, handler_failed: bool) waits {
     let id = m.streams[i].id
-    if engine.state(m.c, id) != Closed {
+    if engine.state(m.c, m.pool, id) != Closed {
         if handler_failed {
-            send_expiry(mut m.c, id, m.o.on_handler_failure, mut m.out)
+            send_expiry(mut m.c, mut m.pool, mut m.scratch, id, m.o.on_handler_failure, mut m.out)
         } else if let Some(expiry) = m.streams[i].expiry {
-            send_expiry(mut m.c, id, expiry, mut m.out)
+            send_expiry(mut m.c, mut m.pool, mut m.scratch, id, expiry, mut m.out)
         } else {
-            send_expiry(mut m.c, id, m.o.handler_timeout_expiry, mut m.out)
+            send_expiry(mut m.c, mut m.pool, mut m.scratch, id, m.o.handler_timeout_expiry,
+                mut m.out)
         }
     }
     let error: Error = if handler_failed {
@@ -1268,26 +1273,27 @@ fn terminate(mut m: Machine, i: u64, handler_failed: bool) waits {
     end_live(mut m, i, error)
 }
 
-fn send_expiry(mut c: engine.Connection, id: u32, expiry: Expiry, mut out: Bytes) {
+fn send_expiry(mut c: engine.Connection, mut pool: engine.StreamPool, mut scratch: engine.Scratch,
+    id: u32, expiry: Expiry, mut out: Bytes) {
     let code: h2.Code = match expiry {
         Reset(code) => code,
         Trailers(headers) => {
-            if engine.state(c, id) != HalfClosedLocal {
-                if let Error(_) = engine.send_terminal_headers(mut c, id, headers.trailers_only,
-                    headers.trailers, mut out) {
+            if engine.state(c, pool, id) != HalfClosedLocal {
+                if let Error(_) = engine.send_terminal_headers(mut c, mut pool, id,
+                    headers.trailers_only, headers.trailers, mut scratch, mut out) {
                     // The peer's header limit or an unfinished Content-Length can rule out
                     // terminal HEADERS. Never emit an invalid response in that case.
-                    let _ = engine.reset(mut c, id, Internal, mut out)
+                    let _ = engine.reset(mut c, mut pool, id, Internal, mut out)
                     return
                 }
             }
-            if engine.state(c, id) == Closed {
+            if engine.state(c, pool, id) == Closed {
                 return
             }
             NoError
         },
     }
-    let _ = engine.reset(mut c, id, code, mut out)
+    let _ = engine.reset(mut c, mut pool, id, code, mut out)
 }
 
 /// Streams whose Stream value was dropped. A handler still registered for one is joined
@@ -1327,7 +1333,7 @@ fn next_wake(m: Machine) -> u64 {
         w = m.drain_at
     }
     for s in m.streams {
-        if s.until < w && engine.state(m.c, s.id) != Closed {
+        if s.until < w && engine.state(m.c, m.pool, s.id) != Closed {
             w = s.until
         }
     }
@@ -1462,7 +1468,7 @@ fn wind_down(mut m: Machine, take link: Link, inbox: Receiver[Inbox], error: Err
         if m.role == Server {
             end_live(mut m, last, error)
         } else {
-            if !m.streams[last].ended || engine.state(m.c, m.streams[last].id) != Closed {
+            if !m.streams[last].ended || engine.state(m.c, m.pool, m.streams[last].id) != Closed {
                 end_live(mut m, last, error)
             }
             let _ = list.pop(mut m.streams)
@@ -1511,14 +1517,23 @@ type Start[S: shareable + send]: send {
     ready: Option[Done]
 }
 
+fn prepare_engine(role: h2.Role, limits: h2.Limits) -> Result[(engine.Connection, engine.StreamPool,
+    engine.Scratch), engine.Refusal] {
+    let pool = engine.connection_pool(limits)?
+    let c = engine.new(role, limits, pool)?
+    let scratch = engine.scratch(limits)?
+    Ok((take c, take pool, take scratch))
+}
+
 fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
     let Start(role, limits, o: take o, secured, tasks, clock, read: take r, write: take w,
         serving: take serving, stop: take stop, tx: take tx, inbox: take inbox, ready: take ready) =
         take start
     // The engine is built here so that this task, which owns it, funds its reservation.
     let handler_slots = limits.max_concurrent_streams
-    let engine_state = match engine.new(role, limits) {
-        Ok(take c) => take c,
+    let setup = prepare_engine(role, limits)
+    let (take engine_state, take pool, take scratch) = match take setup {
+        Ok(take prepared) => take prepared,
         Error(refusal) => {
             let e = match refusal {
                 NoRoom(capacity) => NoRoom(capacity),
@@ -1556,11 +1571,12 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
         None => None,
     }
     let t = host.mono_ns(clock)
-    let mut m = Machine(role, o: take o, c: take engine_state, out: list.new(), flight: false,
-        secured, streams: list.new(), handlers: list.new(), handler_slots, tasks, clock,
-        tx: take tx, spare: take spare, read_buf: None, read_cap: 0, tick_at: int.saturating_add(t,
-        TICK_NS), settings_at: int.saturating_add(t, SETTINGS_TIMEOUT_NS), ping_at: NEVER,
-        drain_at: NEVER, ping_out: None, last_peer_ping: None, peer_ping_strikes: 0, closing: None,
+    let mut m = Machine(role, o: take o, c: take engine_state, pool: take pool,
+        scratch: take scratch, out: list.new(), flight: false, secured, streams: list.new(),
+        handlers: list.new(), handler_slots, tasks, clock, tx: take tx, spare: take spare,
+        read_buf: None, read_cap: 0, tick_at: int.saturating_add(t, TICK_NS),
+        settings_at: int.saturating_add(t, SETTINGS_TIMEOUT_NS), ping_at: NEVER, drain_at: NEVER,
+        ping_out: None, last_peer_ping: None, peer_ping_strikes: 0, closing: None,
         peer_goaway: None)
     engine.start(mut m.c, mut m.out)
     if let Some(take ack) = take ready {
@@ -1572,6 +1588,7 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
         Error(e) => e,
     }
     wind_down(mut m, take link, inbox, error)
+    engine.discard_streams(mut m.c, mut m.pool)
     if let Some(take st) = take stopper {
         let mut child = take st
         task.cancel(mut child)
@@ -1599,7 +1616,9 @@ fn connection_charge(o: Options) -> Option[u64] {
 fn funds_handlers(limits: h2.Limits, budget: u64, per_handler: u64) -> bool {
     let count = limits.max_concurrent_streams
     let engine_bytes = engine.reservation(limits) + engine.active_reservation(limits) +
-        engine.scratch_reservation(limits)
+        engine.scratch_reservation(limits) + option.unwrap(engine.pool_reservation(
+        limits.max_concurrent_streams + limits.tuning.local_streams_max,
+        limits.max_concurrent_streams))
     let streams = option.unwrap(charge.seq(bytes[Live], count))
     let handlers = option.unwrap(charge.seq(bytes[(u32, Task[()])], count))
     let own_bytes = engine_bytes + streams + handlers

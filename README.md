@@ -31,20 +31,32 @@ A handler is a plain function and captures nothing. Everything it needs (a clock
 clients, its service table) comes in `state`, as with `std.http.serve`. The server holds one
 `state` and every handler on every connection is called with a view of it.
 
-`engine.new(role, limits)` reserves only the idle connection footprint (`engine.reservation(limits)`):
-stream records are allocated on HEADERS and released at close, HPACK dynamic tables are allocated on
-first use, and header-block scratch buffers are either released after each block or borrowed from a
-per-worker `engine.Scratch`. Floods and abuse end in `ENHANCE_YOUR_CALM` under caller-configurable
-`Tuning` budgets (`pending_reset_max`, `local_error_reset_max`, `max_malformed_streams`,
+`engine.new(role, limits, pool)` reserves the idle connection heap reported by
+`engine.reservation(limits)`. A worker can share an `engine.StreamPool` and an `engine.Scratch`
+across connections. Size the pool with `engine.pool_reservation` and the scratch with
+`engine.scratch_reservation`. Use scratch sized for the largest header limits the worker serves.
+Each pool slot funds wire state and its RFC 9218 scheduler node, or one outstanding handler.
+The wire slot returns when the stream closes. The handler slot returns on `engine.release_stream`,
+including after a reset. Pool exhaustion refuses peer streams with `REFUSED_STREAM` and local
+opens with `StreamLimit`. Call `engine.discard_streams` when retiring a connection from its pool.
+
+Pass the same scratch to `receive`, `open`, `send_headers` and `send_terminal_headers`. Read the
+fields of a HEADERS event through `engine.scratch_fields` before the next receive. Complete
+header blocks can decode directly from the input. The connection funds any partial block and
+its dynamic HPACK tables. When the peer acknowledges a smaller table size, the decoder
+releases the old backing immediately and still requires the HPACK size update on the wire.
+
+The receive engine returns one event at a time and describes DATA as a range of the input.
+Release consumed DATA with `engine.consumed`, then use `engine.write_credit` during a control
+output turn to encode due WINDOW_UPDATE frames within the available output budget. HEADERS,
+including final responses on already admitted streams, can be sent with zero DATA window.
+Engine output is staged on the caller's buffer. The transport owner reports actual writes
+using its transport's completion boundary.
+
+Protocol floods and abuse end in `ENHANCE_YOUR_CALM` under caller-configurable `Tuning` budgets
+(`pending_reset_max`, `local_error_reset_max`, `max_malformed_streams`,
 `data_frame_budget`, `data_frame_overhead_threshold`, `empty_data_max`, `nuisance_max`,
-`reaction_max`, `continuation_max`). Server streams hold concurrency credit until the caller releases
-the completed handler with `engine.release_stream`. The engine has one function per input (`receive`,
-`receive_with`, `open`, `open_with`, `send_headers`, `send_headers_with`, `check_terminal_headers`,
-`send_terminal_headers`, `send_terminal_headers_with`, `send_data`, `consumed`, `reset`,
-`release_stream`, `ping`, `goaway`, `begin_goaway`, `finish_goaway`, `set_priority`,
-`send_priority_update`, `schedule_stream`, `unschedule_stream`, `next_scheduled`, `drained`, `tick`).
-Each one appends wire bytes to a caller-owned `out`. `receive` returns one `Event`, and DATA
-comes back as a range of the caller's input, never copied.
+`reaction_max`, `continuation_max`).
 
 Not included, by design: h2c upgrade, server push, the RFC 7540 priority tree, extended CONNECT,
 padding on send, and integration with `std.http`'s router or `std.http_client`.

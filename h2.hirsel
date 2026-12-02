@@ -161,9 +161,8 @@ pub type Tuning: key {
     empty_data_max: u64
 }
 
-/// Everything an engine advertises and everything it will ever hold. engine.new reserves
-/// idle storage from these settings; active per-stream and header-block buffers are bounded
-/// by these caps and released when idle.
+/// Wire limits and per-connection storage bounds. The caller budgets shared worker storage
+/// separately.
 pub type Limits: key {
     tuning: Tuning,
     /// Advertised SETTINGS_MAX_CONCURRENT_STREAMS: peer-initiated streams.

@@ -12,6 +12,8 @@ fn body() -> Bytes {
 pub type Twin {
     enc: hpack.Encoder,
     c: engine.Connection,
+    pool: engine.StreamPool,
+    scratch: engine.Scratch,
     out: Bytes,
     sent: Bytes,
     trace: String,
@@ -26,12 +28,14 @@ pub type Twin {
 }
 
 pub fn twin() -> Twin {
-    let mut c = result.unwrap(engine.new(Server, h2.limits()))
+    let pool = result.unwrap(engine.connection_pool(h2.limits()))
+    let scratch = result.unwrap(engine.scratch(h2.limits()))
+    let mut c = result.unwrap(engine.new(Server, h2.limits(), pool))
     let mut out: Bytes = list.new()
     engine.start(mut c, mut out)
-    Twin(enc: hpack.encoder(4096), c: take c, out: take out, sent: list.new(), trace: string.from(
-        ""), cursor: 0, dead: false, status: text_fields(b":status: 200\n"), bodies: list.new(),
-        run: false, run_stream: 0, run_len: 0, run_hash: 0)
+    Twin(enc: hpack.encoder(4096), c: take c, pool: take pool, scratch: take scratch, out: take out,
+        sent: list.new(), trace: string.from(""), cursor: 0, dead: false, status: text_fields(
+        b":status: 200\n"), bodies: list.new(), run: false, run_stream: 0, run_len: 0, run_hash: 0)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -43,7 +47,7 @@ pub fn feed(mut t: Twin, b: Bytes) {
     }
     let mut at: u64 = 0
     loop {
-        match engine.receive(mut t.c, b, mut at, mut t.out) {
+        match engine.receive(mut t.c, mut t.pool, b, mut at, mut t.scratch, mut t.out) {
             Ok(NeedMore) => return,
             Ok(ev) => on_event(mut t, b, ev),
             Error(e) => {
@@ -87,7 +91,8 @@ fn flush_run(mut t: Twin) {
     string.push(mut t.trace, " ")
     string.push_u64(mut t.trace, t.run_hash)
     string.push(mut t.trace, "\n")
-    engine.consumed(mut t.c, t.run_stream, t.run_len, mut t.out)
+    engine.consumed(mut t.c, mut t.pool, t.run_stream, t.run_len)
+    let _ = engine.write_credit(mut t.c, mut t.pool, 1 << 20, mut t.out)
 }
 
 fn line(mut t: Twin, what: String, n: u64) {
@@ -119,7 +124,7 @@ fn on_event(mut t: Twin, b: Bytes, ev: engine.Event) {
             }
         },
         Head(stream, end_stream) => {
-            let size = hpack.size(engine.fields(t.c))
+            let size = hpack.size(engine.scratch_fields(t.scratch))
             line(mut t, "head", int.widen(stream))
             line(mut t, "head-size", size)
             if end_stream {
@@ -154,7 +159,8 @@ fn on_event(mut t: Twin, b: Bytes, ev: engine.Event) {
 
 /// The handler: a 200 head, then the body as far as the send windows allow.
 fn respond(mut t: Twin, stream: u32) {
-    match engine.send_headers(mut t.c, stream, t.status, false, mut t.out) {
+    match engine.send_headers(mut t.c, mut t.pool, stream, t.status, false, mut t.scratch,
+        mut t.out) {
         Ok(()) => {
             list.push(mut t.bodies, (stream, 0))
             pump_all(mut t, stream)
@@ -172,7 +178,8 @@ fn pump_all(mut t: Twin, stream: u32) {
             i += 1
             continue
         }
-        match engine.send_data(mut t.c, s, body(), done, BODY_LEN, true, 1048576, mut t.out) {
+        match engine.send_data(mut t.c, mut t.pool, s, body(), done, BODY_LEN, true, 1048576,
+            mut t.out) {
             Ok(n) => {
                 if done + n == BODY_LEN {
                     list.remove(mut t.bodies, i)

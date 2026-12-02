@@ -406,13 +406,23 @@ type Node: key {
     next: u32
 }
 
-/// RFC 9218 DATA scheduler. Holds 0 heap bytes when empty and shrinks back to empty when
-/// the last active stream is deactivated.
+/// Node backing shared by schedulers. Indices are assigned by the stream pool.
+pub opaque type Nodes: send {
+    rows: List[Node]
+}
+
+pub fn nodes(capacity: u64) -> Result[Nodes, Capacity] {
+    let mut rows: List[Node] = list.new()
+    list.try_reserve(mut rows, capacity)?
+    list.fill(mut rows, capacity, Node(id: 0, urgency: 0, incremental: false, prev: NONE,
+        next: NONE))
+    Ok(Nodes(rows: take rows))
+}
+
+/// RFC 9218 DATA scheduler. Only bucket heads and tails live on the connection.
 pub opaque type Scheduler: send {
     buckets: Inline[Bucket, 16],
-    smallest_urgency: u8,
-    count: u64,
-    nodes: List[Node]
+    smallest_urgency: u8
 }
 
 fn empty_buckets() -> Inline[Bucket, 16] {
@@ -430,9 +440,9 @@ fn bucket_index(urgency: u8, incremental: bool) -> u64 {
     }
 }
 
-/// An empty scheduler (0 heap bytes).
+/// An empty scheduler.
 pub fn scheduler() -> Scheduler {
-    Scheduler(buckets: empty_buckets(), smallest_urgency: 8, count: 0, nodes: list.new())
+    Scheduler(buckets: empty_buckets(), smallest_urgency: 8)
 }
 
 /// The logical heap charge of holding capacity active streams simultaneously.
@@ -440,50 +450,33 @@ pub fn scheduler_charge(capacity: u64) -> u64 {
     option.unwrap(charge.seq(bytes[Node], capacity))
 }
 
-pub fn is_empty(s: Scheduler) -> bool {
-    s.count == 0
-}
-
-pub fn len(s: Scheduler) -> u64 {
-    s.count
-}
-
-fn find_node(s: Scheduler, id: u64) -> Option[u64] {
-    for i in 0u64 .. list.len(s.nodes) {
-        if s.nodes[i].id == id {
-            return Some(i)
-        }
-    }
-    None
-}
-
-fn link_node(mut s: Scheduler, idx: u64) {
-    let node = s.nodes[idx]
+fn link_node(mut s: Scheduler, mut n: Nodes, idx: u64) {
+    let node = n.rows[idx]
     let bi = bucket_index(node.urgency, node.incremental)
     let id32: u32 = int.narrow(idx)
     if !node.incremental {
         // Non-incremental (high): keep ascending stream id order.
         let mut cur = s.buckets[bi].tail
-        while cur != NONE && s.nodes[int.widen(cur)].id > node.id {
-            cur = s.nodes[int.widen(cur)].prev
+        while cur != NONE && n.rows[int.widen(cur)].id > node.id {
+            cur = n.rows[int.widen(cur)].prev
         }
         if cur == NONE {
             let old_head = s.buckets[bi].head
-            s.nodes[idx].prev = NONE
-            s.nodes[idx].next = old_head
+            n.rows[idx].prev = NONE
+            n.rows[idx].next = old_head
             if old_head != NONE {
-                s.nodes[int.widen(old_head)].prev = id32
+                n.rows[int.widen(old_head)].prev = id32
             } else {
                 s.buckets[bi].tail = id32
             }
             s.buckets[bi].head = id32
         } else {
-            let after = s.nodes[int.widen(cur)].next
-            s.nodes[idx].prev = cur
-            s.nodes[idx].next = after
-            s.nodes[int.widen(cur)].next = id32
+            let after = n.rows[int.widen(cur)].next
+            n.rows[idx].prev = cur
+            n.rows[idx].next = after
+            n.rows[int.widen(cur)].next = id32
             if after != NONE {
-                s.nodes[int.widen(after)].prev = id32
+                n.rows[int.widen(after)].prev = id32
             } else {
                 s.buckets[bi].tail = id32
             }
@@ -491,10 +484,10 @@ fn link_node(mut s: Scheduler, idx: u64) {
     } else {
         // Incremental (low): FIFO tail append for round-robin interleaving.
         let old_tail = s.buckets[bi].tail
-        s.nodes[idx].prev = old_tail
-        s.nodes[idx].next = NONE
+        n.rows[idx].prev = old_tail
+        n.rows[idx].next = NONE
         if old_tail != NONE {
-            s.nodes[int.widen(old_tail)].next = id32
+            n.rows[int.widen(old_tail)].next = id32
         } else {
             s.buckets[bi].head = id32
         }
@@ -520,117 +513,74 @@ fn update_smallest(mut s: Scheduler, changed: u8) {
     s.smallest_urgency = 8
 }
 
-fn unlink_node(mut s: Scheduler, idx: u64) {
-    let node = s.nodes[idx]
+fn unlink_node(mut s: Scheduler, mut n: Nodes, idx: u64) {
+    let node = n.rows[idx]
     let bi = bucket_index(node.urgency, node.incremental)
     if node.prev != NONE {
-        s.nodes[int.widen(node.prev)].next = node.next
+        n.rows[int.widen(node.prev)].next = node.next
     } else {
         s.buckets[bi].head = node.next
     }
     if node.next != NONE {
-        s.nodes[int.widen(node.next)].prev = node.prev
+        n.rows[int.widen(node.next)].prev = node.prev
     } else {
         s.buckets[bi].tail = node.prev
     }
-    s.nodes[idx].prev = NONE
-    s.nodes[idx].next = NONE
+    n.rows[idx].prev = NONE
+    n.rows[idx].next = NONE
     update_smallest(mut s, node.urgency)
 }
 
-/// Marks id active with prio, or updates its priority if already active.
-pub fn activate(mut s: Scheduler, id: u64, prio: Priority) {
-    let p = priority(prio.urgency, prio.incremental)
-    if let Some(idx) = find_node(s, id) {
-        if s.nodes[idx].urgency == p.urgency && s.nodes[idx].incremental == p.incremental {
-            return
-        }
-        unlink_node(mut s, idx)
-        s.nodes[idx].urgency = p.urgency
-        s.nodes[idx].incremental = p.incremental
-        link_node(mut s, idx)
-        return
-    }
-    let idx = list.len(s.nodes)
-    list.push(mut s.nodes, Node(id, urgency: p.urgency, incremental: p.incremental, prev: NONE,
-        next: NONE))
-    s.count += 1
-    link_node(mut s, idx)
+/// Links an idle slot with its stream ID and priority.
+pub fn activate(mut s: Scheduler, mut n: Nodes, idx: u64, id: u32, p: Priority) {
+    n.rows[idx] = Node(id: int.widen(id), urgency: p.urgency, incremental: p.incremental,
+        prev: NONE, next: NONE)
+    link_node(mut s, mut n, idx)
 }
 
-/// Updates the priority of id if it is currently active; no-op otherwise.
-pub fn set_priority(mut s: Scheduler, id: u64, prio: Priority) {
-    let Some(idx) = find_node(s, id) else {
+/// Changes a linked slot's bucket, preserving its place when the priority is unchanged.
+pub fn set_priority(mut s: Scheduler, mut n: Nodes, idx: u64, p: Priority) {
+    if n.rows[idx].urgency == p.urgency && n.rows[idx].incremental == p.incremental {
         return
     }
-    let p = priority(prio.urgency, prio.incremental)
-    if s.nodes[idx].urgency == p.urgency && s.nodes[idx].incremental == p.incremental {
-        return
-    }
-    unlink_node(mut s, idx)
-    s.nodes[idx].urgency = p.urgency
-    s.nodes[idx].incremental = p.incremental
-    link_node(mut s, idx)
+    unlink_node(mut s, mut n, idx)
+    n.rows[idx].urgency = p.urgency
+    n.rows[idx].incremental = p.incremental
+    link_node(mut s, mut n, idx)
 }
 
-/// Removes id from the active set; shrinks storage back to empty when count reaches 0.
-pub fn deactivate(mut s: Scheduler, id: u64) {
-    let Some(idx) = find_node(s, id) else {
-        return
-    }
-    unlink_node(mut s, idx)
-    let last = list.len(s.nodes) - 1
-    if idx != last {
-        let moved = s.nodes[last]
-        let idx32: u32 = int.narrow(idx)
-        let bi = bucket_index(moved.urgency, moved.incremental)
-        s.nodes[idx] = moved
-        if moved.prev != NONE {
-            s.nodes[int.widen(moved.prev)].next = idx32
-        } else {
-            s.buckets[bi].head = idx32
-        }
-        if moved.next != NONE {
-            s.nodes[int.widen(moved.next)].prev = idx32
-        } else {
-            s.buckets[bi].tail = idx32
-        }
-    }
-    list.truncate(mut s.nodes, last)
-    s.count -= 1
-    if s.count == 0 {
-        s.nodes = list.new()
-        s.smallest_urgency = 8
-    }
+/// Unlinks an active slot so its storage can be reused.
+pub fn deactivate(mut s: Scheduler, mut n: Nodes, idx: u64) {
+    unlink_node(mut s, mut n, idx)
 }
 
 /// Returns the next stream id to schedule without rotating.
-pub fn peek(s: Scheduler) -> Option[u64] {
-    if s.count == 0 || s.smallest_urgency >= 8 {
+pub fn peek(s: Scheduler, n: Nodes) -> Option[u32] {
+    if s.smallest_urgency >= 8 {
         return None
     }
     let u: u64 = int.widen(s.smallest_urgency)
     let high = s.buckets[u * 2].head
     if high != NONE {
-        return Some(s.nodes[int.widen(high)].id)
+        return Some(int.narrow(n.rows[int.widen(high)].id))
     }
     let low = s.buckets[u * 2 + 1].head
     if low != NONE {
-        return Some(s.nodes[int.widen(low)].id)
+        return Some(int.narrow(n.rows[int.widen(low)].id))
     }
     None
 }
 
 /// Returns the next stream id to send DATA for. Non-incremental streams stay at the front
 /// of high until deactivated; incremental streams rotate to the back of low for round-robin.
-pub fn next(mut s: Scheduler) -> Option[u64] {
-    if s.count == 0 || s.smallest_urgency >= 8 {
+pub fn next(mut s: Scheduler, mut n: Nodes) -> Option[u32] {
+    if s.smallest_urgency >= 8 {
         return None
     }
     let u: u64 = int.widen(s.smallest_urgency)
     let high = s.buckets[u * 2].head
     if high != NONE {
-        return Some(s.nodes[int.widen(high)].id)
+        return Some(int.narrow(n.rows[int.widen(high)].id))
     }
     let bi = u * 2 + 1
     let low = s.buckets[bi].head
@@ -638,25 +588,17 @@ pub fn next(mut s: Scheduler) -> Option[u64] {
         return None
     }
     let idx: u64 = int.widen(low)
-    let id = s.nodes[idx].id
+    let id = n.rows[idx].id
     // Rotate head to tail when multiple incremental streams share this urgency.
     if s.buckets[bi].tail != low {
-        let next_head = s.nodes[idx].next
+        let next_head = n.rows[idx].next
         let old_tail = s.buckets[bi].tail
         s.buckets[bi].head = next_head
-        s.nodes[int.widen(next_head)].prev = NONE
-        s.nodes[idx].prev = old_tail
-        s.nodes[idx].next = NONE
-        s.nodes[int.widen(old_tail)].next = low
+        n.rows[int.widen(next_head)].prev = NONE
+        n.rows[idx].prev = old_tail
+        n.rows[idx].next = NONE
+        n.rows[int.widen(old_tail)].next = low
         s.buckets[bi].tail = low
     }
-    Some(id)
-}
-
-/// Empties the scheduler and releases its node buffer.
-pub fn clear(mut s: Scheduler) {
-    s.buckets = empty_buckets()
-    s.smallest_urgency = 8
-    s.count = 0
-    s.nodes = list.new()
+    Some(int.narrow(id))
 }

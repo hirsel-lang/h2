@@ -1,6 +1,5 @@
 // RFC 7541 HPACK over field_coding's prefixed integers and Huffman coding. Both
-// dynamic tables are bounded rings reserved at construction; decoding and encoding never
-// allocate engine storage afterwards.
+// dynamic tables are bounded rings, allocated lazily and reclaimed when their limits fall.
 // ---------------------------------------------------------------------------------------
 // Fields: one flat field list.
 /// A field list: one byte buffer holding name ‖ value per field, and per field the end of
@@ -36,6 +35,10 @@ pub fn fields(byte_room: u64, n_fields: u64) -> Result[Fields, Capacity] {
 /// The logical charge of fields(bytes, count).
 pub fn fields_charge(byte_room: u64, n_fields: u64) -> u64 {
     option.unwrap(charge.seq(1, byte_room)) + option.unwrap(charge.seq(bytes[Span], n_fields))
+}
+
+pub fn fields_fit(f: Fields, byte_room: u64, n_fields: u64) -> bool {
+    list.capacity(f.buf) >= byte_room && list.capacity(f.spans) >= n_fields
 }
 
 pub fn clear(mut f: Fields) {
@@ -306,7 +309,8 @@ pub type Fit: key = Whole | Over(u64)
 pub opaque type Decoder: send {
     table: Table,
     allowed: u64,
-    must_update: bool
+    ceiling: u64,
+    required_update: Option[u64]
 }
 
 /// The decoded length bound of one block of block_max bytes: Huffman's shortest code is
@@ -338,7 +342,7 @@ pub fn decoder(table_max: u64) -> Decoder {
         4096
     }
     let t = table(table_max, table_start)
-    Decoder(table: take t, allowed: table_start, must_update: false)
+    Decoder(table: take t, allowed: table_start, ceiling: table_max, required_update: None)
 }
 
 /// The logical heap bytes currently retained by d's dynamic table.
@@ -346,20 +350,48 @@ pub fn decoder_retained(d: Decoder) -> u64 {
     table_retained(d.table)
 }
 
-/// Our SETTINGS_HEADER_TABLE_SIZE of max was acknowledged: the peer may now set the table
-/// to max, or to the storage when that is smaller. When the result is below the table's
-/// current maximum, the next block must open with a size update to at most it (RFC 7541
-/// §4.2).
+/// Our SETTINGS_HEADER_TABLE_SIZE was acknowledged. Evict entries the peer cannot
+/// legally reference and reclaim the old ring now. The next block still owes the
+/// wire size update under RFC 7541 §4.2.
 pub fn allow(mut d: Decoder, max: u64) {
-    let storage = d.table.storage
-    d.allowed = if max < storage {
-        max
-    } else {
-        storage
+    let allowed = std.order.min(max, d.ceiling)
+    d.allowed = allowed
+    if allowed < d.table.max {
+        d.required_update = Some(match d.required_update {
+            Some(previous) => std.order.min(previous, allowed),
+            None => allowed,
+        })
+        set_max(mut d.table, allowed)
     }
-    if d.allowed < d.table.max {
-        d.must_update = true
+    resize_table(mut d.table, allowed)
+}
+
+fn resize_table(mut t: Table, storage: u64) {
+    if storage == t.storage {
+        return
     }
+    let mut next = table(storage, t.max)
+    if t.count > 0 {
+        ensure_table(mut next)
+        let old_len = list.len(t.ring)
+        let slots = list.len(t.entries)
+        let mut at: u64 = 0
+        for i in 0u64 .. t.count {
+            let e = t.entries[(t.head + i) % slots]
+            let src: u64 = int.widen(e.at)
+            let n = entry_size(e) - FIELD_OVERHEAD
+            let first = std.order.min(n, old_len - src)
+            list.copy_from_slice(mut next.ring, at, list.slice(t.ring, src, src + first))
+            list.copy_from_slice(mut next.ring, at + first, list.slice(t.ring, 0, n - first))
+            next.entries[i] = Entry(at: int.narrow(at), name_len: e.name_len,
+                value_len: e.value_len)
+            at += n
+        }
+        next.count = t.count
+        next.size = t.size
+        next.next = at
+    }
+    t = take next
 }
 
 fn need(r: Result[Option[u64], field_coding.CodingError]) -> Result[u64, HpackError] {
@@ -440,11 +472,16 @@ pub fn decode_with(mut d: Decoder, input: Bytes, at: u64, end: u64, list_max: u6
             if n > d.allowed {
                 return Error(SizeUpdateTooLarge)
             }
+            if let Some(low) = d.required_update {
+                if n > low {
+                    return Error(SizeUpdateTooLarge)
+                }
+            }
             set_max(mut d.table, n)
-            d.must_update = false
+            d.required_update = None
             continue
         }
-        if d.must_update {
+        if let Some(_) = d.required_update {
             return Error(SizeUpdateMissing)
         }
         fields_seen = true
@@ -488,7 +525,7 @@ pub fn decode_with(mut d: Decoder, input: Bytes, at: u64, end: u64, list_max: u6
             insert(mut d.table, list.slice(buf, 0, name_end), list.slice(buf, name_end, value_end))
         }
     }
-    if d.must_update {
+    if let Some(_) = d.required_update {
         // An empty block still owes the update.
         return Error(SizeUpdateMissing)
     }
