@@ -91,6 +91,9 @@ type Stream: key {
     data_seen: bool,
     send_length: Option[u64],
     priority: absprio.Priority,
+    // RFC 9110 §6.4.1: the stream's response has no content (a HEAD request's), whatever
+    // content-length it declares.
+    no_content: bool,
     wake: bool,
     gone: bool
 }
@@ -457,8 +460,8 @@ fn insert(mut c: Connection, id: u32, st: StreamState, local: bool, prio: abspri
     let send: i64 = int.widen(c.peer.initial_window_size)
     list.push(mut c.streams, Stream(id, state: st, send_window: send, recv_window: recv,
         recv_unacked: 0, delivered: 0, recv_phase: HeadNext, send_phase: HeadNext,
-        recv_length: None, data_seen: false, send_length: None, priority: prio, wake: false,
-        gone: false))
+        recv_length: None, data_seen: false, send_length: None, priority: prio,
+        no_content: false, wake: false, gone: false))
     c.live += 1
     if local {
         c.local_live += 1
@@ -1462,7 +1465,13 @@ fn finish_block(mut c: Connection, mut decode_scratch: Bytes, mut decoded: hpack
         return Ok(Informational(stream: id))
     }
     c.streams[i].recv_phase = BodyNext
-    c.streams[i].recv_length = shape.content_length
+    // RFC 9113 §8.1.1: a response defined to have no content (to HEAD, or 304) may declare
+    // a nonzero content-length; it carries no DATA bytes.
+    c.streams[i].recv_length = if s.no_content || shape.status == 304 {
+        Some(0)
+    } else {
+        shape.content_length
+    }
     let ev: Event = Head(stream: id, end_stream)
     if end_stream {
         return peer_ended(mut c, id, ev, mut out)
@@ -1529,6 +1538,7 @@ fn block_without_record(mut c: Connection, id: u32, end_stream: bool, self_depen
     list.push(mut c.work, WorkSlot(id, reset: false))
     c.streams[i].recv_phase = BodyNext
     c.streams[i].recv_length = shape.content_length
+    c.streams[i].no_content = shape.head
     let ev: Event = Head(stream: id, end_stream)
     if end_stream {
         return peer_ended(mut c, id, ev, mut out)
@@ -1851,6 +1861,7 @@ fn open_core(mut c: Connection, f: hpack.Fields, end_stream: bool, mut send_bloc
     let i = insert(mut c, id, Open, true, prio)
     c.streams[i].send_phase = BodyNext
     c.streams[i].send_length = shape.content_length
+    c.streams[i].no_content = shape.head
     if end_stream {
         local_ended(mut c, i)
     }
@@ -1905,7 +1916,10 @@ fn send_headers_core(mut c: Connection, stream: u32, f: hpack.Fields, end_stream
         write_fields_with(mut c, stream, f, false, mut send_block, mut out)
         return Ok(())
     }
-    if end_stream {
+    // RFC 9113 §8.1.1: a response defined to have no content (to HEAD, or 304) may declare
+    // a nonzero content-length and carries no DATA bytes.
+    let no_content = s.no_content || shape.status == 304
+    if end_stream && !no_content {
         if let Some(n) = shape.content_length {
             if n != 0 {
                 return Error(Message(ContentLengthMismatch))
@@ -1914,7 +1928,11 @@ fn send_headers_core(mut c: Connection, stream: u32, f: hpack.Fields, end_stream
     }
     write_fields_with(mut c, stream, f, end_stream, mut send_block, mut out)
     c.streams[i].send_phase = BodyNext
-    c.streams[i].send_length = shape.content_length
+    c.streams[i].send_length = if no_content {
+        Some(0)
+    } else {
+        shape.content_length
+    }
     if end_stream {
         local_ended(mut c, i)
     }
