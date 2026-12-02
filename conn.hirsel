@@ -1771,28 +1771,6 @@ fn share_identities(ids: Identities) -> Identities {
     Identities(certificates: arc.share(ids.certificates), keys: take keys)
 }
 
-fn equal_ascii(a: Bytes, b: Bytes) -> bool {
-    if list.len(a) != list.len(b) {
-        return false
-    }
-    for i in 0u64 .. list.len(a) {
-        let x = if a[i] >= b'A' && a[i] <= b'Z' {
-            a[i] + 32
-        } else {
-            a[i]
-        }
-        let y = if b[i] >= b'A' && b[i] <= b'Z' {
-            b[i] + 32
-        } else {
-            b[i]
-        }
-        if x != y {
-            return false
-        }
-    }
-    true
-}
-
 /// The identity whose names hold the client's server name, ASCII case-insensitively;
 /// otherwise the first.
 fn chosen(ids: Identities, name: String) -> u64 {
@@ -1800,7 +1778,7 @@ fn chosen(ids: Identities, name: String) -> u64 {
     if list.len(wanted) > 0 {
         for i in 0u64 .. list.len(ids.certificates) {
             for candidate in ids.certificates[i].names {
-                if equal_ascii(string.as_bytes(candidate), wanted) {
+                if std.http1.equal_ascii(string.as_bytes(candidate), wanted) {
                     return i
                 }
             }

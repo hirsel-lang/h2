@@ -52,11 +52,8 @@ fn check_name(n: Bytes) -> Result[(), Fault] {
 /// RFC 9113 §8.2.1: no NUL, CR or LF, and no leading or trailing space or tab.
 fn check_value(v: Bytes) -> Result[(), Fault] {
     let n = list.len(v)
-    for i in 0u64 .. n {
-        let c = v[i]
-        if c == 0 || c == 0x0a || c == 0x0d {
-            return Error(BadValue)
-        }
+    if std.list.find_byte3(v, 0, n, 0, b'\n', b'\r') != None {
+        return Error(BadValue)
     }
     if n > 0 {
         let a = v[0]
@@ -74,15 +71,10 @@ fn decimal(v: Bytes) -> Option[u64] {
     if n == 0 || n > 19 {
         return None
     }
-    let mut x: u64 = 0
-    for c in v {
-        if c < 0x30 || c > 0x39 {
-            return None
-        }
-        let d: u64 = int.widen(c - 0x30)
-        x = x * 10 + d
+    match std.int.parse_decimal_span(v, 0, n, 0xffffffffffffffff) {
+        Ok(value) => Some(value),
+        Error(_) => None,
     }
-    Some(x)
 }
 
 /// n is the bytes of s; compares in place (a byte literal would allocate).
