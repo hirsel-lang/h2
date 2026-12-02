@@ -8,7 +8,7 @@ Net, Clock and Tasks; only serve, which holds the server identities, reaches Sec
 import json
 import sys
 
-PURE_MODULES = {"h2", "frame", "hpack", "engine"}
+PURE_MODULES = {"h2", "absprio", "frame", "hpack", "engine"}
 
 conn_expected = {
     "conn/cancel": set(),
@@ -22,10 +22,13 @@ conn_expected = {
     "conn/respond": set(),
     "conn/serve": {"Net", "Clock", "Tasks", "Secret"},
     "conn/serve_connection": {"Net", "Clock", "Tasks"},
+    "conn/serve_connection_with_stop": {"Net", "Clock", "Tasks"},
     "conn/set_deadline": set(),
+    "conn/set_priority": set(),
     "conn/share": set(),
     "conn/stream_deadline": set(),
     "conn/stream_id": set(),
+    "conn/stream_priority": set(),
     "conn/write": set(),
 }
 

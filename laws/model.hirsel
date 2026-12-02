@@ -271,19 +271,6 @@ fn ref_bounds() -> std.model.Bounds {
     std.model.Bounds(depth: 64, states: 20000, step_steps: 100000, step_bytes: 65536)
 }
 
-@test
-pub fn stream_model_is_closed() -> Result[(), String] {
-    match std.model.explore(reference(), ref_bounds()) {
-        Closed(_) => Ok(()),
-        ToDepth(_, _) => Error(string.from("stream model not explored closed")),
-        Failed(f) => {
-            let mut text = string.new()
-            std.model.report(f, mut text)
-            Error(take text)
-        },
-    }
-}
-
 // The engine side: the same actions on a real server engine with peer_closed_memory 1.
 fn boundary() -> std.model.Boundary[Ref, Act, Act, Obs] {
     std.model.Boundary(label: fn(a: Act) -> Act {

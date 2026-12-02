@@ -19,6 +19,11 @@ type Span: key {
 /// RFC 7541 §4.1: a field's size is its name and value lengths plus 32.
 pub const FIELD_OVERHEAD: u64 = 32
 
+/// An empty field list with zero allocated storage.
+pub fn empty_fields() -> Fields {
+    Fields(buf: list.new(), spans: list.new())
+}
+
 /// An empty list with room for bytes name and value bytes and count fields.
 pub fn fields(byte_room: u64, n_fields: u64) -> Result[Fields, Capacity] {
     let mut buf: Bytes = list.new()
@@ -134,6 +139,7 @@ type Entry: key {
 type Table: send {
     ring: Bytes,
     entries: List[Entry],
+    storage: u64,
     head: u64,
     count: u64,
     next: u64,
@@ -141,20 +147,38 @@ type Table: send {
     max: u64
 }
 
-fn table(storage: u64, max: u64) -> Result[Table, Capacity] {
-    let mut ring: Bytes = list.new()
-    list.try_reserve(mut ring, storage)?
-    list.fill(mut ring, storage, 0)
-    let slots = storage / FIELD_OVERHEAD
-    let mut entries: List[Entry] = list.new()
-    list.try_reserve(mut entries, slots)?
-    list.fill(mut entries, slots, Entry(at: 0, name_len: 0, value_len: 0))
-    Ok(Table(ring: take ring, entries: take entries, head: 0, count: 0, next: 0, size: 0, max))
+/// An empty dynamic table that allocates up to storage bytes on first insertion and
+/// releases its buffers when resized to 0.
+fn table(storage: u64, max: u64) -> Table {
+    Table(ring: list.new(), entries: list.new(), storage, head: 0, count: 0, next: 0, size: 0, max)
 }
 
-fn table_charge(storage: u64) -> u64 {
+/// The logical charge of an allocated dynamic table of storage bytes.
+pub fn table_charge(storage: u64) -> u64 {
+    if storage == 0 {
+        return 0
+    }
     option.unwrap(charge.seq(1, storage)) + option.unwrap(charge.seq(bytes[Entry], storage /
         FIELD_OVERHEAD))
+}
+
+fn ensure_table(mut t: Table) {
+    if list.len(t.ring) > 0 || t.storage == 0 {
+        return
+    }
+    list.reserve(mut t.ring, t.storage)
+    list.fill(mut t.ring, t.storage, 0)
+    let slots = t.storage / FIELD_OVERHEAD
+    list.reserve(mut t.entries, slots)
+    list.fill(mut t.entries, slots, Entry(at: 0, name_len: 0, value_len: 0))
+}
+
+fn table_retained(t: Table) -> u64 {
+    if list.len(t.ring) == 0 {
+        0
+    } else {
+        table_charge(t.storage)
+    }
 }
 
 fn entry_size(e: Entry) -> u64 {
@@ -174,6 +198,12 @@ fn set_max(mut t: Table, max: u64) {
     t.max = max
     while t.size > t.max {
         evict_oldest(mut t)
+    }
+    if t.max == 0 && t.count == 0 {
+        t.ring = list.new()
+        t.entries = list.new()
+        t.head = 0
+        t.next = 0
     }
 }
 
@@ -233,6 +263,7 @@ fn insert(mut t: Table, nm: Bytes, val: Bytes) {
         }
         return
     }
+    ensure_table(mut t)
     while t.size + esize > t.max {
         evict_oldest(mut t)
     }
@@ -263,41 +294,50 @@ pub type HpackError: key = Index | Integer | Huffman | Truncated | SizeUpdateToo
 /// holds the fields that fit before it, and the block was still decoded to its end.
 pub type Fit: key = Whole | Over(u64)
 
-/// An HPACK decoder: the dynamic table, the size the peer may use, and a scratch buffer
-/// that holds one field's decoded name and value.
+/// An HPACK decoder: the dynamic table and the size the peer may use. No per-block
+/// scratch is retained while idle; callers either pass scratch to decode_with or let
+/// decode allocate and release one per block.
 pub opaque type Decoder: send {
     table: Table,
     allowed: u64,
-    must_update: bool,
-    scratch: Bytes
+    must_update: bool
 }
 
 /// The decoded length bound of one block of block_max bytes: Huffman's shortest code is
 /// 5 bits, so a block decodes to at most block_max × 8 / 5 bytes of strings, plus one
 /// name copied from a table of table_max bytes.
-fn scratch_len(table_max: u64, block_max: u64) -> u64 {
+pub fn scratch_len(table_max: u64, block_max: u64) -> u64 {
     (block_max * 8 + 4) / 5 + table_max
 }
 
-/// A decoder with table storage for table_max bytes, for blocks of at most block_max
-/// bytes. The table size and the size the peer may set both start at the RFC 7541 §4.2 /
-/// RFC 9113 §6.5.2 default of 4096, or at table_max when that is smaller: the storage is the
-/// hard bound, so a caller that lets the peer use the default reserves at least 4096.
-pub fn decoder(table_max: u64, block_max: u64) -> Result[Decoder, Capacity] {
+/// Reserves a reusable decode scratch buffer for blocks up to block_max bytes.
+pub fn scratch(table_max: u64, block_max: u64) -> Result[Bytes, Capacity] {
+    let mut s: Bytes = list.new()
+    list.try_reserve(mut s, scratch_len(table_max, block_max))?
+    Ok(take s)
+}
+
+/// The logical charge of scratch(table_max, block_max).
+pub fn scratch_charge(table_max: u64, block_max: u64) -> u64 {
+    option.unwrap(charge.seq(1, scratch_len(table_max, block_max)))
+}
+
+/// A decoder with table storage up to table_max bytes, allocated lazily on first dynamic
+/// entry. The table size and the size the peer may set both start at the RFC 7541 §4.2 /
+/// RFC 9113 §6.5.2 default of 4096, or at table_max when that is smaller.
+pub fn decoder(table_max: u64) -> Decoder {
     let table_start = if table_max < 4096 {
         table_max
     } else {
         4096
     }
-    let t = table(table_max, table_start)?
-    let mut scratch: Bytes = list.new()
-    list.try_reserve(mut scratch, scratch_len(table_max, block_max))?
-    Ok(Decoder(table: take t, allowed: table_start, must_update: false, scratch: take scratch))
+    let t = table(table_max, table_start)
+    Decoder(table: take t, allowed: table_start, must_update: false)
 }
 
-/// The logical charge of decoder(table_max, block_max).
-pub fn decoder_charge(table_max: u64, block_max: u64) -> u64 {
-    table_charge(table_max) + option.unwrap(charge.seq(1, scratch_len(table_max, block_max)))
+/// The logical heap bytes currently retained by d's dynamic table.
+pub fn decoder_retained(d: Decoder) -> u64 {
+    table_retained(d.table)
 }
 
 /// Our SETTINGS_HEADER_TABLE_SIZE of max was acknowledged: the peer may now set the table
@@ -305,7 +345,7 @@ pub fn decoder_charge(table_max: u64, block_max: u64) -> u64 {
 /// current maximum, the next block must open with a size update to at most it (RFC 7541
 /// §4.2).
 pub fn allow(mut d: Decoder, max: u64) {
-    let storage = list.len(d.table.ring)
+    let storage = d.table.storage
     d.allowed = if max < storage {
         max
     } else {
@@ -324,8 +364,8 @@ fn need(r: Result[Option[u64], field_coding.CodingError]) -> Result[u64, HpackEr
     }
 }
 
-/// A string literal (RFC 7541 §5.2) appended to scratch.
-fn read_string(input: Bytes, mut at: u64, end: u64, mut scratch: Bytes) -> Result[(), HpackError] {
+/// A string literal (RFC 7541 §5.2) appended to buf.
+fn read_string(input: Bytes, mut at: u64, end: u64, mut buf: Bytes) -> Result[(), HpackError] {
     if at >= end {
         return Error(Truncated)
     }
@@ -335,48 +375,49 @@ fn read_string(input: Bytes, mut at: u64, end: u64, mut scratch: Bytes) -> Resul
         return Error(Truncated)
     }
     if huffman {
-        match field_coding.huffman_decode(input, at, at + len, 18446744073709551615, mut scratch) {
+        match field_coding.huffman_decode(input, at, at + len, 18446744073709551615, mut buf) {
             Ok(()) => {},
             Error(_) => return Error(Huffman),
         }
     } else {
-        list.append(mut scratch, list.slice(input, at, at + len))
+        list.append(mut buf, list.slice(input, at, at + len))
     }
     at += len
     Ok(())
 }
 
-/// Appends the name of entry i (1-based, static then dynamic) to scratch.
-fn index_name(t: Table, i: u64, mut scratch: Bytes) -> Result[(), HpackError] {
+/// Appends the name of entry i (1-based, static then dynamic) to buf.
+fn index_name(t: Table, i: u64, mut buf: Bytes) -> Result[(), HpackError] {
     if i == 0 {
         return Error(Index)
     }
     if i <= STATIC_COUNT {
-        append_static_name(i, mut scratch)
+        append_static_name(i, mut buf)
         return Ok(())
     }
     if i - STATIC_COUNT > t.count {
         return Error(Index)
     }
     let e = entry(t, i - STATIC_COUNT - 1)
-    ring_append(t, int.widen(e.at), int.widen(e.name_len), mut scratch)
+    ring_append(t, int.widen(e.at), int.widen(e.name_len), mut buf)
     Ok(())
 }
 
-fn index_value(t: Table, i: u64, mut scratch: Bytes) {
+fn index_value(t: Table, i: u64, mut buf: Bytes) {
     if i <= STATIC_COUNT {
-        append_static_value(i, mut scratch)
+        append_static_value(i, mut buf)
         return
     }
     let e = entry(t, i - STATIC_COUNT - 1)
-    ring_append(t, value_at(t, e), int.widen(e.value_len), mut scratch)
+    ring_append(t, value_at(t, e), int.widen(e.value_len), mut buf)
 }
 
-/// Decodes the block input[at..end) onto out (cleared first). Every instruction is executed
-/// to the end of the block whatever list_max, so the table stays in sync with the peer's
-/// encoder; fields past list_max are not stored and the result is Over(total size).
-pub fn decode(mut d: Decoder, input: Bytes, at: u64, end: u64, list_max: u64, mut out: Fields) ->
-    Result[Fit, HpackError] {
+/// Decodes the block input[at..end) onto out (cleared first) using a caller-owned scratch
+/// buffer. Every instruction is executed to the end of the block whatever list_max, so the
+/// table stays in sync with the peer's encoder; fields past list_max are not stored and the
+/// result is Over(total size).
+pub fn decode_with(mut d: Decoder, input: Bytes, at: u64, end: u64, list_max: u64, mut buf: Bytes,
+    mut out: Fields) -> Result[Fit, HpackError] {
     clear(mut out)
     let mut i = at
     let mut fields_seen = false
@@ -401,15 +442,15 @@ pub fn decode(mut d: Decoder, input: Bytes, at: u64, end: u64, list_max: u64, mu
             return Error(SizeUpdateMissing)
         }
         fields_seen = true
-        list.clear(mut d.scratch)
+        list.clear(mut buf)
         let mut indexing = false
         let mut never = false
         let name_end: u64 = if b & 0x80 != 0 {
             // Indexed field: 1 index(7).
             let index = need(field_coding.read_prefixed(input, mut i, end, 7))?
-            index_name(d.table, index, mut d.scratch)?
-            let name_end = list.len(d.scratch)
-            index_value(d.table, index, mut d.scratch)
+            index_name(d.table, index, mut buf)?
+            let name_end = list.len(buf)
+            index_value(d.table, index, mut buf)
             name_end
         } else {
             let bits: u64 = if b & 0x40 != 0 {
@@ -421,26 +462,24 @@ pub fn decode(mut d: Decoder, input: Bytes, at: u64, end: u64, list_max: u64, mu
             }
             let index = need(field_coding.read_prefixed(input, mut i, end, bits))?
             if index == 0 {
-                read_string(input, mut i, end, mut d.scratch)?
+                read_string(input, mut i, end, mut buf)?
             } else {
-                index_name(d.table, index, mut d.scratch)?
+                index_name(d.table, index, mut buf)?
             }
-            let name_end = list.len(d.scratch)
-            read_string(input, mut i, end, mut d.scratch)?
+            let name_end = list.len(buf)
+            read_string(input, mut i, end, mut buf)?
             name_end
         }
-        let value_end = list.len(d.scratch)
+        let value_end = list.len(buf)
         let esize = value_end + FIELD_OVERHEAD
         total += esize
         if !over && total <= list_max {
-            push(mut out, list.slice(d.scratch, 0, name_end), list.slice(d.scratch, name_end,
-                value_end), never)
+            push(mut out, list.slice(buf, 0, name_end), list.slice(buf, name_end, value_end), never)
         } else {
             over = true
         }
         if indexing {
-            insert(mut d.table, list.slice(d.scratch, 0, name_end), list.slice(d.scratch, name_end,
-                value_end))
+            insert(mut d.table, list.slice(buf, 0, name_end), list.slice(buf, name_end, value_end))
         }
     }
     if d.must_update {
@@ -452,6 +491,13 @@ pub fn decode(mut d: Decoder, input: Bytes, at: u64, end: u64, list_max: u64, mu
     } else {
         Ok(Whole)
     }
+}
+
+/// Decodes the block input[at..end) onto out, allocating and releasing scratch per block.
+pub fn decode(mut d: Decoder, input: Bytes, at: u64, end: u64, list_max: u64, mut out: Fields) ->
+    Result[Fit, HpackError] {
+    let mut s: Bytes = list.new()
+    decode_with(mut d, input, at, end, list_max, mut s, mut out)
 }
 
 /// The decoder's dynamic table as (name, value) pairs, newest first, and its size and
@@ -488,23 +534,21 @@ pub opaque type Encoder: send {
     signaled: u64
 }
 
-/// An encoder with table storage of table_max bytes. The peer's decoder starts at 4096.
-pub fn encoder(table_max: u64) -> Result[Encoder, Capacity] {
+/// An encoder with table storage up to table_max bytes, allocated lazily on first dynamic
+/// entry. The peer's decoder starts at 4096.
+pub fn encoder(table_max: u64) -> Encoder {
     let effective = if table_max < 4096 {
         table_max
     } else {
         4096
     }
-    let t = table(table_max, 4096)?
-    let mut e = Encoder(table: take t, storage: table_max, effective, low: effective,
-        signaled: 4096)
-    set_max(mut e.table, effective)
-    Ok(take e)
+    let t = table(table_max, effective)
+    Encoder(table: take t, storage: table_max, effective, low: effective, signaled: 4096)
 }
 
-/// The logical charge of encoder(table_max).
-pub fn encoder_charge(table_max: u64) -> u64 {
-    table_charge(table_max)
+/// The logical heap bytes currently retained by e's dynamic table.
+pub fn encoder_retained(e: Encoder) -> u64 {
+    table_retained(e.table)
 }
 
 /// The peer's SETTINGS_HEADER_TABLE_SIZE is peer_max.

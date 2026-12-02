@@ -3,15 +3,17 @@
 HTTP/2 (RFC 9113) and HPACK (RFC 7541) for Hirsel `std@1`: a sans-IO engine that reaches no
 authority, and the `conn` drivers that run it over sockets.
 
-- `h2`: error codes, roles, settings, and the `Limits` a connection is built from.
-- `frame`: the stateless codec, the 9-byte header and an encoder for each of the ten frame types.
-- `hpack`: `Fields`, the static table, a bounded dynamic table, one `Decoder` and one
+- `h2`: error codes, roles, settings, `DataFrameBudget`, and the `Limits` / `Tuning` a connection is built from.
+- `absprio`: pure RFC 9218 `Priority` header and `PRIORITY_UPDATE` parser/formatter plus an 8-urgency (`0..7`) scheduler with non-incremental ascending-ID and incremental round-robin queues.
+- `frame`: the stateless codec, the 9-byte header and an encoder for each frame type including RFC 9218 `PRIORITY_UPDATE` (`0x10`).
+- `hpack`: `Fields`, the static table, a lazily allocated bounded dynamic table, one `Decoder` and one
   `Encoder` over the package's `field_coding` module.
 - `engine`: the connection state machine for either role. It handles the preface, header-block
-  reassembly, stream states, flow control in both directions, settings, PING, GOAWAY and
+  reassembly, stream states, flow control in both directions, settings, PING, two-phase graceful GOAWAY,
+  RFC 9218 priority scheduling, work-coupled stream credit (`release_stream`), anti-DoS budgets, and
   message validation.
 - `conn`: the client (`connect` over TLS, `connect_cleartext` with prior knowledge) and the
-  server (`serve`, `serve_connection`).
+  server (`serve`, `serve_connection`, `serve_connection_with_stop`).
 
 ```
 pub fn serve[S: shareable + send](take listeners: List[Listener], clock: Clock, tasks: Tasks,
@@ -20,20 +22,31 @@ pub fn serve[S: shareable + send](take listeners: List[Listener], clock: Clock, 
 pub fn serve_connection[S: shareable + send](tasks: Tasks, clock: Clock, take r: ReadHalf,
     take w: WriteHalf, take o: Options, take state: S,
     handler: fn(S, take Stream) waits) -> Result[(), Error] waits
+pub fn serve_connection_with_stop[S: shareable + send](tasks: Tasks, clock: Clock, take r: ReadHalf,
+    take w: WriteHalf, take o: Options, take state: S,
+    handler: fn(S, take Stream) waits, take stop: Receiver[Until]) -> Result[(), Error] waits
 ```
 
 A handler is a plain function and captures nothing. Everything it needs (a clock, `Tasks`,
 clients, its service table) comes in `state`, as with `std.http.serve`. The server holds one
 `state` and every handler on every connection is called with a view of it.
 
-`engine.new(role, limits)` reserves every byte the connection will ever hold. After that, no
-input from the peer can make the engine allocate. Floods end in `ENHANCE_YOUR_CALM` after
-counts taken from `Limits`. The engine has one function per input (`receive`, `open`,
-`send_headers`, `check_terminal_headers`, `send_terminal_headers`, `send_data`, `consumed`, `reset`, `ping`, `goaway`, `drained`, `tick`).
+`engine.new(role, limits)` reserves only the idle connection footprint (`engine.reservation(limits)`):
+stream records are allocated on HEADERS and released at close, HPACK dynamic tables are allocated on
+first use, and header-block scratch buffers are either released after each block or borrowed from a
+per-worker `engine.Scratch`. Floods and abuse end in `ENHANCE_YOUR_CALM` under caller-configurable
+`Tuning` budgets (`pending_reset_max`, `local_error_reset_max`, `max_malformed_streams`,
+`data_frame_budget`, `data_frame_overhead_threshold`, `empty_data_max`, `nuisance_max`,
+`reaction_max`, `continuation_max`). Server streams hold concurrency credit until the caller releases
+the completed handler with `engine.release_stream`. The engine has one function per input (`receive`,
+`receive_with`, `open`, `open_with`, `send_headers`, `send_headers_with`, `check_terminal_headers`,
+`send_terminal_headers`, `send_terminal_headers_with`, `send_data`, `consumed`, `reset`,
+`release_stream`, `ping`, `goaway`, `begin_goaway`, `finish_goaway`, `set_priority`,
+`send_priority_update`, `schedule_stream`, `unschedule_stream`, `next_scheduled`, `drained`, `tick`).
 Each one appends wire bytes to a caller-owned `out`. `receive` returns one `Event`, and DATA
 comes back as a range of the caller's input, never copied.
 
-Not included, by design: h2c upgrade, server push, the priority tree, extended CONNECT,
+Not included, by design: h2c upgrade, server push, the RFC 7540 priority tree, extended CONNECT,
 padding on send, and integration with `std.http`'s router or `std.http_client`.
 
 ## Capability row

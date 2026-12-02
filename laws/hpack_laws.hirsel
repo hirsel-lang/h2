@@ -1,6 +1,6 @@
 // A2-A4: HPACK refusals, the decompression bomb, and encode/decode agreement.
 fn refusal(label: String, block: Bytes, want: hpack.HpackError) -> Result[(), String] {
-    let mut d = result.unwrap(hpack.decoder(4096, 16384))
+    let mut d = hpack.decoder(4096)
     refused_by(label, mut d, block, want)
 }
 
@@ -28,17 +28,17 @@ pub fn hpack_refuses_desyncing_blocks() -> Result[(), String] {
     refusal("size update to 4097 above the default 4096", b"\x3f\xe2\x1f", SizeUpdateTooLarge)?
     // §4.2: after a smaller SETTINGS_HEADER_TABLE_SIZE is acknowledged, the next block must
     // open with a size update.
-    let mut d = result.unwrap(hpack.decoder(4096, 16384))
+    let mut d = hpack.decoder(4096)
     hpack.allow(mut d, 1024)
     refused_by("field before the owed size update", mut d, b"\x82", SizeUpdateMissing)?
-    d = result.unwrap(hpack.decoder(4096, 16384))
+    d = hpack.decoder(4096)
     hpack.allow(mut d, 1024)
     refused_by("empty block owing a size update", mut d, b"", SizeUpdateMissing)?
-    d = result.unwrap(hpack.decoder(4096, 16384))
+    d = hpack.decoder(4096)
     hpack.allow(mut d, 1024)
     refused_by("owed size update above the new allowance", mut d, b"\x3f\xe2\x07\x82",
         SizeUpdateTooLarge)?
-    d = result.unwrap(hpack.decoder(4096, 16384))
+    d = hpack.decoder(4096)
     hpack.allow(mut d, 1024)
     let mut out = result.unwrap(hpack.fields(1024, 16))
     let paid = b"\x3f\xe1\x07\x82"
@@ -75,11 +75,13 @@ pub fn hpack_bomb_stops_storing_and_stays_in_sync() -> Result[(), String] {
     let block = bomb(4096)
     let next = b"\xbe\x40\x01c\x01d"
     let list_max: u64 = 16384
-    let mut d = result.unwrap(hpack.decoder(4096, list.len(block)))
+    let mut d = hpack.decoder(4096)
+    let mut scratch = result.unwrap(hpack.scratch(4096, list.len(block)))
     let mut out = result.unwrap(hpack.fields(list_max, list_max / hpack.FIELD_OVERHEAD))
-    // Everything the decode stores fits storage reserved before it: no allocation at all.
-    let r = result.unwrap(bound bytes 0 {
-        hpack.decode(mut d, block, 0, list.len(block), list_max, mut out)
+    // The dynamic table allocates lazily on the first entry (4 KiB cap); the 4096
+    // repeated references after it allocate nothing at all.
+    let r = result.unwrap(bound bytes hpack.table_charge(4096) {
+        hpack.decode_with(mut d, block, 0, list.len(block), list_max, mut scratch, mut out)
     })
     if r != Ok(Over(4097 * 4033)) {
         return fail("bomb", "not Over with the list's whole size")
@@ -89,7 +91,7 @@ pub fn hpack_bomb_stops_storing_and_stays_in_sync() -> Result[(), String] {
     }
     // A second decoder fed the same blocks with no practical limit is the oracle for the
     // table after the refusal.
-    let mut wide = result.unwrap(hpack.decoder(4096, list.len(block)))
+    let mut wide = hpack.decoder(4096)
     let mut wide_out = result.unwrap(hpack.fields(0, 0))
     if hpack.decode(mut wide, block, 0, list.len(block), 4611686018427387904, mut wide_out) != Ok(
         Whole) {
@@ -206,8 +208,8 @@ fn show_script(sc: Script, mut out: String) {
 }
 
 fn round_trip(sc: Script) -> Result[(), String] {
-    let mut e = result.unwrap(hpack.encoder(sc.encoder_storage))
-    let mut d = result.unwrap(hpack.decoder(sc.decoder_storage, 65536))
+    let mut e = hpack.encoder(sc.encoder_storage)
+    let mut d = hpack.decoder(sc.decoder_storage)
     let mut block: Bytes = list.new()
     let mut f = result.unwrap(hpack.fields(0, 0))
     let mut got = result.unwrap(hpack.fields(0, 0))

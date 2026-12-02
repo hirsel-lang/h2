@@ -15,8 +15,7 @@ fn peer(role: h2.Role, l: h2.Limits) -> Peer {
     let mut c = result.unwrap(engine.new(role, l))
     let mut out: Bytes = list.new()
     engine.start(mut c, mut out)
-    Peer(c: take c, out: take out, enc: result.unwrap(hpack.encoder(4096)), events: list.new(),
-        err: None)
+    Peer(c: take c, out: take out, enc: hpack.encoder(4096), events: list.new(), err: None)
 }
 
 fn push(mut p: Peer, b: Bytes) {
@@ -202,7 +201,7 @@ fn send_windows(sc: SendScript) -> Result[(), String] {
     let mut p = server(h2.limits(), sc.iws)
     let ids: Inline[u32, 2] =[1, 3]
     for k in 0u64 .. 2 {
-        let mut c_enc = result.unwrap(hpack.encoder(4096))
+        let mut c_enc = hpack.encoder(4096)
         let mut block: Bytes = list.new()
         hpack.encode(mut c_enc, request(), mut block)
         p.enc = take c_enc
@@ -541,8 +540,9 @@ pub fn engine_continuation_flood_is_calm() -> Result[(), String] {
     Ok(())
 }
 
-/// Rapid reset: every peer RST_STREAM of a peer stream is a nuisance frame. The client's
-/// SETTINGS was one, so the RST that makes nuisance_max + 1 is number nuisance_max.
+/// Rapid reset with handler work released: every peer RST_STREAM of a peer stream is a
+/// nuisance frame. The client's SETTINGS was one, so the RST that makes nuisance_max + 1 is
+/// number nuisance_max.
 @test
 pub fn engine_rapid_reset_is_calm() -> Result[(), String] {
     let l = h2.limits()
@@ -554,6 +554,7 @@ pub fn engine_rapid_reset_is_calm() -> Result[(), String] {
         let mut b: Bytes = list.new()
         frame.write_rst_stream(id, 0x8, mut b)
         push(mut p, b)
+        let _ = engine.release_stream(mut p.c, id)
         if k < n {
             if let Some(_) = p.err {
                 return fail(string.from("rapid reset"), string.from("failed before the budget"))
@@ -603,17 +604,20 @@ fn ping_raw(mut p: Peer) {
     push(mut p, b)
 }
 
-/// PING and SETTINGS storms with drained but no tick: the nuisance budget. The client's
-/// SETTINGS was one nuisance frame, so storm frame nuisance_max is the flood.
+/// PING and SETTINGS storms with drained but no tick: the nuisance budget (the client's
+/// SETTINGS was nuisance frame 1). Empty DATA frames hit empty_data_max (100) directly.
 @test
 pub fn engine_storms_without_tick_are_calm() -> Result[(), String] {
     let l = h2.limits()
     for kind in 0u64 .. 3 {
         let mut p = server(l, 65535)
-        if kind == 2 {
+        let cap = if kind == 2 {
             remote_headers(mut p, 1, common("POST"), false)
+            l.tuning.empty_data_max + 1
+        } else {
+            l.tuning.nuisance_max
         }
-        for k in 1u64 .. l.tuning.nuisance_max + 1 {
+        for k in 1u64 .. cap + 1 {
             match kind {
                 0 => ping_raw(mut p),
                 1 => {
@@ -624,14 +628,14 @@ pub fn engine_storms_without_tick_are_calm() -> Result[(), String] {
                 _ => remote_data(mut p, 1, list.new(), false),
             }
             engine.drained(mut p.c)
-            if k < l.tuning.nuisance_max {
+            if k < cap {
                 if let Some(_) = p.err {
                     return fail(string.from("storm"), string.from("failed before the budget"))
                 }
             }
         }
         if !calm(p) {
-            return fail(string.from("storm"), string.from("not calm at nuisance_max frames"))
+            return fail(string.from("storm"), string.from("not calm at budget"))
         }
     }
     // The same storm with tick after every frame never ends the connection.
@@ -648,12 +652,13 @@ pub fn engine_storms_without_tick_are_calm() -> Result[(), String] {
 }
 
 // ---------------------------------------------------------------------------------------
-// A13: funding. engine.new reserves everything; nothing after it allocates.
+// A13: funding. engine.new reserves exact idle storage; active per-stream + HPACK growth
+// stays inside active_reservation when sharing a worker Scratch.
 @test
 pub fn engine_reservation_is_exact() -> Result[(), String] {
     let l = h2.limits()
-    let n = engine.reservation(l)
-    let short = bound bytes n - 1 {
+    let idle_n = engine.reservation(l)
+    let short = bound bytes idle_n - 1 {
         match engine.new(Server, h2.limits()) {
             Error(NoRoom(_)) => true,
             _ => false,
@@ -662,22 +667,35 @@ pub fn engine_reservation_is_exact() -> Result[(), String] {
     if let Ok(true) = short {} else {
         return fail(string.from("funding"), string.from("reservation - 1 does not refuse"))
     }
+    let exact = bound bytes idle_n {
+        match engine.new(Server, h2.limits()) {
+            Ok(_) => true,
+            _ => false,
+        }
+    }
+    if let Ok(true) = exact {} else {
+        return fail(string.from("funding"), string.from("exact idle reservation refused new"))
+    }
     // The corpus: every twin row's client bytes, with the twin handler's answers, fed to a
-    // fresh engine under exactly reservation(l), out reserved outside.
+    // fresh engine using a worker Scratch under reservation + active_reservation.
     let runs = twin_rows(Collect)?
     let status = text_fields(b":status: 200\n")
+    let mut worker_scratch = result.unwrap(engine.scratch(h2.limits()))
+    let active_budget = idle_n + engine.active_reservation(l) + 4096
     for input in runs.corpus {
         let mut out: Bytes = list.with_capacity(1 << 20)
-        let ran = bound bytes n {
+        let ran = bound bytes active_budget {
             let mut c = result.unwrap(engine.new(Server, h2.limits()))
             engine.start(mut c, mut out)
             let mut at: u64 = 0
             loop {
-                match engine.receive(mut c, input, mut at, mut out) {
+                match engine.receive_with(mut c, input, mut at, mut worker_scratch, mut out) {
                     Ok(NeedMore) => break,
                     Ok(Head(stream: s, end_stream: true)) => {
-                        let _ = engine.send_headers(mut c, s, status, false, mut out)
+                        let _ = engine.send_headers_with(mut c, s, status, false,
+                            mut worker_scratch, mut out)
                         let _ = engine.send_data(mut c, s, input, 0, 18, true, 1 << 20, mut out)
+                        let _ = engine.release_stream(mut c, s)
                     },
                     Ok(Data(stream: s, lo, hi, ..)) => engine.consumed(mut c, s, hi - lo, mut out),
                     Ok(_) => {},
@@ -688,7 +706,8 @@ pub fn engine_reservation_is_exact() -> Result[(), String] {
             true
         }
         if let Ok(true) = ran {} else {
-            return fail(string.from("funding"), string.from("the corpus allocated after new"))
+            return fail(string.from("funding"), string.from(
+                "the corpus exceeded active_reservation"))
         }
     }
     Ok(())
@@ -734,7 +753,7 @@ fn refuses(label: String, server_side: bool, text: String, end_stream: bool, wan
         let _ = result.unwrap(engine.open(mut p.c, ok, true, mut p.out))
     }
     let h = frame.read_header(p.out, before)
-    let mut d = result.unwrap(hpack.decoder(4096, 16384))
+    let mut d = hpack.decoder(4096)
     let mut got_f = result.unwrap(hpack.fields(1024, 16))
     let lo = before + 9
     let hi = lo + int.widen(h.length)
@@ -843,4 +862,482 @@ pub fn engine_goaway_sent_gives_minimal_processing() -> Result[(), String] {
         return fail(string.from("goaway sent"), string.from("HPACK out of sync"))
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// A16: A4 work-coupled stream credit (seeded adversary: open, peer RST_STREAM, server
+// StreamError via malformed/WINDOW_UPDATE overflow, release_stream in any order).
+type A4Op: key = OpenStream | PeerResetWork(u64) | ProvokeWindowOverflow(u64) | ProvokeZeroWindow(
+    u64) | ProvokeHalfClosedData(u64) | ReleaseWork(u64)
+
+type A4Script {
+    cap: u64,
+    ops: List[A4Op]
+}
+
+fn draw_a4_script(mut s: std.prop.Source) -> A4Script {
+    let cap = 2 + std.prop.below(mut s, 7)
+    let mut ops: List[A4Op] = list.new()
+    for _ in 0u64 .. 8 + std.prop.below(mut s, 40) {
+        match std.prop.below(mut s, 10) {
+            0 ..= 3 => list.push(mut ops, OpenStream),
+            4 => list.push(mut ops, PeerResetWork(std.prop.below(mut s, 8))),
+            5 => list.push(mut ops, ProvokeWindowOverflow(std.prop.below(mut s, 8))),
+            6 => list.push(mut ops, ProvokeZeroWindow(std.prop.below(mut s, 8))),
+            7 => list.push(mut ops, ProvokeHalfClosedData(std.prop.below(mut s, 8))),
+            _ => list.push(mut ops, ReleaseWork(std.prop.below(mut s, 8))),
+        }
+    }
+    A4Script(cap, ops: take ops)
+}
+
+fn show_a4_script(sc: A4Script, mut out: String) {
+    string.push(mut out, "cap ")
+    string.push_u64(mut out, sc.cap)
+    string.push(mut out, " ops ")
+    string.push_u64(mut out, list.len(sc.ops))
+}
+
+fn check_a4_script(sc: A4Script) -> Result[(), String] {
+    let mut l = h2.limits()
+    l.max_concurrent_streams = sc.cap
+    l.tuning.pending_reset_max = 1000
+    l.tuning.local_error_reset_max = 1000
+    l.tuning.nuisance_max = 1000
+    let mut p = server(l, 65535)
+    let mut next_id: u32 = 1
+    // Independent oracle: live handler work ids accepted by Head and not yet released.
+    let mut oracle_work: List[u32] = list.new()
+    for op in sc.ops {
+        let ev_from = list.len(p.events)
+        match op {
+            OpenStream => {
+                let id = next_id
+                next_id += 2
+                let at_cap = list.len(oracle_work) >= sc.cap
+                remote_headers(mut p, id, common("GET"), true)
+                if at_cap {
+                    let mut refused = false
+                    for k in ev_from .. list.len(p.events) {
+                        if let StreamError(stream, code: RefusedStream,
+                            why: Refused) = p.events[k] {
+                            if stream == id {
+                                refused = true
+                            }
+                        }
+                        if let Head(stream, ..) = p.events[k] {
+                            if stream == id {
+                                return Error(string.from(
+                                    "A4 breached: Head accepted while live handler work at cap"))
+                            }
+                        }
+                    }
+                    if !refused {
+                        return Error(string.from(
+                            "stream past work cap not refused with REFUSED_STREAM"))
+                    }
+                } else {
+                    let mut accepted = false
+                    for k in ev_from .. list.len(p.events) {
+                        if let Head(stream, ..) = p.events[k] {
+                            if stream == id {
+                                accepted = true
+                            }
+                        }
+                    }
+                    if !accepted {
+                        return Error(string.from("honest stream below work cap was not accepted"))
+                    }
+                    list.push(mut oracle_work, id)
+                }
+            },
+            PeerResetWork(pick) => if list.len(oracle_work) > 0 {
+                let id = oracle_work[pick % list.len(oracle_work)]
+                let mut b: Bytes = list.new()
+                frame.write_rst_stream(id, 0x8, mut b)
+                push(mut p, b)
+            },
+            ProvokeWindowOverflow(pick) => if list.len(oracle_work) > 0 {
+                let id = oracle_work[pick % list.len(oracle_work)]
+                window_update_raw(mut p, id, 2147483647)
+            },
+            ProvokeZeroWindow(pick) => if list.len(oracle_work) > 0 {
+                let id = oracle_work[pick % list.len(oracle_work)]
+                window_update_raw(mut p, id, 0)
+            },
+            ProvokeHalfClosedData(pick) => if list.len(oracle_work) > 0 {
+                let id = oracle_work[pick % list.len(oracle_work)]
+                remote_data(mut p, id, b"x", false)
+            },
+            ReleaseWork(pick) => if list.len(oracle_work) > 0 {
+                let idx = pick % list.len(oracle_work)
+                let id = list.swap_remove(mut oracle_work, idx)
+                if engine.state(p.c, id) != Closed {
+                    let _ = engine.send_headers(mut p.c, id, text_fields(b":status: 200\n"), true,
+                        mut p.out)
+                }
+                if !engine.release_stream(mut p.c, id) {
+                    return Error(string.from("release_stream returned false for live work"))
+                }
+            },
+        }
+        if list.len(oracle_work) > sc.cap || engine.live_work(p.c) > sc.cap {
+            return Error(string.from("A4 breached: live handler work exceeded cap"))
+        }
+        if engine.live_work(p.c) != list.len(oracle_work) {
+            return Error(string.from("engine.live_work diverged from oracle"))
+        }
+        engine.drained(mut p.c)
+    }
+    Ok(())
+}
+
+@test
+pub fn engine_a4_work_coupled_credit_caps_live_work() -> Result[(), String] {
+    let mut c = std.prop.config()
+    c.cases = 200
+    c.case_bytes = 16777216
+    match std.prop.check(c, std.prop.make(draw_a4_script, show_a4_script), check_a4_script) {
+        Ok(()) => Ok(()),
+        Error(()) => Error(string.from("A4 work-coupled credit law falsified")),
+    }
+}
+
+/// Anti-DoS limits: pending_reset_max (20), local_error_reset_max (256), monotonic
+/// MAX_MALFORMED_STREAMS_PER_CONN (32), and DataFrameBudget (25.6 KiB floor + empty cap).
+@test
+pub fn engine_anti_dos_reset_malformed_and_data_frame_budgets() -> Result[(), String] {
+    // 1. pending_reset_max = 20 catches unreleased peer resets AND server-provoked resets.
+    let l = h2.limits()
+    let mut p = server(l, 65535)
+    for k in 1u32 .. 22 {
+        let id = 2 * k - 1
+        remote_headers(mut p, id, common("GET"), false)
+        if k % 2 == 1 {
+            let mut b: Bytes = list.new()
+            frame.write_rst_stream(id, 0x8, mut b)
+            push(mut p, b)
+        } else {
+            // MadeYouReset: provoke server-sent RST_STREAM via zero WINDOW_UPDATE.
+            window_update_raw(mut p, id, 0)
+        }
+        engine.drained(mut p.c)
+        if k <= 20 && p.err != None {
+            return fail(string.from("pending_reset_max"), string.from("failed before 21st reset"))
+        }
+    }
+    if !calm(p) {
+        return fail(string.from("pending_reset_max"), string.from("21st pending reset not calm"))
+    }
+    // 2. local_error_reset_max = 256 catches MadeYouReset even when handlers release work.
+    let mut l2 = h2.limits()
+    l2.tuning.nuisance_max = 2000
+    let mut q = server(l2, 65535)
+    for k in 1u32 .. 258 {
+        let id = 2 * k - 1
+        remote_headers(mut q, id, common("GET"), false)
+        window_update_raw(mut q, id, 0)
+        let _ = engine.release_stream(mut q.c, id)
+        engine.drained(mut q.c)
+        if k <= 256 && q.err != None {
+            return fail(string.from("local_error_reset_max"), string.from("failed before 257th"))
+        }
+    }
+    if !calm(q) {
+        return fail(string.from("local_error_reset_max"), string.from("257th local reset not calm"))
+    }
+    // 3. MAX_MALFORMED_STREAMS_PER_CONN = 32 is monotonic across valid streams and ticks.
+    let mut m = server(h2.limits(), 65535)
+    let mut mid: u32 = 1
+    for k in 1u64 .. 34 {
+        // Malformed request head (uppercase field name).
+        remote_headers(mut m, mid, string.from(":method: GET\n:scheme: http\n:path: /\nBad: 1\n"),
+            true)
+        mid += 2
+        // Interleave a valid stream and a tick: must NOT reset malformed_streams.
+        if k <= 32 {
+            if m.err != None {
+                return fail(string.from("malformed_streams"), string.from("failed before 33rd"))
+            }
+            remote_headers(mut m, mid, common("GET"), true)
+            let _ = engine.release_stream(mut m.c, mid)
+            mid += 2
+            engine.tick(mut m.c)
+            engine.drained(mut m.c)
+        }
+    }
+    if !calm(m) {
+        return fail(string.from("malformed_streams"), string.from("33rd malformed stream not calm"))
+    }
+    // 4. DataFrameBudget: Auto has 25,600 B floor; Fixed(25600) stops 101st 1-byte DATA frame.
+    if h2.resolve_data_frame_budget(Auto, 65535) != 32767 || h2.resolve_data_frame_budget(Auto,
+        4096) != 25600 || h2.resolve_data_frame_budget(Fixed(25600), 1048576) != 25600 {
+        return fail(string.from("data_frame_budget"), string.from("Auto floor or Fixed mismatch"))
+    }
+    let mut l3 = h2.limits()
+    l3.tuning.data_frame_budget = Fixed(25600)
+    let mut d = server(l3, 65535)
+    remote_headers(mut d, 1, common("POST"), false)
+    // 100 frames of 1 byte cost 100 * (256 - 1) = 25,500 <= 25,600; 101st needs 255 > 100.
+    for k in 1u64 .. 102 {
+        remote_data(mut d, 1, b"a", false)
+        engine.consumed(mut d.c, 1, 1, mut d.out)
+        engine.drained(mut d.c)
+        if k <= 100 && d.err != None {
+            return fail(string.from("data_frame_budget"), string.from(
+                "failed before 101st tiny DATA"))
+        }
+    }
+    if !calm(d) {
+        return fail(string.from("data_frame_budget"), string.from("101st tiny DATA not calm"))
+    }
+    // Large DATA frames replenish tiny-DATA budget, but do NOT replenish empty_data_max.
+    let mut d2 = server(l3, 65535)
+    remote_headers(mut d2, 1, common("POST"), false)
+    for _ in 0u64 .. 100 {
+        remote_data(mut d2, 1, list.new(), false)
+        remote_data(mut d2, 1, xs(1024), false)
+        engine.consumed(mut d2.c, 1, 1024, mut d2.out)
+        engine.drained(mut d2.c)
+    }
+    if d2.err != None {
+        return fail(string.from("empty_data_max"), string.from("failed within 100 empty frames"))
+    }
+    remote_data(mut d2, 1, list.new(), false)
+    if !calm(d2) {
+        return fail(string.from("empty_data_max"), string.from("101st empty DATA not calm"))
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// A17: RFC 9218 Priority parsing, PRIORITY_UPDATE (0x10), and H2O high/low scheduler.
+@test
+pub fn absprio_rfc9218_parsing_and_scheduling_order() -> Result[(), String] {
+    // RFC 9218 §4 & RFC 8941 dictionary parsing oracle.
+    if absprio.parse(b"") != absprio.Priority(urgency: 3, incremental: false) {
+        return fail(string.from("absprio"), string.from("empty field not default"))
+    }
+    if absprio.parse(b"u=0") != absprio.Priority(urgency: 0, incremental: false) {
+        return fail(string.from("absprio"), string.from("u=0"))
+    }
+    if absprio.parse(b"u=7, i") != absprio.Priority(urgency: 7, incremental: true) {
+        return fail(string.from("absprio"), string.from("u=7, i"))
+    }
+    if absprio.parse(b"i=?1, u=2;foo=bar, extra=\"a, b\", list=(1 2)") != absprio.Priority(
+        urgency: 2, incremental: true) {
+        return fail(string.from("absprio"), string.from("complex valid dictionary"))
+    }
+    if absprio.parse(b"u=1, u=5, i, i=?0") != absprio.Priority(urgency: 5, incremental: false) {
+        return fail(string.from("absprio"), string.from("duplicate keys last-wins"))
+    }
+    if absprio.parse(b"u=8, i=?1") != absprio.Priority(urgency: 3, incremental: true) {
+        return fail(string.from("absprio"), string.from("out-of-range u=8 not ignored"))
+    }
+    if absprio.parse(b"u=1, U=0") != absprio.Priority(urgency: 3, incremental: false) {
+        return fail(string.from("absprio"), string.from("syntax error did not ignore field"))
+    }
+    // Engine integration: Priority header, PRIORITY_UPDATE before and after HEADERS, and
+    // caller set_priority on a mixed urgency set (RFC 9218 §7 oracle).
+    let mut p = server(h2.limits(), 65535)
+    // PRIORITY_UPDATE (0x10) before HEADERS for stream 5: u=1, i=?0 (overrides its header u=6).
+    let mut pu5: Bytes = list.new()
+    frame.write_priority_update(5, b"u=1", mut pu5)
+    push(mut p, pu5)
+    // Stream 1: default priority (u=3, i=false).
+    remote_headers(mut p, 1, common("GET"), true)
+    // Stream 3: Priority header u=3, i (incremental).
+    remote_headers(mut p, 3, with(common("GET"), "priority: u=3, i\n"), true)
+    // Stream 5: Priority header u=6, i — overridden by prior PRIORITY_UPDATE to u=1, i=false!
+    remote_headers(mut p, 5, with(common("GET"), "priority: u=6, i\n"), true)
+    // Stream 7: Priority header u=3, i (incremental, shares urgency 3 low with stream 3).
+    remote_headers(mut p, 7, with(common("GET"), "priority: u=3, i\n"), true)
+    // Stream 9: Priority header u=5; later promoted via PRIORITY_UPDATE after HEADERS to u=0.
+    remote_headers(mut p, 9, with(common("GET"), "priority: u=5\n"), true)
+    let mut pu9: Bytes = list.new()
+    frame.write_priority_update(9, b"u=0", mut pu9)
+    push(mut p, pu9)
+    // Stream 11: caller override to u=1, i=false (higher ID than stream 5 at urgency 1).
+    remote_headers(mut p, 11, common("GET"), true)
+    engine.set_priority(mut p.c, 11, absprio.priority(1, false))
+    if engine.stream_priority(p.c, 5) != absprio.priority(1, false) || engine.stream_priority(p.c,
+        9) != absprio.priority(0, false) {
+        return fail(string.from("absprio"), string.from("PRIORITY_UPDATE before/after HEADERS"))
+    }
+    // Schedule all six streams. Each stream has 2 chunks to send.
+    let all_ids: Inline[u32, 6] =[1, 3, 5, 7, 9, 11]
+    for id in all_ids {
+        engine.schedule_stream(mut p.c, id)
+    }
+    let mut left: Inline[u64, 12] =[0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2]
+    let mut order: List[u32] = list.new()
+    while let Some(id) = engine.next_scheduled(mut p.c) {
+        list.push(mut order, id)
+        let k: u64 = int.widen(id)
+        left[k] -= 1
+        if left[k] == 0 {
+            engine.unschedule_stream(mut p.c, id)
+        }
+    }
+    // RFC 9218 §7 oracle:
+    // - u=0: stream 9 runs to completion (9, 9)
+    // - u=1 non-incremental: lowest ID first (5, 5), then (11, 11)
+    // - u=3 high (non-incremental): stream 1 runs to completion (1, 1)
+    // - u=3 low (incremental): streams 3 and 7 interleave round-robin (3, 7, 3, 7)
+    let want: Inline[u32, 12] =[9, 9, 5, 5, 11, 11, 1, 1, 3, 7, 3, 7]
+    if list.len(order) != 12 {
+        return fail(string.from("absprio"), string.from("wrong scheduled chunk count"))
+    }
+    for i in 0u64 .. 12 {
+        if order[i] != want[i] {
+            return fail(string.from("absprio"), string.from(
+                "DATA schedule order violated RFC 9218 §7"))
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// A18: RFC 9113 §6.8 two-phase GOAWAY: GOAWAY(2^31-1) + PING -> GOAWAY(last_stream_id).
+@test
+pub fn engine_two_phase_goaway_completes_accepted_and_rejects_above() -> Result[(), String] {
+    let mut p = server(h2.limits(), 65535)
+    remote_headers(mut p, 1, common("GET"), true)
+    let from1 = list.len(p.out)
+    engine.begin_goaway(mut p.c, engine.GRACEFUL_SHUTDOWN_PING, mut p.out)
+    if !engine.draining(p.c) {
+        return fail(string.from("goaway2"), string.from("not draining after begin_goaway"))
+    }
+    // Phase 1 wrote GOAWAY(2^31-1, NO_ERROR) followed by PING(GRACEFUL_SHUTDOWN_PING).
+    let h1 = frame.read_header(p.out, from1)
+    let raw_last1: u32 = list.word_be(p.out, from1 + 9)
+    let last1 = raw_last1 & 0x7fffffff
+    let code1: u32 = list.word_be(p.out, from1 + 13)
+    let h2f = frame.read_header(p.out, from1 + 17)
+    if h1.kind != frame.GOAWAY || last1 != 2147483647 || code1 != 0 || h2f.kind != frame.PING ||
+        h2f.flags != 0 {
+        return fail(string.from("goaway2"), string.from("phase 1 did not send GOAWAY(2^31-1)+PING"))
+    }
+    // In-flight stream 3 arrives before PING ACK: MUST still be accepted (RFC 9113 §6.8).
+    let ev_before = list.len(p.events)
+    remote_headers(mut p, 3, common("GET"), true)
+    if p.events[ev_before] != Head(stream: 3, end_stream: true) {
+        return fail(string.from("goaway2"), string.from(
+            "in-flight stream 3 refused during phase 1"))
+    }
+    // Client ACKs the PING -> engine automatically emits Phase 2 GOAWAY(3, NO_ERROR).
+    let from2 = list.len(p.out)
+    let mut pong: Bytes = list.new()
+    frame.write_ping(true, engine.GRACEFUL_SHUTDOWN_PING, mut pong)
+    push(mut p, pong)
+    if engine.draining(p.c) {
+        return fail(string.from("goaway2"), string.from("still draining after PING ACK"))
+    }
+    let h3 = frame.read_header(p.out, from2)
+    let raw_last2: u32 = list.word_be(p.out, from2 + 9)
+    let last2 = raw_last2 & 0x7fffffff
+    let code2: u32 = list.word_be(p.out, from2 + 13)
+    if h3.kind != frame.GOAWAY || last2 != 3 || code2 != 0 {
+        return fail(string.from("goaway2"), string.from("phase 2 did not send GOAWAY(3, NO_ERROR)"))
+    }
+    // Stream 5 (> 3) arrives after Phase 2: ignored and never runs; peer_last stays 3.
+    let ev_after = list.len(p.events)
+    remote_headers(mut p, 5, common("GET"), true)
+    if p.events[ev_after] != Ignored || engine.state(p.c, 5) != Idle {
+        return fail(string.from("goaway2"), string.from("stream above last_stream_id ran"))
+    }
+    // Accepted streams 1 and 3 complete cleanly; quiescent only after work is released.
+    let ok200 = text_fields(b":status: 200\n")
+    result.unwrap(engine.send_headers(mut p.c, 1, ok200, true, mut p.out))
+    result.unwrap(engine.send_headers(mut p.c, 3, ok200, true, mut p.out))
+    if engine.quiescent(p.c) {
+        return fail(string.from("goaway2"), string.from("quiescent before handler work released"))
+    }
+    let _ = engine.release_stream(mut p.c, 1)
+    let _ = engine.release_stream(mut p.c, 3)
+    if !engine.quiescent(p.c) {
+        return fail(string.from("goaway2"), string.from(
+            "not quiescent after all streams completed"))
+    }
+    // Timeout fallback path: finish_goaway without PING ACK also emits GOAWAY(last_stream_id).
+    let mut q = server(h2.limits(), 65535)
+    remote_headers(mut q, 1, common("GET"), true)
+    engine.begin_goaway(mut q.c, engine.GRACEFUL_SHUTDOWN_PING, mut q.out)
+    let qfrom = list.len(q.out)
+    engine.finish_goaway(mut q.c, mut q.out)
+    let qh = frame.read_header(q.out, qfrom)
+    let raw_qlast: u32 = list.word_be(q.out, qfrom + 9)
+    let qlast = raw_qlast & 0x7fffffff
+    if qh.kind != frame.GOAWAY || qlast != 1 || engine.draining(q.c) {
+        return fail(string.from("goaway2"), string.from(
+            "timeout finish_goaway did not emit GOAWAY(1)"))
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// A19: Idle connection memory cap (<= 16,384 B) across all three reference tunings.
+fn check_idle_cap(label: String, l: h2.Limits) -> Result[(), String] {
+    let cap: u64 = 16384
+    let res = engine.reservation(l)
+    if res > cap {
+        return fail(label, string.from("engine.reservation exceeds 16,384 B"))
+    }
+    // Connection constructs inside exact engine.reservation(l).
+    let mut c = result.unwrap(bound bytes res {
+        result.unwrap(engine.new(Server, l))
+    })
+    let mut out: Bytes = list.new()
+    engine.start(mut c, mut out)
+    if engine.retained_bytes(c) > cap {
+        return fail(label, string.from("initial idle retained_bytes exceeds 16,384 B"))
+    }
+    // Serve a full request/response with dynamic HPACK fields, then return to idle.
+    let mut enc = hpack.encoder(l.tuning.header_table_size)
+    let mut wire: Bytes = list.new()
+    list.append(mut wire, string.as_bytes(frame.PREFACE))
+    frame.write_settings(list.new(), mut wire)
+    frame.write_settings_ack(mut wire)
+    let mut req_block: Bytes = list.new()
+    hpack.encode(mut enc, text_fields(string.as_bytes(with(common("GET"),
+        "x-custom-idle: populate-dynamic-table\n"))), mut req_block)
+    frame.write_block(1, req_block, 16384, true, mut wire)
+    let mut at: u64 = 0
+    loop {
+        match engine.receive(mut c, wire, mut at, mut out) {
+            Ok(NeedMore) => break,
+            Ok(Head(stream: 1, end_stream: true)) => {
+                engine.release_fields(mut c)
+                result.unwrap(engine.send_headers(mut c, 1, text_fields(
+                    b":status: 200\nx-resp: dynamic-entry\n"), true, mut out))
+                let _ = engine.release_stream(mut c, 1)
+            },
+            Ok(_) => {},
+            Error(_) => return fail(label, string.from("unexpected error serving idle check")),
+        }
+    }
+    if engine.retained_bytes(c) > cap {
+        return fail(label, string.from("post-request idle retained_bytes exceeds 16,384 B"))
+    }
+    Ok(())
+}
+
+@test
+pub fn engine_idle_memory_is_within_16kib_cap() -> Result[(), String] {
+    // 1. 32-stream default tuning (16 KiB header block & list, 4 KiB HPACK tables).
+    let mut t32 = h2.tuning()
+    t32.local_streams_max = 0
+    let l32 = h2.Limits(tuning: t32, max_concurrent_streams: 32)
+    check_idle_cap(string.from("32-stream default"), l32)?
+    // 2. Minimal tuning (0/0 HPACK tables, 4 KiB header block & list, 32 streams).
+    let mut tmin = h2.tuning()
+    tmin.header_table_size = 0
+    tmin.encoder_table_max = 0
+    tmin.header_block_max = 4096
+    tmin.max_header_list_size = 4096
+    tmin.local_streams_max = 0
+    let lmin = h2.Limits(tuning: tmin, max_concurrent_streams: 32)
+    check_idle_cap(string.from("minimal tuning"), lmin)?
+    // 3. Default h2.limits() (100 streams, 4 KiB HPACK tables, 16 KiB header block & list).
+    check_idle_cap(string.from("h2.limits()"), h2.limits())
 }

@@ -428,10 +428,9 @@ fn use_advertised_streams(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), Strin
             return Error("the handler ended a stream before the limit was reached")
         }
     }
-    // The 32 MiB budget pays 2 MiB for the I/O tasks and 256 KiB for output.
-    // The engine and the driver records take less than the remaining 768 KiB,
-    // so 29 one-MiB handler reservations fit and 30 do not.
-    if advertised != 29 {
+    let expected = funded_limits(options(), Server).max_concurrent_streams
+    let advertised_u64: u64 = int.widen(advertised)
+    if advertised_u64 != expected {
         return Error("default SETTINGS_MAX_CONCURRENT_STREAMS did not match the budget")
     }
     let extra: u32 = int.narrow(2 * count + 1)
@@ -450,6 +449,9 @@ fn default_options_fund_every_advertised_stream(tasks: Tasks) -> Result[(), Stri
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let o = options()
+    if o.task_bytes >= 33554432 {
+        return Error("default task_bytes is still 32 MiB or larger")
+    }
     let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
         clock: world.clock, tasks, o: take o, handler: hold_handler), serve_one)
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
@@ -474,28 +476,30 @@ fn default_options_fund_every_advertised_stream(tasks: Tasks) -> Result[(), Stri
 // the read buffer, so chunks waiting in the inbox cannot fail the reader. 4.0.0 charged
 // every chunk to the reader, which failed while the connection task was behind, and the
 // peer never saw the refusal.
-fn burst_past_the_limit(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
+fn burst_past_the_limit(mut r: ReadHalf, mut w: WriteHalf, expected: u64) -> Result[(),
+    String] waits {
     let mut start = client_preface()
     list.append(mut start, raw_frame(4, 0, 0, b""))
     if let Error(_) = put(mut w, start) {
         return Error("the client could not write its preface")
     }
-    // The I/O tasks cost 2 MiB less 8 KiB below the default and the budget is lower by
-    // as much, so the remainder funds the default's 29 handlers.
-    if advertised_streams(mut r)? != 29 {
+    let advertised_u64: u64 = int.widen(advertised_streams(mut r)?)
+    if advertised_u64 != expected {
         return Error("SETTINGS_MAX_CONCURRENT_STREAMS did not match the budget")
     }
-    // Streams 1 to 57 are the 29 within the limit; 59, 61 and 63 are past it.
+    let last_ok: u32 = int.narrow(2 * expected - 1)
+    let first_over: u32 = int.narrow(2 * expected + 1)
     let mut burst = raw_frame(4, 1, 0, b"")
-    for i in 0u32 .. 32 {
-        list.append(mut burst, raw_frame(1, 4, 2 * i + 1, get_head()))
+    for i in 0u64 .. expected + 3 {
+        let id: u32 = int.narrow(2 * i + 1)
+        list.append(mut burst, raw_frame(1, 4, id, get_head()))
     }
     if let Error(_) = put(mut w, burst) {
         return Error("the client could not write the burst")
     }
     let mut answered: u64 = 0
     let mut refused: u64 = 0
-    while answered < 29 || refused < 3 {
+    while answered < expected || refused < 3 {
         let Ok(take f) = read_frame(mut r) else {
             return Error("the server closed the connection")
         }
@@ -503,13 +507,13 @@ fn burst_past_the_limit(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String]
             return Error("the server sent GOAWAY")
         }
         if f.kind == 1 {
-            if f.stream > 57 {
+            if f.stream > last_ok {
                 return Error("the server answered a stream past the limit")
             }
             answered += 1
         }
         if f.kind == 3 {
-            if f.stream < 59 || get_u32(f.payload, 0) != 7 {
+            if f.stream < first_over || get_u32(f.payload, 0) != 7 {
                 return Error("the server reset a stream without REFUSED_STREAM past the limit")
             }
             refused += 1
@@ -526,6 +530,7 @@ fn a_burst_past_the_limit_is_refused_whatever_the_reader_budget(tasks: Tasks) ->
     let mut o = options()
     o.task_bytes = o.task_bytes - 2 * (o.io_bytes - 4096)
     o.io_bytes = 4096
+    let expected = funded_limits(o, Server).max_concurrent_streams
     let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
         clock: world.clock, tasks, o: take o, handler: hold_handler), serve_one)
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
@@ -534,7 +539,7 @@ fn a_burst_past_the_limit_is_refused_whatever_the_reader_budget(tasks: Tasks) ->
     let (take r, take w) = net.split(take socket)
     let mut reader = take r
     let mut writer = take w
-    let refused = burst_past_the_limit(mut reader, mut writer)
+    let refused = burst_past_the_limit(mut reader, mut writer, expected)
     let _ = (take reader, take writer)
     refused?
     let Ok(Ok(())) = task.join(take server) else {
@@ -845,7 +850,7 @@ fn expect_grpc_deadline(tasks: Tasks, started: bool, half_closed: bool) -> Resul
     if let Error(_) = put(mut writer, start) {
         return Error("the peer could not write the connection preface")
     }
-    let mut decoder = result.unwrap(hpack.decoder(4096, 16384))
+    let mut decoder = hpack.decoder(4096)
     if started {
         check_deadline_head(mut reader, mut decoder, true, false)?
         let data = await_frame(mut reader, 0, 1)?
@@ -1015,7 +1020,7 @@ fn expect_handler_failure(tasks: Tasks, configured: bool, started: bool, half_cl
     if let Error(_) = put(mut writer, start) {
         return Error("the peer could not write the connection preface")
     }
-    let mut decoder = result.unwrap(hpack.decoder(4096, 16384))
+    let mut decoder = hpack.decoder(4096)
     if started {
         check_deadline_head(mut reader, mut decoder, true, false)?
         let data = await_frame(mut reader, 0, 1)?
@@ -1400,6 +1405,73 @@ fn read_statuses(client: Client, clock: Clock, until: Until) -> Result[(), Strin
     Ok(())
 }
 
+/// Peer that sends a fatal GOAWAY(last_stream: 1, ENHANCE_YOUR_CALM) while stream 1 is
+/// still open, and holds the socket open until the client closes it.
+fn fatal_goaway_peer(take job: SilentServer) -> Result[(), String] waits {
+    let SilentServer(listener: take l, ..) = take job
+    let mut listener = take l
+    let Ok((take r, take w)) = accept_one(mut listener) else {
+        return Error("the scripted peer could not accept")
+    }
+    let mut reader = take r
+    let mut writer = take w
+    let Ok(_) = read_exact(mut reader, 24) else {
+        return Error("the client did not send its preface")
+    }
+    let mut settings = raw_frame(4, 0, 0, b"")
+    list.append(mut settings, raw_frame(4, 1, 0, b""))
+    if let Error(_) = put(mut writer, settings) {
+        return Error("the scripted peer could not send SETTINGS")
+    }
+    let _ = await_frame(mut reader, 1, 1)?
+    // GOAWAY(last_stream = 1, code = ENHANCE_YOUR_CALM = 0xb): stream 1 is NOT above
+    // last_stream, so only non-NO_ERROR GOAWAY handling terminates stream 1 and the conn.
+    if let Error(_) = put(mut writer, raw_frame(7, 0, 0, b"\x00\x00\x00\x01\x00\x00\x00\x0b")) {
+        return Error("the scripted peer could not write fatal GOAWAY")
+    }
+    loop {
+        if let Error(_) = read_frame(mut reader) {
+            return Ok(())
+        }
+    }
+}
+
+fn check_client_fatal_goaway(tasks: Tasks) -> Result[(), String] waits {
+    let world = law_world(tasks)
+    let (take listener, addr) = listen_law(world.net)?
+    let peer = task.spawn(tasks, bytes 1048576, SilentServer(listener: take listener,
+        clock: world.clock), fatal_goaway_peer)
+    let target = Target(addr, name: string.from(""), trust: System)
+    let mut o = options()
+    o.task_bytes = 8388608
+    let until = At(world.clock, 2000000000)
+    let Ok((take owner, take client)) = connect_cleartext(world.net, tasks, world.clock, target,
+        take o, until) else {
+        return Error("the client could not connect for fatal GOAWAY")
+    }
+    let Ok(take first) = open(client, request_head(), true, until) else {
+        return Error("the client could not open stream 1 for fatal GOAWAY")
+    }
+    let stream_outcome = next(first)
+    let _ = take first
+    let conn_outcome = close(take owner, until)
+    let Ok(take seen) = task.join(take peer) else {
+        return Error("the fatal GOAWAY peer task failed")
+    }
+    let _ = take world
+    seen?
+    match stream_outcome {
+        Error(GoAway(1, EnhanceYourCalm)) => {},
+        _ => return Error(
+            "fatal client GOAWAY did not fail an in-flight stream with GoAway(1, EnhanceYourCalm)"),
+    }
+    match conn_outcome {
+        Error(GoAway(1, EnhanceYourCalm)) => Ok(()),
+        _ => Error(
+            "fatal client GOAWAY did not end the connection with GoAway(1, EnhanceYourCalm)"),
+    }
+}
+
 @test
 fn a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes(tasks: Tasks) -> Result[(),
     String] waits {
@@ -1420,8 +1492,10 @@ fn a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes(tasks: Ta
     let Ok(take seen) = task.join(take peer) else {
         return Error("the scripted peer task failed")
     }
+    let _ = take world
     read?
-    take seen
+    seen?
+    check_client_fatal_goaway(tasks)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1515,11 +1589,14 @@ fn reset_flood(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
     if let Error(_) = put(mut w, start) {
         return Error("the client could not write its preface")
     }
-    if advertised_streams(mut r)? != 29 {
+    let advertised = advertised_streams(mut r)?
+    let expected = funded_limits(options(), Server).max_concurrent_streams
+    let advertised_u64: u64 = int.widen(advertised)
+    if advertised_u64 != expected {
         return Error("default SETTINGS_MAX_CONCURRENT_STREAMS did not match the budget")
     }
     let mut id: u32 = 1
-    for _ in 0u64 .. 28 {
+    for _ in 0u64 .. expected - 1 {
         open_blocked(mut r, mut w, id)?
         id += 2
     }
@@ -1603,4 +1680,255 @@ fn a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound(tasks: Tasks) 
         return Error("the server waited for a handler's clock instead of cancelling it")
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// Flush race: a peer that floods 500 HEADERS+RST_STREAM frames in one write without
+// reading first must still receive the server's GOAWAY(ENHANCE_YOUR_CALM) before EOF.
+fn blocked_flood_writer(mut w: WriteHalf) waits {
+    let mut flood = client_preface()
+    list.append(mut flood, raw_frame(4, 0, 0, b""))
+    list.append(mut flood, raw_frame(4, 1, 0, b""))
+    for i in 0u32 .. 500 {
+        let id = 1 + 2 * i
+        list.append(mut flood, raw_frame(1, 4, id, get_head()))
+        list.append(mut flood, raw_frame(3, 0, id, b"\x00\x00\x00\x08"))
+    }
+    let _ = put(mut w, flood)
+}
+
+@test
+fn goaway_is_flushed_while_peer_is_blocked_writing_a_reset_flood(tasks: Tasks) -> Result[(),
+    String] waits {
+    let world = law_world(tasks)
+    let (take listener, addr) = listen_law(world.net)?
+    let mut o = options()
+    o.task_bytes = 4194304
+    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
+        clock: world.clock, tasks, o: take o, handler: clock_blocked), serve_one)
+    let Ok(take socket) = host.connect(world.net, addr, Never) else {
+        return Error("the peer could not connect")
+    }
+    let (take r, take w) = net.split(take socket)
+    let mut reader = take r
+    let mut writer = take w
+    // Write the whole flood before reading a single byte (both directions fill on the
+    // 16-byte simulated pipe unless the server drains unread input while flushing GOAWAY).
+    blocked_flood_writer(mut writer)
+    let mut saw_calm = false
+    loop {
+        match read_frame(mut reader) {
+            Ok(f) => if f.kind == 7 && list.len(f.payload) >= 8 && get_u32(f.payload, 4) == 0xb {
+                saw_calm = true
+            },
+            Error(_) => break,
+        }
+    }
+    let _ = (take reader, take writer)
+    let joined = task.join(take server)
+    let _ = take world
+    if !saw_calm {
+        return Error("the blocked reset flooder did not observe GOAWAY(ENHANCE_YOUR_CALM)")
+    }
+    match joined {
+        Ok(Error(Protocol(e))) if e.code == EnhanceYourCalm => Ok(()),
+        _ => Error("the server did not end with ENHANCE_YOUR_CALM"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// RFC 9113 §6.8 two-phase graceful GOAWAY through serve_connection_with_stop.
+type ServeStopJob: send {
+    listener: Listener,
+    clock: Clock,
+    tasks: Tasks,
+    o: Options,
+    handler: fn(Clock, take Stream) waits,
+    stop: Receiver[Until]
+}
+
+fn serve_one_with_stop(take job: ServeStopJob) -> Result[(), Error] waits {
+    let ServeStopJob(listener: take l, clock, tasks, o: take o, handler, stop: take stop) = take job
+    let mut listener = take l
+    let (take r, take w) = match accept_one(mut listener) {
+        Ok(take halves) => take halves,
+        Error(e) => return Error(Net(e)),
+    }
+    serve_connection_with_stop(tasks, clock, take r, take w, take o, clock, handler, take stop)
+}
+
+fn delayed_ok_handler(clock: Clock, take s: Stream) waits {
+    let Ok(Head(..)) = next(s) else {
+        return
+    }
+    let delay: u64 = if stream_id(s) == 1 {
+        1500000000
+    } else {
+        200000000
+    }
+    host.sleep_until(clock, int.saturating_add(host.mono_ns(clock), delay))
+    let mut head = result.unwrap(hpack.fields(64, 1))
+    hpack.push(mut head, b":status", b"200", false)
+    let _ = respond(s, head, true)
+}
+
+fn check_two_phase(tasks: Tasks, ack_ping: bool) -> Result[(), String] waits {
+    let world = law_world(tasks)
+    let (take listener, addr) = listen_law(world.net)?
+    let (take stop_tx, take stop_rx): (Sender[Until], Receiver[Until]) = channel.new(1)
+    let o = options()
+    let server = task.spawn(tasks, bytes o.task_bytes, ServeStopJob(listener: take listener,
+        clock: world.clock, tasks, o: take o, handler: delayed_ok_handler, stop: take stop_rx),
+        serve_one_with_stop)
+    let Ok(take socket) = host.connect(world.net, addr, Never) else {
+        return Error("the peer could not connect")
+    }
+    let (take r, take w) = net.split(take socket)
+    let mut reader = take r
+    let mut writer = take w
+    start_request(mut writer)?
+    let _ = await_control(mut reader, 4, 0)?
+    let _ = await_control(mut reader, 4, 1)?
+    // Let stream 1 enter its handler, then initiate graceful shutdown at t = 10 ms.
+    host.sleep_until(world.clock, 10000000)
+    let _ = channel.try_send(stop_tx, At(world.clock, 5000000000))
+    let first_go = await_control(mut reader, 7, 0)?
+    if get_u32(first_go.payload, 0) != 0x7fffffff || get_u32(first_go.payload, 4) != 0 {
+        return Error("phase 1 did not send GOAWAY(2^31-1, NO_ERROR)")
+    }
+    let ping = await_control(mut reader, 6, 0)?
+    if ack_ping {
+        // Stream 3 arrives in flight before PING ACK and must be accepted.
+        if let Error(_) = put(mut writer, raw_frame(1, 5, 3, get_head())) {
+            return Error("could not write in-flight stream 3")
+        }
+        if let Error(_) = put(mut writer, raw_frame(6, 1, 0, ping.payload)) {
+            return Error("could not write PING ACK")
+        }
+    }
+    let second_go = await_control(mut reader, 7, 0)?
+    let want_last: u32 = if ack_ping {
+        3
+    } else {
+        1
+    }
+    if get_u32(second_go.payload, 0) != want_last || get_u32(second_go.payload, 4) != 0 {
+        return Error("phase 2 GOAWAY carried the wrong last_stream_id or error code")
+    }
+    if !ack_ping && host.mono_ns(world.clock) != 1010000000 {
+        return Error("unacknowledged shutdown PING was not capped at 1 s")
+    }
+    // Stream 5 arrives after phase 2 GOAWAY and must not run.
+    if let Error(_) = put(mut writer, raw_frame(1, 5, 5, get_head())) {
+        return Error("could not write rejected stream 5")
+    }
+    let mut got_1 = false
+    let mut got_3 = !ack_ping
+    while !got_1 || !got_3 {
+        let Ok(take f) = read_frame(mut reader) else {
+            return Error("connection closed before accepted streams completed")
+        }
+        if f.stream == 5 {
+            return Error("stream 5 above phase-2 GOAWAY was answered")
+        }
+        if f.kind == 1 && f.stream == 1 && f.flags & 1 != 0 {
+            got_1 = true
+        }
+        if f.kind == 1 && f.stream == 3 && f.flags & 1 != 0 {
+            got_3 = true
+        }
+    }
+    let _ = (take reader, take writer)
+    let joined = task.join(take server)
+    let _ = take world
+    match joined {
+        Ok(Ok(())) => Ok(()),
+        _ => Error("two-phase GOAWAY server did not close cleanly"),
+    }
+}
+
+@test
+fn two_phase_goaway_completes_accepted_streams_and_caps_ping_at_one_second(tasks: Tasks) -> Result[
+    (), String] waits {
+    check_two_phase(tasks, true)?
+    check_two_phase(tasks, false)
+}
+
+// ---------------------------------------------------------------------------------------
+// RFC 9218 extensible priorities order DATA frames on the wire.
+fn prio_body_handler(_clock: Clock, take s: Stream) waits {
+    let Ok(Head(..)) = next(s) else {
+        return
+    }
+    let mut head = result.unwrap(hpack.fields(64, 1))
+    hpack.push(mut head, b":status", b"200", false)
+    if let Ok(()) = respond(s, head, false) {
+        let _ = write(s, b"priority-payload", true)
+    }
+}
+
+@test
+fn rfc9218_priority_orders_data_on_the_wire(tasks: Tasks) -> Result[(), String] waits {
+    let world = law_world(tasks)
+    let (take listener, addr) = listen_law(world.net)?
+    let o = options()
+    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
+        clock: world.clock, tasks, o: take o, handler: prio_body_handler), serve_one)
+    let Ok(take socket) = host.connect(world.net, addr, Never) else {
+        return Error("the peer could not connect")
+    }
+    let (take r, take w) = net.split(take socket)
+    let mut reader = take r
+    let mut writer = take w
+    let mut start = client_preface()
+    // Hold DATA behind a zero initial stream window so all three handlers queue first.
+    list.append(mut start, raw_frame(4, 0, 0, b"\x00\x04\x00\x00\x00\x00"))
+    list.append(mut start, raw_frame(4, 1, 0, b""))
+    // Stream 1: u=5, Stream 3: u=1, Stream 5: u=3, i (then raised to u=0 via PRIORITY_UPDATE).
+    list.append(mut start, raw_frame(1, 5, 1,
+        b"\x82\x86\x84\x01\x09localhost\x00\x08priority\x03u=5"))
+    list.append(mut start, raw_frame(1, 5, 3,
+        b"\x82\x86\x84\x01\x09localhost\x00\x08priority\x03u=1"))
+    list.append(mut start, raw_frame(1, 5, 5,
+        b"\x82\x86\x84\x01\x09localhost\x00\x08priority\x06u=3, i"))
+    if let Error(_) = put(mut writer, start) {
+        return Error("could not write prioritized requests")
+    }
+    // Wait for all three response HEADERS (streams 1, 3, 5).
+    let mut heads: u64 = 0
+    while heads < 3 {
+        let Ok(take f) = read_frame(mut reader) else {
+            return Error("connection closed before response HEADERS")
+        }
+        if f.kind == 1 {
+            heads += 1
+        }
+    }
+    // Give handlers a tick to queue their DATA writes, then reprioritize stream 5 to u=0
+    // and open the stream window for all three at once.
+    host.sleep_until(world.clock, 50000000)
+    let mut release = raw_frame(0x10, 0, 0, b"\x00\x00\x00\x05u=0")
+    list.append(mut release, raw_frame(4, 0, 0, b"\x00\x04\x00\x00\xff\xff"))
+    if let Error(_) = put(mut writer, release) {
+        return Error("could not write PRIORITY_UPDATE and SETTINGS")
+    }
+    let mut order: List[u32] = list.new()
+    while list.len(order) < 3 {
+        let Ok(take f) = read_frame(mut reader) else {
+            return Error("connection closed before all three DATA frames arrived")
+        }
+        if f.kind == 0 && list.len(f.payload) > 0 {
+            list.push(mut order, f.stream)
+        }
+    }
+    let _ = (take reader, take writer)
+    let joined = task.join(take server)
+    let _ = take world
+    if order[0] != 5 || order[1] != 3 || order[2] != 1 {
+        return Error("DATA frames did not follow RFC 9218 priority order [5, 3, 1]")
+    }
+    match joined {
+        Ok(Ok(())) => Ok(()),
+        _ => Error("server did not close cleanly after priority test"),
+    }
 }

@@ -83,7 +83,7 @@ fn encode_step(label: String, mut e: hpack.Encoder, prefix: Bytes, v: Vector) ->
 }
 
 fn fresh(table_max: u64) -> hpack.Decoder {
-    result.unwrap(hpack.decoder(table_max, 16384))
+    hpack.decoder(table_max)
 }
 
 @test
@@ -113,7 +113,7 @@ pub fn rfc7541_c4_requests_with_huffman_decode_and_encode() -> Result[(), String
     decode_step("C.4.2", mut d, c_4_2())?
     decode_step("C.4.3", mut d, c_4_3())?
     // The encoder Huffman-codes exactly when shorter, which every C.4 string is.
-    let mut e = result.unwrap(hpack.encoder(4096))
+    let mut e = hpack.encoder(4096)
     encode_step("C.4.1 encode", mut e, b"", c_4_1())?
     encode_step("C.4.2 encode", mut e, b"", c_4_2())?
     encode_step("C.4.3 encode", mut e, b"", c_4_3())
@@ -137,7 +137,7 @@ pub fn rfc7541_c6_responses_with_huffman_decode_and_encode() -> Result[(), Strin
     decode_step("C.6.1", mut d, c_6_1())?
     decode_step("C.6.2", mut d, c_6_2())?
     decode_step("C.6.3", mut d, c_6_3())?
-    let mut e = result.unwrap(hpack.encoder(256))
+    let mut e = hpack.encoder(256)
     encode_step("C.6.1 encode", mut e, b"\x3f\xe1\x01", c_6_1())?
     encode_step("C.6.2 encode", mut e, b"", c_6_2())?
     encode_step("C.6.3 encode", mut e, b"", c_6_3())

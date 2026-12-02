@@ -29,9 +29,9 @@ pub fn twin() -> Twin {
     let mut c = result.unwrap(engine.new(Server, h2.limits()))
     let mut out: Bytes = list.new()
     engine.start(mut c, mut out)
-    Twin(enc: result.unwrap(hpack.encoder(4096)), c: take c, out: take out, sent: list.new(),
-        trace: string.from(""), cursor: 0, dead: false, status: text_fields(b":status: 200\n"),
-        bodies: list.new(), run: false, run_stream: 0, run_len: 0, run_hash: 0)
+    Twin(enc: hpack.encoder(4096), c: take c, out: take out, sent: list.new(), trace: string.from(
+        ""), cursor: 0, dead: false, status: text_fields(b":status: 200\n"), bodies: list.new(),
+        run: false, run_stream: 0, run_len: 0, run_hash: 0)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -146,6 +146,7 @@ fn on_event(mut t: Twin, b: Bytes, ev: engine.Event) {
         PeerSettings => line(mut t, "peer-settings", 0),
         SettingsAcked => line(mut t, "settings-acked", 0),
         PeerPing => line(mut t, "ignored", 0),
+        PriorityUpdate(..) => line(mut t, "priority-update", 0),
         Ignored => line(mut t, "ignored", 0),
         NeedMore => {},
     }

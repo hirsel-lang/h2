@@ -71,7 +71,10 @@ pub fn frame_encoders_match_rfc9113_layouts() -> Result[(), String] {
         b"\x00\x00\x0a\x07\x00\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x01hi")?
     out = list.new()
     frame.write_window_update(9, 65536, mut out)
-    expect("WINDOW_UPDATE", out, 1, b"\x00\x00\x04\x08\x00\x00\x00\x00\x09\x00\x01\x00\x00")
+    expect("WINDOW_UPDATE", out, 1, b"\x00\x00\x04\x08\x00\x00\x00\x00\x09\x00\x01\x00\x00")?
+    out = list.new()
+    frame.write_priority_update(7, b"u=1, i", mut out)
+    expect("PRIORITY_UPDATE", out, 1, b"\x00\x00\x0a\x10\x00\x00\x00\x00\x00\x00\x00\x00\x07u=1, i")
 }
 
 @test

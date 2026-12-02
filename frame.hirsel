@@ -21,6 +21,9 @@ pub const WINDOW_UPDATE: u8 = 8
 
 pub const CONTINUATION: u8 = 9
 
+/// RFC 9218 §7.1: PRIORITY_UPDATE for request streams.
+pub const PRIORITY_UPDATE: u8 = 0x10
+
 pub const END_STREAM: u8 = 0x1
 
 pub const ACK: u8 = 0x1
@@ -48,6 +51,9 @@ pub const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x4
 pub const SETTINGS_MAX_FRAME_SIZE: u16 = 0x5
 
 pub const SETTINGS_MAX_HEADER_LIST_SIZE: u16 = 0x6
+
+/// RFC 9218 §2.1: SETTINGS_NO_RFC7540_PRIORITIES.
+pub const SETTINGS_NO_RFC7540_PRIORITIES: u16 = 0x9
 
 /// A frame header. The stream id's reserved bit is dropped on read and never written.
 pub type Header: key {
@@ -170,4 +176,11 @@ pub fn write_goaway(last_stream: u32, code: u32, debug: Bytes, mut out: Bytes) {
 pub fn write_window_update(stream: u32, increment: u32, mut out: Bytes) {
     header(4, WINDOW_UPDATE, 0, stream, mut out)
     list.put_word_be(mut out, increment & 0x7fffffff)
+}
+
+/// RFC 9218 §7.1: PRIORITY_UPDATE (0x10) on stream 0 for prioritized stream.
+pub fn write_priority_update(stream: u32, priority: Bytes, mut out: Bytes) {
+    header(4 + list.len(priority), PRIORITY_UPDATE, 0, 0, mut out)
+    list.put_word_be(mut out, stream & 0x7fffffff)
+    list.append(mut out, priority)
 }

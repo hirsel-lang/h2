@@ -50,21 +50,60 @@ pub fn code_of(n: u32) -> Code {
     }
 }
 
-/// The peer's settings as last applied, RFC 9113 §6.5.2.
+/// The peer's settings as last applied, RFC 9113 §6.5.2 and RFC 9218 §2.1.
 pub type Settings: key {
     header_table_size: u32,
     enable_push: bool,
     max_concurrent_streams: Option[u32],
     initial_window_size: u32,
     max_frame_size: u32,
-    max_header_list_size: Option[u32]
+    max_header_list_size: Option[u32],
+    no_rfc7540_priorities: bool
 }
 
 /// The RFC 9113 §6.5.2 initial values: 4096, push enabled, no stream limit, 65535, 16384,
-/// no header list limit.
+/// no header list limit, RFC 7540 priorities not disabled.
 pub fn initial_settings() -> Settings {
     Settings(header_table_size: 4096, enable_push: true, max_concurrent_streams: None,
-        initial_window_size: 65535, max_frame_size: 16384, max_header_list_size: None)
+        initial_window_size: 65535, max_frame_size: 16384, max_header_list_size: None,
+        no_rfc7540_priorities: false)
+}
+
+/// Default cap on peer-reset streams whose handler work is still unreleased.
+pub const DEFAULT_PENDING_RESET_MAX: u64 = 20
+
+/// Default cap on server-sent protocol-error resets per connection.
+pub const DEFAULT_LOCAL_ERROR_RESET_MAX: u64 = 256
+
+/// Default monotonic cap on malformed streams per connection.
+pub const MAX_MALFORMED_STREAMS_PER_CONN: u64 = 32
+
+/// Default payload size below which DATA frames consume framing-overhead budget.
+pub const DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD: u64 = 256
+
+/// Floor for Auto DataFrameBudget (25.6 KiB).
+pub const DEFAULT_DATA_FRAME_BUDGET_FLOOR: u64 = 25600
+
+/// Default cap on empty non-END_STREAM DATA frames per connection.
+pub const DEFAULT_EMPTY_DATA_MAX: u64 = 100
+
+/// Overhead budget for tiny DATA frames: Auto scales as max(25,600, connection_window / 2);
+/// Fixed(n) uses n directly.
+pub type DataFrameBudget: key = Auto | Fixed(u64)
+
+/// Resolves budget against connection_window.
+pub fn resolve_data_frame_budget(budget: DataFrameBudget, connection_window: u64) -> u64 {
+    match budget {
+        Fixed(n) => n,
+        Auto => {
+            let half = connection_window / 2
+            if half > DEFAULT_DATA_FRAME_BUDGET_FLOOR {
+                half
+            } else {
+                DEFAULT_DATA_FRAME_BUDGET_FLOOR
+            }
+        },
+    }
 }
 
 /// Engine settings shared by the standalone engine and the connection driver.
@@ -94,11 +133,24 @@ pub type Tuning: key {
     /// Nuisance frames allowed per tick window.
     nuisance_max: u64,
     /// GOAWAY debug bytes retained.
-    goaway_debug_max: u64
+    goaway_debug_max: u64,
+    /// Reset streams whose handler work is still unreleased before ENHANCE_YOUR_CALM.
+    pending_reset_max: u64,
+    /// Server-sent error resets per connection before ENHANCE_YOUR_CALM.
+    local_error_reset_max: u64,
+    /// Monotonic malformed streams per connection before ENHANCE_YOUR_CALM.
+    max_malformed_streams: u64,
+    /// Tiny DATA frame overhead budget (Auto = max(25600, connection_window / 2)).
+    data_frame_budget: DataFrameBudget,
+    /// DATA payload length below which frames charge data_frame_budget.
+    data_frame_overhead_threshold: u64,
+    /// Empty non-END_STREAM DATA frames allowed per connection.
+    empty_data_max: u64
 }
 
 /// Everything an engine advertises and everything it will ever hold. engine.new reserves
-/// storage from these settings once; nothing a peer sends changes an allocation.
+/// idle storage from these settings; active per-stream and header-block buffers are bounded
+/// by these caps and released when idle.
 pub type Limits: key {
     tuning: Tuning,
     /// Advertised SETTINGS_MAX_CONCURRENT_STREAMS: peer-initiated streams.
@@ -109,7 +161,12 @@ pub fn tuning() -> Tuning {
     Tuning(header_table_size: 4096, initial_window_size: 65535, connection_window: 1048576,
         max_frame_size: 16384, max_header_list_size: 16384, header_block_max: 16384,
         continuation_max: 8, encoder_table_max: 4096, local_streams_max: 100,
-        peer_closed_memory: 64, reaction_max: 128, nuisance_max: 400, goaway_debug_max: 256)
+        peer_closed_memory: 64, reaction_max: 128, nuisance_max: 400, goaway_debug_max: 256,
+        pending_reset_max: DEFAULT_PENDING_RESET_MAX,
+        local_error_reset_max: DEFAULT_LOCAL_ERROR_RESET_MAX,
+        max_malformed_streams: MAX_MALFORMED_STREAMS_PER_CONN, data_frame_budget: Auto,
+        data_frame_overhead_threshold: DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD,
+        empty_data_max: DEFAULT_EMPTY_DATA_MAX)
 }
 
 /// The standalone engine's defaults.
@@ -120,7 +177,8 @@ pub fn limits() -> Limits {
 pub type LimitField: key = HeaderTableSize | MaxConcurrentStreams | InitialWindowSize
     | ConnectionWindow | MaxFrameSize | MaxHeaderListSize | HeaderBlockMax | ContinuationMax
     | EncoderTableMax | LocalStreamsMax | PeerClosedMemory | ReactionMax | NuisanceMax
-    | GoawayDebugMax
+    | GoawayDebugMax | PendingResetMax | LocalErrorResetMax | MaxMalformedStreams
+    | DataFrameBudgetLimit | DataFrameOverheadThreshold | EmptyDataMax
 
 /// 2^31 - 1: the largest flow-control window and stream id.
 pub const WINDOW_MAX: u64 = 2147483647
@@ -134,8 +192,8 @@ pub const STORAGE_MAX: u64 = 1073741824
 /// The first field outside its range, checked in LimitField order, or Ok. Nothing is
 /// clamped. Advertised values fit their SETTINGS fields; windows are 2^31 - 1 at most and the
 /// connection window at least the RFC's initial 65535; max_frame_size is 16384 to 16777215;
-/// continuation_max is at most 255; reaction_max and nuisance_max are at least 1; sizing
-/// fields are at most STORAGE_MAX and header_block_max at least 1.
+/// continuation_max is at most 255; reaction_max, nuisance_max, reset/malformed/empty-data
+/// caps are at least 1; sizing fields are at most STORAGE_MAX and header_block_max at least 1.
 pub fn check_limits(l: Limits) -> Result[(), LimitField] {
     if l.tuning.header_table_size > STORAGE_MAX {
         return Error(HeaderTableSize)
@@ -178,6 +236,26 @@ pub fn check_limits(l: Limits) -> Result[(), LimitField] {
     }
     if l.tuning.goaway_debug_max > STORAGE_MAX {
         return Error(GoawayDebugMax)
+    }
+    if l.tuning.pending_reset_max < 1 || l.tuning.pending_reset_max > U32_MAX {
+        return Error(PendingResetMax)
+    }
+    if l.tuning.local_error_reset_max < 1 || l.tuning.local_error_reset_max > U32_MAX {
+        return Error(LocalErrorResetMax)
+    }
+    if l.tuning.max_malformed_streams < 1 || l.tuning.max_malformed_streams > U32_MAX {
+        return Error(MaxMalformedStreams)
+    }
+    if let Fixed(n) = l.tuning.data_frame_budget {
+        if n < 1 || n > STORAGE_MAX {
+            return Error(DataFrameBudgetLimit)
+        }
+    }
+    if l.tuning.data_frame_overhead_threshold > STORAGE_MAX {
+        return Error(DataFrameOverheadThreshold)
+    }
+    if l.tuning.empty_data_max < 1 || l.tuning.empty_data_max > U32_MAX {
+        return Error(EmptyDataMax)
     }
     Ok(())
 }
