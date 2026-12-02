@@ -26,23 +26,37 @@ pub fn hpack_refuses_desyncing_blocks() -> Result[(), String] {
     // §4.2: a size update follows no field of the block, and is at most the allowed size.
     refusal("size update after a field", b"\x82\x20", SizeUpdateMisplaced)?
     refusal("size update to 4097 above the default 4096", b"\x3f\xe2\x1f", SizeUpdateTooLarge)?
-    // §4.2: after a smaller SETTINGS_HEADER_TABLE_SIZE is acknowledged, the next block must
-    // open with a size update.
+    // §4.2: an explicit size update stays within the acknowledged limit, and reducing
+    // the limit clamps/evicts immediately even when the peer omits a size update.
     let mut d = hpack.decoder(4096)
-    hpack.allow(mut d, 1024)
-    refused_by("field before the owed size update", mut d, b"\x82", SizeUpdateMissing)?
+    let mut out = result.unwrap(hpack.fields(1024, 16))
+    // Seed three 48-byte entries (:authority = a.test, b.test, c.test -> 144 B).
+    let seed = b"\x41\x06a.test\x41\x06b.test\x41\x06c.test"
+    if hpack.decode(mut d, seed, 0, list.len(seed), 65536, mut out) != Ok(Whole) {
+        return fail("seed 144-byte dynamic table", "refused")
+    }
+    hpack.allow(mut d, 128)
+    // Empty block and indexed surviving entries decode without a size update; a.test is evicted.
+    if hpack.decode(mut d, b"", 0, 0, 65536, mut out) != Ok(Whole) {
+        return fail("empty block after allow(128) without size update", "refused")
+    }
+    let survive = b"\xbe\xbf"
+    if hpack.decode(mut d, survive, 0, 2, 65536, mut out) != Ok(Whole) || hpack.value(out, 0) !=
+        b"c.test" || hpack.value(out, 1) != b"b.test" {
+        return fail("surviving entries after allow(128) without size update", "wrong")
+    }
+    refused_by("stale evicted dynamic index after allow(128)", mut d, b"\xc0", Index)?
+    refused_by("size update above allow(128)", mut d, b"\x3f\x62\x82", SizeUpdateTooLarge)?
+    refused_by("mid-block size update after allow(128)", mut d, b"\x82\x3f\x61",
+        SizeUpdateMisplaced)?
     d = hpack.decoder(4096)
     hpack.allow(mut d, 1024)
-    refused_by("empty block owing a size update", mut d, b"", SizeUpdateMissing)?
-    d = hpack.decoder(4096)
-    hpack.allow(mut d, 1024)
-    refused_by("owed size update above the new allowance", mut d, b"\x3f\xe2\x07\x82",
+    refused_by("size update above the acknowledged limit", mut d, b"\x3f\xe2\x07\x82",
         SizeUpdateTooLarge)?
     d = hpack.decoder(4096)
     hpack.allow(mut d, 1024)
-    let mut out = result.unwrap(hpack.fields(1024, 16))
-    let paid = b"\x3f\xe1\x07\x82"
-    if hpack.decode(mut d, paid, 0, 4, 65536, mut out) != Ok(Whole) {
+    let updated = b"\x3f\xe1\x07\x82"
+    if hpack.decode(mut d, updated, 0, 4, 65536, mut out) != Ok(Whole) {
         return fail("size update to 1024 then :method GET", "refused")
     }
     // §5.1, §5.2: the block ends inside an instruction.

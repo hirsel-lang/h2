@@ -44,7 +44,8 @@ Pass the same scratch to `receive`, `open`, `send_headers` and `send_terminal_he
 fields of a HEADERS event through `engine.scratch_fields` before the next receive. Complete
 header blocks can decode directly from the input. The connection funds any partial block and
 its dynamic HPACK tables. When the peer acknowledges a smaller table size, the decoder
-releases the old backing immediately and still requires the HPACK size update on the wire.
+evicts entries above the limit and releases the old backing immediately, even when the peer
+omits an explicit HPACK dynamic table size update on its next header block.
 
 The receive engine returns one event at a time and describes DATA as a range of the input.
 Release consumed DATA with `engine.consumed`, then use `engine.write_credit` during a control

@@ -1456,9 +1456,9 @@ pub fn engine_settings_ack_reclaims_hpack_history() -> Result[(), String] {
     if engine.retained_bytes(p.c) + 5456 != before {
         return Error(string.from("ACK did not release the opening HPACK backing"))
     }
-    // Size update to 128 (31 + 97). Four 48-byte entries become the two newest.
-    push_frame(mut p, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 11,
-        b"\x3f\x61\x82\x86\x84\xbe")
+    // ACK alone evicts the two oldest of four 48-byte entries. The first
+    // HEADERS after ACK references the newest without a size update.
+    push_frame(mut p, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 11, b"\x82\x86\x84\xbe")
     if p.events[list.len(p.events) - 1] != Head(stream: 11, end_stream: true) || hpack.value(
         engine.scratch_fields(p.scratch), 3) != b"d.test" {
         return Error(string.from("ACK lost the newest legal dynamic entry"))
@@ -1468,9 +1468,34 @@ pub fn engine_settings_ack_reclaims_hpack_history() -> Result[(), String] {
         engine.scratch_fields(p.scratch), 3) != b"c.test" {
         return Error(string.from("reclaimed table lost the preceding legal dynamic entry"))
     }
-    push_frame(mut p, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 15, b"\x82\x86\x84\xc0")
+    // An incremental literal works without a size update and evicts c.test under the 128-byte cap.
+    push_frame(mut p, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 15,
+        b"\x82\x86\x84\x41\x06e.test")
+    if p.events[list.len(p.events) - 1] != Head(stream: 15, end_stream: true) || hpack.value(
+        engine.scratch_fields(p.scratch), 3) != b"e.test" {
+        return Error(string.from("ACK refused an incremental literal without a size update"))
+    }
+    push_frame(mut p, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 17, b"\x82\x86\x84\xbe")
+    if p.events[list.len(p.events) - 1] != Head(stream: 17, end_stream: true) || hpack.value(
+        engine.scratch_fields(p.scratch), 3) != b"e.test" {
+        return Error(string.from("post-ACK insertion did not become the newest entry"))
+    }
+    push_frame(mut p, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 19, b"\x82\x86\x84\xc0")
     if p.err != Some(engine.ConnError(code: Compression, why: Hpack(Index))) {
-        return Error(string.from("a dynamic entry evicted at ACK remained addressable"))
+        return Error(string.from("a dynamic entry beyond the 128-byte cap remained addressable"))
+    }
+    let mut oversized = server(l, 65535)
+    // 31 + 98 = 129, one byte over the acknowledged bound.
+    push_frame(mut oversized, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 1,
+        b"\x3f\x62\x82\x86\x84")
+    if oversized.err != Some(engine.ConnError(code: Compression, why: Hpack(SizeUpdateTooLarge))) {
+        return Error(string.from("ACK permitted an update above the advertised cap"))
+    }
+    let mut misplaced = server(l, 65535)
+    push_frame(mut misplaced, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 1,
+        b"\x82\x3f\x61\x86\x84")
+    if misplaced.err != Some(engine.ConnError(code: Compression, why: Hpack(SizeUpdateMisplaced))) {
+        return Error(string.from("ACK permitted a size update after a field"))
     }
     Ok(())
 }

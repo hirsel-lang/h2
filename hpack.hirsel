@@ -297,7 +297,6 @@ pub type HpackError: key =
     | Truncated
     | SizeUpdateTooLarge
     | SizeUpdateMisplaced
-    | SizeUpdateMissing
 
 /// Whole: every field is in out. Over(size): the decoded list's size passed list_max; out
 /// holds the fields that fit before it, and the block was still decoded to its end.
@@ -309,8 +308,7 @@ pub type Fit: key = Whole | Over(u64)
 pub opaque type Decoder: send {
     table: Table,
     allowed: u64,
-    ceiling: u64,
-    required_update: Option[u64]
+    ceiling: u64
 }
 
 /// The decoded length bound of one block of block_max bytes: Huffman's shortest code is
@@ -342,7 +340,7 @@ pub fn decoder(table_max: u64) -> Decoder {
         4096
     }
     let t = table(table_max, table_start)
-    Decoder(table: take t, allowed: table_start, ceiling: table_max, required_update: None)
+    Decoder(table: take t, allowed: table_start, ceiling: table_max)
 }
 
 /// The logical heap bytes currently retained by d's dynamic table.
@@ -350,17 +348,12 @@ pub fn decoder_retained(d: Decoder) -> u64 {
     table_retained(d.table)
 }
 
-/// Our SETTINGS_HEADER_TABLE_SIZE was acknowledged. Evict entries the peer cannot
-/// legally reference and reclaim the old ring now. The next block still owes the
-/// wire size update under RFC 7541 §4.2.
+/// Apply the acknowledged SETTINGS_HEADER_TABLE_SIZE immediately. The decoder
+/// evicts and reclaims storage even when the peer omits the HPACK size update.
 pub fn allow(mut d: Decoder, max: u64) {
     let allowed = std.order.min(max, d.ceiling)
     d.allowed = allowed
     if allowed < d.table.max {
-        d.required_update = Some(match d.required_update {
-            Some(previous) => std.order.min(previous, allowed),
-            None => allowed,
-        })
         set_max(mut d.table, allowed)
     }
     resize_table(mut d.table, allowed)
@@ -472,17 +465,8 @@ pub fn decode_with(mut d: Decoder, input: Bytes, at: u64, end: u64, list_max: u6
             if n > d.allowed {
                 return Error(SizeUpdateTooLarge)
             }
-            if let Some(low) = d.required_update {
-                if n > low {
-                    return Error(SizeUpdateTooLarge)
-                }
-            }
             set_max(mut d.table, n)
-            d.required_update = None
             continue
-        }
-        if let Some(_) = d.required_update {
-            return Error(SizeUpdateMissing)
         }
         fields_seen = true
         list.clear(mut buf)
@@ -524,10 +508,6 @@ pub fn decode_with(mut d: Decoder, input: Bytes, at: u64, end: u64, list_max: u6
         if indexing {
             insert(mut d.table, list.slice(buf, 0, name_end), list.slice(buf, name_end, value_end))
         }
-    }
-    if let Some(_) = d.required_update {
-        // An empty block still owes the update.
-        return Error(SizeUpdateMissing)
     }
     if over {
         Ok(Over(total))
