@@ -3,7 +3,7 @@ const STATIC_TEXT: String =
     ":authority:methodGET:methodPOST:path/:path/index.html:schemehttp:schemehttps:status200:status204:status206:status304:status400:status404:status500accept-charsetaccept-encodinggzip, deflateaccept-languageaccept-rangesacceptaccess-control-allow-originageallowauthorizationcache-controlcontent-dispositioncontent-encodingcontent-languagecontent-lengthcontent-locationcontent-rangecontent-typecookiedateetagexpectexpiresfromhostif-matchif-modified-sinceif-none-matchif-rangeif-unmodified-sincelast-modifiedlinklocationmax-forwardsproxy-authenticateproxy-authorizationrangerefererrefreshretry-afterserverset-cookiestrict-transport-securitytransfer-encodinguser-agentvaryviawww-authenticate"
 
 /// (name start, name length, value start, value length) in STATIC_TEXT, by index - 1.
-const STATIC_ENTRIES: Inline[(u16, u8, u16, u8), 61] =[(0, 10, 10, 0), (10, 7, 17, 3), (20, 7, 27,
+const STATIC_ENTRIES: Inline[(u16, u8, u16, u8), 61] = [(0, 10, 10, 0), (10, 7, 17, 3), (20, 7, 27,
     4), (31, 5, 36, 1), (37, 5, 42, 11), (53, 7, 60, 4), (64, 7, 71, 5), (76, 7, 83, 3), (86, 7, 93,
     3), (96, 7, 103, 3), (106, 7, 113, 3), (116, 7, 123, 3), (126, 7, 133, 3), (136, 7, 143, 3), (
     146, 14, 160, 0), (160, 15, 175, 13), (188, 15, 203, 0), (203, 13, 216, 0), (216, 6, 222, 0), (

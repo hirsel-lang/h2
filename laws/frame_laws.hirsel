@@ -60,7 +60,7 @@ pub fn frame_encoders_match_rfc9113_layouts() -> Result[(), String] {
     out = list.new()
     frame.write_settings_ack(mut out)
     expect("SETTINGS ACK", out, 1, b"\x00\x00\x00\x04\x01\x00\x00\x00\x00")?
-    let ping_data: Inline[u8, 8] =[1, 2, 3, 4, 5, 6, 7, 8]
+    let ping_data: Inline[u8, 8] = [1, 2, 3, 4, 5, 6, 7, 8]
     out = list.new()
     frame.write_ping(true, ping_data, mut out)
     expect("PING ACK", out, 1,

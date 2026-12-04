@@ -283,7 +283,7 @@ pub opaque type Scratch: send {
 }
 
 /// Default opaque payload for two-phase graceful GOAWAY PING.
-pub const GRACEFUL_SHUTDOWN_PING: Inline[u8, 8] =[0x68, 0x32, 0x67, 0x6f, 0x61, 0x77, 0x61, 0x79]
+pub const GRACEFUL_SHUTDOWN_PING: Inline[u8, 8] = [0x68, 0x32, 0x67, 0x6f, 0x61, 0x77, 0x61, 0x79]
 
 const PRIORITY_UPDATE_PAYLOAD_MAX: u64 = 256
 
@@ -397,8 +397,8 @@ pub fn active_reservation(l: h2.Limits) -> u64 {
     hpack.table_charge(decoder_storage(l)) + hpack.table_charge(l.tuning.encoder_table_max) +
         shrink_overlap + option.unwrap(charge.seq(1, l.tuning.header_block_max)) + option.unwrap(
         charge.seq(bytes[(u32, absprio.Priority)], pending_priority_cap(l))) + option.unwrap(
-        charge.seq(1, l.tuning.goaway_debug_max)) + option.unwrap(charge.seq(1,
-        PRIORITY_UPDATE_PAYLOAD_MAX))
+        charge.seq(1, l.tuning.goaway_debug_max)) + option.unwrap(
+        charge.seq(1, PRIORITY_UPDATE_PAYLOAD_MAX))
 }
 
 /// Exact logical heap bytes currently retained by c (persistent memory plus any populated
@@ -413,8 +413,8 @@ pub fn retained_bytes(c: Connection) -> u64 {
         total += option.unwrap(charge.seq(1, list.capacity(c.prio_buf)))
     }
     if list.len(c.pending_priorities) > 0 {
-        total += option.unwrap(charge.seq(bytes[(u32, absprio.Priority)], list.capacity(
-            c.pending_priorities)))
+        total += option.unwrap(
+            charge.seq(bytes[(u32, absprio.Priority)], list.capacity(c.pending_priorities)))
     }
     if list.len(c.debug) > 0 {
         total += option.unwrap(charge.seq(1, list.capacity(c.debug)))
@@ -1349,7 +1349,7 @@ fn on_fixed(mut c: Connection, mut p: StreamPool, h: frame.Header, mut out: Byte
     }
     if k == frame.PING {
         c.rx = RxHeader(got: 0)
-        let mut ping_data: Inline[u8, 8] =[0, 0, 0, 0, 0, 0, 0, 0]
+        let mut ping_data: Inline[u8, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
         for i in 0u64 .. 8 {
             ping_data[i] = c.carry[i]
         }
@@ -1494,8 +1494,8 @@ fn data_header(mut c: Connection, mut p: StreamPool, h: frame.Header, data: u64,
         if data > left {
             credit_conn(mut c, length, true, mut out)?
             skip(mut c, data + pad_after)
-            return Ok(Some(stream_error(mut c, mut p, id, Malformed(ContentLengthMismatch),
-                mut out)?))
+            return Ok(
+                Some(stream_error(mut c, mut p, id, Malformed(ContentLengthMismatch), mut out)?))
         }
         p.streams.rows[i].value.recv_length = Some(left - data)
     }

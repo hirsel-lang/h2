@@ -17,8 +17,8 @@ fn law_clock(take initial: std.sim.world.World) waits {
 fn law_network(take link: LawLink) waits {
     let LawLink(port: take port, tasks, net, clock, plan: take initial) = take link
     let mut plan = take initial
-    let mut network = std.sim.net.new(std.sim.net.Config(queue_bytes: 16, fragment_bytes: 3,
-        latency_ns: 0))
+    let mut network = std.sim.net.new(
+        std.sim.net.Config(queue_bytes: 16, fragment_bytes: 3, latency_ns: 0))
     std.sim.net.set_source(mut network, V4(127, 0, 0, 1))
     let _ = std.sim.net.serve(tasks, net, network, mut plan, clock, take port)
 }
@@ -36,8 +36,8 @@ fn law_world(tasks: Tasks) -> LawWorld {
     let plan = std.sim.world.detach(mut world)
     let ticker = task.spawn(tasks, bytes 65536, take world, law_clock)
     let (n, take port) = provide.net(bytes 4096)
-    let link = task.spawn(tasks, bytes 4194304, LawLink(port: take port, tasks, net: n, clock,
-        plan: take plan), law_network)
+    let link = task.spawn(tasks, bytes 4194304,
+        LawLink(port: take port, tasks, net: n, clock, plan: take plan), law_network)
     LawWorld(clock, net: n, ticker: take ticker, link: take link)
 }
 
@@ -192,8 +192,8 @@ fn a_missed_settings_ack_closes_with_settings_timeout_at_ten_seconds(tasks: Task
     String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
-    let peer = task.spawn(tasks, bytes 1048576, SilentServer(listener: take listener,
-        clock: world.clock), never_acks)
+    let peer = task.spawn(tasks, bytes 1048576,
+        SilentServer(listener: take listener, clock: world.clock), never_acks)
     let target = Target(addr, name: string.from(""), trust: System)
     let mut o = options()
     o.task_bytes = engine.reservation(h2.limits()) + 4194304
@@ -676,8 +676,8 @@ fn finish_early(tasks: Tasks, cause: EarlyEnd) -> Result[(), String] waits {
     } else {
         blocked_handler
     }
-    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
-        clock: world.clock, tasks, o: take o, handler), serve_one)
+    let server = task.spawn(tasks, bytes o.task_bytes,
+        ServeJob(listener: take listener, clock: world.clock, tasks, o: take o, handler), serve_one)
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
         return Error("the peer could not connect")
     }
@@ -689,8 +689,8 @@ fn finish_early(tasks: Tasks, cause: EarlyEnd) -> Result[(), String] waits {
     match cause {
         PeerGoAway => {
             // RFC 9113 §6.8: last stream 0 and INTERNAL_ERROR (0x2).
-            if let Error(_) = put(mut writer, raw_frame(7, 0, 0,
-                b"\x00\x00\x00\x00\x00\x00\x00\x02")) {
+            if let Error(_) = put(mut writer,
+                raw_frame(7, 0, 0, b"\x00\x00\x00\x00\x00\x00\x00\x02")) {
                 return Error("the peer could not write GOAWAY")
             }
             let mut rest: Bytes = list.with_capacity(1)
@@ -970,7 +970,7 @@ fn check_internal_headers(mut r: ReadHalf, mut d: hpack.Decoder, after_head: boo
         mut fields) {} else {
         return Error("the failure response failed HPACK decoding")
     }
-    let expected: Inline[(Bytes, Bytes), 4] =[(b":status", b"200"), (b"content-type",
+    let expected: Inline[(Bytes, Bytes), 4] = [(b":status", b"200"), (b"content-type",
         b"application/grpc"), (b"grpc-status", b"13"), (b"grpc-message", b"handler failed")]
     let skip: u64 = if after_head {
         2
@@ -1275,8 +1275,8 @@ fn keepalive_peer(take job: SilentServer) -> Result[(), String] waits {
 fn client_keepalive_runs_only_while_a_stream_is_active(tasks: Tasks) -> Result[(), String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
-    let peer = task.spawn(tasks, bytes 1048576, SilentServer(listener: take listener,
-        clock: world.clock), keepalive_peer)
+    let peer = task.spawn(tasks, bytes 1048576,
+        SilentServer(listener: take listener, clock: world.clock), keepalive_peer)
     let target = Target(addr, name: string.from(""), trust: System)
     let mut o = options()
     o.task_bytes = 8388608
@@ -1441,8 +1441,8 @@ fn fatal_goaway_peer(take job: SilentServer) -> Result[(), String] waits {
 fn check_client_fatal_goaway(tasks: Tasks) -> Result[(), String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
-    let peer = task.spawn(tasks, bytes 1048576, SilentServer(listener: take listener,
-        clock: world.clock), fatal_goaway_peer)
+    let peer = task.spawn(tasks, bytes 1048576,
+        SilentServer(listener: take listener, clock: world.clock), fatal_goaway_peer)
     let target = Target(addr, name: string.from(""), trust: System)
     let mut o = options()
     o.task_bytes = 8388608
@@ -1479,8 +1479,8 @@ fn a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes(tasks: Ta
     String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
-    let peer = task.spawn(tasks, bytes 1048576, SilentServer(listener: take listener,
-        clock: world.clock), status_peer)
+    let peer = task.spawn(tasks, bytes 1048576,
+        SilentServer(listener: take listener, clock: world.clock), status_peer)
     let target = Target(addr, name: string.from(""), trust: System)
     let mut o = options()
     o.task_bytes = 8388608
@@ -1887,12 +1887,12 @@ fn rfc9218_priority_orders_data_on_the_wire(tasks: Tasks) -> Result[(), String] 
     list.append(mut start, raw_frame(4, 0, 0, b"\x00\x04\x00\x00\x00\x00"))
     list.append(mut start, raw_frame(4, 1, 0, b""))
     // Stream 1: u=5, Stream 3: u=1, Stream 5: u=3, i (then raised to u=0 via PRIORITY_UPDATE).
-    list.append(mut start, raw_frame(1, 5, 1,
-        b"\x82\x86\x84\x01\x09localhost\x00\x08priority\x03u=5"))
-    list.append(mut start, raw_frame(1, 5, 3,
-        b"\x82\x86\x84\x01\x09localhost\x00\x08priority\x03u=1"))
-    list.append(mut start, raw_frame(1, 5, 5,
-        b"\x82\x86\x84\x01\x09localhost\x00\x08priority\x06u=3, i"))
+    list.append(mut start,
+        raw_frame(1, 5, 1, b"\x82\x86\x84\x01\x09localhost\x00\x08priority\x03u=5"))
+    list.append(mut start,
+        raw_frame(1, 5, 3, b"\x82\x86\x84\x01\x09localhost\x00\x08priority\x03u=1"))
+    list.append(mut start,
+        raw_frame(1, 5, 5, b"\x82\x86\x84\x01\x09localhost\x00\x08priority\x06u=3, i"))
     if let Error(_) = put(mut writer, start) {
         return Error("could not write prioritized requests")
     }

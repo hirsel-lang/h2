@@ -414,8 +414,8 @@ pub opaque type Nodes: send {
 pub fn nodes(capacity: u64) -> Result[Nodes, Capacity] {
     let mut rows: List[Node] = list.new()
     list.try_reserve(mut rows, capacity)?
-    list.fill(mut rows, capacity, Node(id: 0, urgency: 0, incremental: false, prev: NONE,
-        next: NONE))
+    list.fill(mut rows, capacity,
+        Node(id: 0, urgency: 0, incremental: false, prev: NONE, next: NONE))
     Ok(Nodes(rows: take rows))
 }
 

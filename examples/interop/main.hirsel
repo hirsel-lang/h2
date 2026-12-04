@@ -49,8 +49,8 @@ fn serve(n: Net, c: Clock, tasks: Tasks, d: Dir, r: Random, out: Stdout, tls: bo
         std.https.push_roots(mut roots, ca)
         result.unwrap(host.write(mut f, roots))
         result.unwrap(host.close(take f))
-        list.push(mut identities, result.unwrap(std.https.issue(mut ca, r, "localhost", names(
-            Address(V4(127, 0, 0, 1)), Dns("localhost")))))
+        list.push(mut identities, result.unwrap(std.https.issue(mut ca, r, "localhost",
+            names(Address(V4(127, 0, 0, 1)), Dns("localhost")))))
     }
     let (listener, addr) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 64))
     let mut listeners: List[Listener] = list.new()

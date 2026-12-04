@@ -175,7 +175,7 @@ fn draw_field(mut s: std.prop.Source) -> Field {
 }
 
 fn draw_script(mut s: std.prop.Source) -> Script {
-    let sizes: Inline[u64, 6] =[0, 31, 32, 100, 256, 4096]
+    let sizes: Inline[u64, 6] = [0, 31, 32, 100, 256, 4096]
     let encoder_storage = if std.prop.below(mut s, 2) == 0 {
         sizes[std.prop.below(mut s, 6)]
     } else {

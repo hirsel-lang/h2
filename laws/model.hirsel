@@ -426,7 +426,7 @@ fn engine_conforms(sc: StreamScript) -> Result[(), String] {
     let mut l = h2.limits()
     l.tuning.peer_closed_memory = 1
     let mut p = server(l, 65535)
-    let mut opened: Inline[bool, 2] =[false, false]
+    let mut opened: Inline[bool, 2] = [false, false]
     let mut trace: List[std.model.Seen[Act, Obs]] = list.new()
     for a in sc.acts {
         let o = apply(mut p, mut opened, a)

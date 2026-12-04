@@ -41,8 +41,8 @@ fn engines() -> Result[(), Exit] {
     field(mut request, ":scheme", "https")
     field(mut request, ":authority", "example.test")
     field(mut request, ":path", "/")
-    let stream = result.unwrap(h2.engine.open(mut client, mut pool, request, true, mut scratch,
-        mut c_out))
+    let stream = result.unwrap(
+        h2.engine.open(mut client, mut pool, request, true, mut scratch, mut c_out))
     deliver(mut c_out, mut server, mut pool, mut scratch, mut s_out, mut s_events)?
     deliver(mut s_out, mut client, mut pool, mut scratch, mut c_out, mut c_events)?
     deliver(mut c_out, mut server, mut pool, mut scratch, mut s_out, mut s_events)?
@@ -60,8 +60,8 @@ fn engines() -> Result[(), Exit] {
     field(mut response, ":status", "200")
     result.unwrap(h2.engine.send_headers(mut server, mut pool, stream, response, false, mut scratch,
         mut s_out))
-    let sent = result.unwrap(h2.engine.send_data(mut server, mut pool, stream, body, 0, 5, true,
-        1024, mut s_out))
+    let sent = result.unwrap(
+        h2.engine.send_data(mut server, mut pool, stream, body, 0, 5, true, 1024, mut s_out))
     if sent != 5 {
         return Error(Exit(status: 3))
     }
@@ -79,7 +79,7 @@ fn engines() -> Result[(), Exit] {
     }
     // The frame codec alone: a PING ACK round trip through the header reader.
     let mut ping: Bytes = list.new()
-    h2.frame.write_ping(true,[1, 2, 3, 4, 5, 6, 7, 8], mut ping)
+    h2.frame.write_ping(true, [1, 2, 3, 4, 5, 6, 7, 8], mut ping)
     let h = h2.frame.read_header(ping, 0)
     if h.kind != h2.frame.PING || h.flags != h2.frame.ACK || h.length != 8 {
         return Error(Exit(status: 5))
@@ -144,8 +144,8 @@ type SimLink: send {
 fn sim_network(take link: SimLink) waits {
     let SimLink(port: take port, tasks, net, clock, plan: take initial) = take link
     let mut plan = take initial
-    let mut network = std.sim.net.new(std.sim.net.Config(queue_bytes: 16, fragment_bytes: 3,
-        latency_ns: 0))
+    let mut network = std.sim.net.new(
+        std.sim.net.Config(queue_bytes: 16, fragment_bytes: 3, latency_ns: 0))
     std.sim.net.set_source(mut network, V4(127, 0, 0, 1))
     let _ = std.sim.net.serve(tasks, net, network, mut plan, clock, take port)
 }
@@ -205,8 +205,8 @@ fn served_state(tasks: Tasks) -> Result[(), Exit] waits {
     let plan = std.sim.world.detach(mut world)
     let ticker = task.spawn(tasks, bytes 65536, take world, sim_clock)
     let (n, take port) = provide.net(bytes 4096)
-    let link = task.spawn(tasks, bytes 4194304, SimLink(port: take port, tasks, net: n, clock,
-        plan: take plan), sim_network)
+    let link = task.spawn(tasks, bytes 4194304,
+        SimLink(port: take port, tasks, net: n, clock, plan: take plan), sim_network)
     let Ok((take listener, addr)) = host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 1) else {
         return Error(Exit(status: 6))
     }
@@ -214,8 +214,8 @@ fn served_state(tasks: Tasks) -> Result[(), Exit] waits {
     o.task_bytes = 8388608
     let app = App(greeting: string.from("hello"), clock, tasks)
     // serve keeps task_bytes and four io_bytes for each connection it accepts.
-    let server = task.spawn(tasks, bytes 16777216, ServerJob(listener: take listener, app: take app,
-        o: take o), run_server)
+    let server = task.spawn(tasks, bytes 16777216,
+        ServerJob(listener: take listener, app: take app, o: take o), run_server)
     let Ok(take body) = ask(n, tasks, clock, addr) else {
         return Error(Exit(status: 7))
     }

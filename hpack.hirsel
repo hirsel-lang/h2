@@ -275,8 +275,8 @@ fn insert(mut t: Table, nm: Bytes, val: Bytes) {
     let next = ring_write(mut t, mid, val)
     t.next = next
     let slot = (t.head + t.count) % list.len(t.entries)
-    let _ = list.set(mut t.entries, slot, Entry(at: int.narrow(at), name_len: int.narrow(list.len(
-        nm)), value_len: int.narrow(list.len(val))))
+    let _ = list.set(mut t.entries, slot, Entry(at: int.narrow(at),
+        name_len: int.narrow(list.len(nm)), value_len: int.narrow(list.len(val))))
     t.count += 1
     t.size += esize
 }

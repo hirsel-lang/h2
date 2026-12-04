@@ -106,7 +106,7 @@ fn connection_specific(n: Bytes) -> bool {
 
 /// Checks f as kind; the status and content-length of a valid head.
 fn check_fields(f: hpack.Fields, kind: Kind) -> Result[Shape, Fault] {
-    let mut seen: Inline[bool, 5] =[false, false, false, false, false]
+    let mut seen: Inline[bool, 5] = [false, false, false, false, false]
     let mut regular = false
     let mut length: Option[u64] = None
     let mut status: u16 = 0

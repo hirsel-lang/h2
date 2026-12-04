@@ -883,8 +883,8 @@ fn accept_stream[S: shareable + send](mut m: Machine, serving: Serving[S], id: u
     let i = list.len(m.streams) - 1
     let _ = deliver(mut m, i, Got(Head(take head, end_stream)))
     m.streams[i].ended = end_stream
-    let job = HandlerJob(serving: share_serving(serving), stream: take s, id, tx: channel.sender(
-        m.tx))
+    let job = HandlerJob(serving: share_serving(serving), stream: take s, id,
+        tx: channel.sender(m.tx))
     match task.try_spawn(m.tasks, bytes m.o.handler_bytes, take job, run_handler) {
         Ok(take t) => list.push(mut m.handlers, (id, take t)),
         Error(_) => {
@@ -953,13 +953,13 @@ fn pump(mut m: Machine) {
         if pos < end || data_ends {
             let avail = room(m)
             if avail < frame.HEADER_LEN || (pos < end && avail <= frame.HEADER_LEN) {
-                m.streams[i].sending = Some(Sending(body: take body, at: pos, ending: take ending,
-                    done: take done))
+                m.streams[i].sending = Some(
+                    Sending(body: take body, at: pos, ending: take ending, done: take done))
                 break
             }
             if pos < end && engine.send_room(m.c, m.pool, id) == 0 {
-                m.streams[i].sending = Some(Sending(body: take body, at: pos, ending: take ending,
-                    done: take done))
+                m.streams[i].sending = Some(
+                    Sending(body: take body, at: pos, ending: take ending, done: take done))
                 engine.unschedule_stream(mut m.c, mut m.pool, id)
                 continue
             }
@@ -978,8 +978,8 @@ fn pump(mut m: Machine) {
                     }
                     let complete = pos == end && (!data_ends || local_ended(m, id))
                     if !complete {
-                        m.streams[i].sending = Some(Sending(body: take body, at: pos,
-                            ending: take ending, done: take done))
+                        m.streams[i].sending = Some(
+                            Sending(body: take body, at: pos, ending: take ending, done: take done))
                         if engine.send_room(m.c, m.pool, id) == 0 {
                             engine.unschedule_stream(mut m.c, mut m.pool, id)
                         } else if n == 0 {
@@ -1054,8 +1054,8 @@ fn on_command[S: shareable + send](mut m: Machine, serving: Option[Serving[S]],
                 let mut buffer = take data
                 list.clear(mut buffer)
                 if got >= m.read_cap && m.read_cap < m.o.read_chunk {
-                    let next_cap = std.order.min(m.o.read_chunk, std.order.max(INIT_READ_BUF,
-                        m.read_cap * 2))
+                    let next_cap = std.order.min(m.o.read_chunk,
+                        std.order.max(INIT_READ_BUF, m.read_cap * 2))
                     m.read_cap = next_cap
                     m.read_buf = None
                 } else {
@@ -1102,8 +1102,8 @@ fn on_command[S: shareable + send](mut m: Machine, serving: Option[Serving[S]],
                 reply(ack, Error(Refused(Phase)))
                 return Ok(Go)
             }
-            m.streams[i].sending = Some(Sending(body: take body, at: 0, ending: take ending,
-                done: take ack))
+            m.streams[i].sending = Some(
+                Sending(body: take body, at: 0, ending: take ending, done: take ack))
             engine.schedule_stream(mut m.c, mut m.pool, id)
         },
         Consumed(id, n) => {
@@ -1118,8 +1118,8 @@ fn on_command[S: shareable + send](mut m: Machine, serving: Option[Serving[S]],
         Cancelling(id) => if let Some(i) = find(m, id) {
             abandon(mut m, i)
         },
-        Deadline(id, at, take expiry, take ack) => reply(ack, install_deadline(mut m, id, at,
-            take expiry)),
+        Deadline(id, at, take expiry, take ack) => reply(ack,
+            install_deadline(mut m, id, at, take expiry)),
         Reprioritize(id, prio, take ack) => {
             engine.set_priority(mut m.c, mut m.pool, id, prio)
             if m.role == Client {
@@ -1195,7 +1195,7 @@ fn client_keepalive(mut m: Machine, t: u64) -> Result[(), Error] {
             let _ = engine.fail(mut m.c, NoError, b"keepalive", mut m.out)
             return Error(Timeout)
         }
-        let mut data: Inline[u8, 8] =[0, 0, 0, 0, 0, 0, 0, 0]
+        let mut data: Inline[u8, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
         for i in 0u64 .. 8 {
             data[i] = int.narrow((t >> (8 * i)) & 0xff)
         }
@@ -1563,8 +1563,8 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
         },
     }
     let stopper: Option[Task[()]] = match take stop {
-        Some(take s) => match task.try_spawn(tasks, bytes 4096, StopJob(stop: take s,
-            tx: channel.sender(tx)), forward_stop) {
+        Some(take s) => match task.try_spawn(tasks, bytes 4096,
+            StopJob(stop: take s, tx: channel.sender(tx)), forward_stop) {
             Ok(take t) => Some(take t),
             Error(_) => None,
         },
@@ -1759,8 +1759,8 @@ pub fn serve_connection_with_stop[S: shareable + send](tasks: Tasks, clock: Cloc
     take stop: Receiver[Until]) -> Result[(), Error] waits {
     let limits = funded_limits(o, Server)
     let serving = Serving(state: arc.new(take state), run: handler)
-    serve_transport(tasks, clock, limits, false, take r, take w, take o, take serving, Some(
-        take stop))
+    serve_transport(tasks, clock, limits, false, take r, take w, take o, take serving,
+        Some(take stop))
 }
 
 fn serve_transport[S: shareable + send](tasks: Tasks, clock: Clock, limits: h2.Limits,
