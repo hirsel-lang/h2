@@ -1,35 +1,38 @@
 name: Package laws
+
 on:
   pull_request:
   push:
     branches: [main]
     tags: ['v*']
+  schedule:
+    - cron: '5 1 * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-jobs:
-  released-toolchain:
-    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
-    with:
-      package-allow: '{".":"Net,Clock,Tasks,Secret"}'
+concurrency:
+  group: laws-${{ github.ref }}
+  cancel-in-progress: true
 
+jobs:
   laws:
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@main
+    with:
+      allow: '{".":"Net,Clock,Tasks,Secret"}'
+      checks: tools/check-packed
+
+  interop:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@main
       - name: Fetch locked dependencies
         run: hirsel fetch . --locked
-      - name: Run the package laws
-        run: |
-          hirsel test . --locked --rerun --test-timeout 300
-      - name: Check the packed consumer and authority card
-        run: tools/check-packed
       - name: Install the interop peers (nghttp2, h2spec af83a65f)
         run: |
           set -eu
