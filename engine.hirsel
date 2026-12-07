@@ -4,6 +4,13 @@
 // clock and no ambient state. The caller owns shared stream and scratch storage.
 pub type StreamState: key = Idle | Open | HalfClosedLocal | HalfClosedRemote | Closed
 
+/// Observation of an incomplete frame header or header block on the receive path.
+/// NoHead: at a frame boundary, in the connection preface, inside a non-header frame, or dead.
+/// PartialFrameHeader: 1..3 bytes of a frame header arrived before its frame type is known.
+/// OpenHeaderBlock: a HEADERS frame (from its type byte onward), its fixed prefix, its
+/// fragment/padding, or its CONTINUATION lockstep is in progress before END_HEADERS completes.
+pub type HeadState: key = NoHead | PartialFrameHeader | OpenHeaderBlock
+
 pub type Refusal = BadLimit(h2.LimitField) | NoRoom(Capacity)
 
 pub type Event: key =
@@ -2513,6 +2520,35 @@ pub fn send_room(c: Connection, p: StreamPool, stream: u32) -> u64 {
 
 pub fn live_streams(c: Connection) -> u64 {
     c.live
+}
+
+/// Bounded read-only observation of whether an incomplete frame header or header block is
+/// currently open on c, derived directly from the receive decoder state.
+pub fn head_state(c: Connection) -> HeadState {
+    if let Some(_) = c.dead {
+        return NoHead
+    }
+    if let Continuation(..) = c.expect {
+        return OpenHeaderBlock
+    }
+    match c.rx {
+        RxBlock(..) => OpenHeaderBlock,
+        RxFixed(h, ..) => if h.kind == frame.HEADERS {
+            OpenHeaderBlock
+        } else {
+            NoHead
+        },
+        RxHeader(got) => if got == 0 {
+            NoHead
+        } else if got < 4 {
+            PartialFrameHeader
+        } else if c.carry[3] == frame.HEADERS {
+            OpenHeaderBlock
+        } else {
+            NoHead
+        },
+        _ => NoHead,
+    }
 }
 
 pub fn peer_settings(c: Connection) -> h2.Settings {

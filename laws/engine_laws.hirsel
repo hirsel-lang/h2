@@ -1657,3 +1657,134 @@ pub fn engine_credit_release_is_independent_of_response_output() -> Result[(), S
     }
     Ok(())
 }
+
+@test
+pub fn engine_head_state_tracks_partial_headers_and_continuations() -> Result[(), String] {
+    let l = h2.limits()
+    let mut p = peer(Server, l)
+    if engine.head_state(p.c) != NoHead {
+        return Error(string.from("fresh server reported an open head"))
+    }
+    let preface = string.as_bytes(frame.PREFACE)
+    push(mut p, list.slice(preface, 0, 10))
+    if engine.head_state(p.c) != NoHead {
+        return Error(string.from("partial connection preface reported an open head"))
+    }
+    let mut init: Bytes = list.new()
+    list.append(mut init, list.slice(preface, 10, list.len(preface)))
+    frame.write_settings(list.new(), mut init)
+    frame.write_settings_ack(mut init)
+    push(mut p, init)
+    if engine.head_state(p.c) != NoHead {
+        return Error(string.from("idle server after handshake reported an open head"))
+    }
+    // Partial frame header for a non-HEADERS frame (PING): 1..3 bytes are PartialFrameHeader,
+    // byte 4 (kind == PING) clears it back to NoHead.
+    let mut ping_frame: Bytes = list.new()
+    frame.write_ping(false, [1, 2, 3, 4, 5, 6, 7, 8], mut ping_frame)
+    push(mut p, list.slice(ping_frame, 0, 1))
+    if engine.head_state(p.c) != PartialFrameHeader {
+        return Error(string.from("first byte of frame header did not report PartialFrameHeader"))
+    }
+    push(mut p, list.slice(ping_frame, 1, 3))
+    if engine.head_state(p.c) != PartialFrameHeader {
+        return Error(string.from("three bytes of frame header did not report PartialFrameHeader"))
+    }
+    push(mut p, list.slice(ping_frame, 3, 5))
+    if engine.head_state(p.c) != NoHead {
+        return Error(string.from("non-HEADERS frame type did not clear PartialFrameHeader"))
+    }
+    push(mut p, list.slice(ping_frame, 5, list.len(ping_frame)))
+    if engine.head_state(p.c) != NoHead {
+        return Error(string.from("completed PING frame left an open head"))
+    }
+    // Split HEADERS (with PADDED | PRIORITY_FLAG, no END_HEADERS) + two CONTINUATIONs.
+    let mut block: Bytes = list.new()
+    hpack.encode(mut p.enc, request(), mut block)
+    let split1 = list.len(block) / 3
+    let split2 = (list.len(block) * 2) / 3
+    let mut h_payload: Bytes = list.new()
+    list.push(mut h_payload, 2)
+    list.put_word_be(mut h_payload, 0u32)
+    list.push(mut h_payload, 15)
+    list.append(mut h_payload, list.slice(block, 0, split1))
+    list.push(mut h_payload, 0)
+    list.push(mut h_payload, 0)
+    let mut h_frame: Bytes = list.new()
+    raw(mut h_frame, frame.HEADERS, frame.PADDED | frame.PRIORITY_FLAG | frame.END_STREAM, 1,
+        h_payload)
+    // Bytes 1..3 -> PartialFrameHeader; byte 4 (kind == HEADERS) -> OpenHeaderBlock.
+    push(mut p, list.slice(h_frame, 0, 3))
+    if engine.head_state(p.c) != PartialFrameHeader {
+        return Error(string.from("first 3 bytes of HEADERS did not report PartialFrameHeader"))
+    }
+    push(mut p, list.slice(h_frame, 3, 4))
+    if engine.head_state(p.c) != OpenHeaderBlock {
+        return Error(string.from("HEADERS type byte did not flip to OpenHeaderBlock"))
+    }
+    // Complete 9-byte header, waiting on PADDED + PRIORITY fixed prefix (RxFixed).
+    push(mut p, list.slice(h_frame, 4, 9))
+    if engine.head_state(p.c) != OpenHeaderBlock {
+        return Error(string.from("HEADERS fixed prefix wait did not report OpenHeaderBlock"))
+    }
+    // Mid-payload (RxBlock) and then completed HEADERS waiting for CONTINUATION (RxHeader(0)).
+    push(mut p, list.slice(h_frame, 9, 15 + 1))
+    if engine.head_state(p.c) != OpenHeaderBlock {
+        return Error(string.from("partial HEADERS payload did not report OpenHeaderBlock"))
+    }
+    push(mut p, list.slice(h_frame, 16, list.len(h_frame)))
+    if engine.head_state(p.c) != OpenHeaderBlock {
+        return Error(string.from("awaiting CONTINUATION did not report OpenHeaderBlock"))
+    }
+    // First CONTINUATION without END_HEADERS, split across frame header and payload.
+    let mut c1: Bytes = list.new()
+    raw(mut c1, frame.CONTINUATION, 0, 1, list.slice(block, split1, split2))
+    push(mut p, list.slice(c1, 0, 4))
+    if engine.head_state(p.c) != OpenHeaderBlock {
+        return Error(string.from("partial CONTINUATION header did not report OpenHeaderBlock"))
+    }
+    push(mut p, list.slice(c1, 4, list.len(c1)))
+    if engine.head_state(p.c) != OpenHeaderBlock {
+        return Error(string.from("non-terminal CONTINUATION closed OpenHeaderBlock"))
+    }
+    // Final CONTINUATION with END_HEADERS, split before its last payload byte.
+    let mut c2: Bytes = list.new()
+    raw(mut c2, frame.CONTINUATION, frame.END_HEADERS, 1, list.slice(block, split2, list.len(block)))
+    push(mut p, list.slice(c2, 0, list.len(c2) - 1))
+    if engine.head_state(p.c) != OpenHeaderBlock {
+        return Error(string.from("incomplete END_HEADERS CONTINUATION closed OpenHeaderBlock"))
+    }
+    push(mut p, list.slice(c2, list.len(c2) - 1, list.len(c2)))
+    if engine.head_state(p.c) != NoHead {
+        return Error(string.from("completed END_HEADERS CONTINUATION left head open"))
+    }
+    // Single padded HEADERS with END_HEADERS split before its final padding byte.
+    let mut p_payload: Bytes = list.new()
+    list.push(mut p_payload, 2)
+    list.append(mut p_payload, block)
+    list.push(mut p_payload, 0)
+    list.push(mut p_payload, 0)
+    let mut p_frame: Bytes = list.new()
+    raw(mut p_frame, frame.HEADERS, frame.PADDED | frame.END_HEADERS | frame.END_STREAM, 3,
+        p_payload)
+    push(mut p, list.slice(p_frame, 0, list.len(p_frame) - 1))
+    if engine.head_state(p.c) != OpenHeaderBlock {
+        return Error(string.from("padded END_HEADERS before final pad byte closed head early"))
+    }
+    push(mut p, list.slice(p_frame, list.len(p_frame) - 1, list.len(p_frame)))
+    if engine.head_state(p.c) != NoHead {
+        return Error(string.from("completed padded END_HEADERS left head open"))
+    }
+    // Failing a connection while a header block is open clears head_state to NoHead.
+    let mut partial: Bytes = list.new()
+    raw(mut partial, frame.HEADERS, 0, 5, list.slice(block, 0, 2))
+    push(mut p, partial)
+    if engine.head_state(p.c) != OpenHeaderBlock {
+        return Error(string.from("open HEADERS before fail did not report OpenHeaderBlock"))
+    }
+    let _ = engine.fail(mut p.c, Protocol, b"", mut p.out)
+    if engine.head_state(p.c) != NoHead {
+        return Error(string.from("failed connection still reported an open head"))
+    }
+    Ok(())
+}
