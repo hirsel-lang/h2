@@ -1749,7 +1749,8 @@ pub fn engine_head_state_tracks_partial_headers_and_continuations() -> Result[()
     }
     // Final CONTINUATION with END_HEADERS, split before its last payload byte.
     let mut c2: Bytes = list.new()
-    raw(mut c2, frame.CONTINUATION, frame.END_HEADERS, 1, list.slice(block, split2, list.len(block)))
+    raw(mut c2, frame.CONTINUATION, frame.END_HEADERS, 1,
+        list.slice(block, split2, list.len(block)))
     push(mut p, list.slice(c2, 0, list.len(c2) - 1))
     if engine.head_state(p.c) != OpenHeaderBlock {
         return Error(string.from("incomplete END_HEADERS CONTINUATION closed OpenHeaderBlock"))
