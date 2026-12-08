@@ -4,8 +4,12 @@ fn refusal(label: String, block: Bytes, want: hpack.HpackError) -> Result[(), St
     refused_by(label, mut d, block, want)
 }
 
-fn refused_by(label: String, mut d: hpack.Decoder, block: Bytes, want: hpack.HpackError) -> Result[
-    (), String] {
+fn refused_by(
+    label: String,
+    mut d: hpack.Decoder,
+    block: Bytes,
+    want: hpack.HpackError,
+) -> Result[(), String] {
     let mut out = result.unwrap(hpack.fields(1024, 16))
     match hpack.decode(mut d, block, 0, list.len(block), 65536, mut out) {
         Error(e) => if e == want {
@@ -41,18 +45,27 @@ pub fn hpack_refuses_desyncing_blocks() -> Result[(), String] {
         return fail("empty block after allow(128) without size update", "refused")
     }
     let survive = b"\xbe\xbf"
-    if hpack.decode(mut d, survive, 0, 2, 65536, mut out) != Ok(Whole) || hpack.value(out, 0) !=
-        b"c.test" || hpack.value(out, 1) != b"b.test" {
+    if hpack.decode(mut d, survive, 0, 2, 65536, mut out) != Ok(Whole)
+        || hpack.value(out, 0) != b"c.test"
+        || hpack.value(out, 1) != b"b.test" {
         return fail("surviving entries after allow(128) without size update", "wrong")
     }
     refused_by("stale evicted dynamic index after allow(128)", mut d, b"\xc0", Index)?
     refused_by("size update above allow(128)", mut d, b"\x3f\x62\x82", SizeUpdateTooLarge)?
-    refused_by("mid-block size update after allow(128)", mut d, b"\x82\x3f\x61",
-        SizeUpdateMisplaced)?
+    refused_by(
+        "mid-block size update after allow(128)",
+        mut d,
+        b"\x82\x3f\x61",
+        SizeUpdateMisplaced,
+    )?
     d = hpack.decoder(4096)
     hpack.allow(mut d, 1024)
-    refused_by("size update above the acknowledged limit", mut d, b"\x3f\xe2\x07\x82",
-        SizeUpdateTooLarge)?
+    refused_by(
+        "size update above the acknowledged limit",
+        mut d,
+        b"\x3f\xe2\x07\x82",
+        SizeUpdateTooLarge,
+    )?
     d = hpack.decoder(4096)
     hpack.allow(mut d, 1024)
     let updated = b"\x3f\xe1\x07\x82"
@@ -94,9 +107,11 @@ pub fn hpack_bomb_stops_storing_and_stays_in_sync() -> Result[(), String] {
     let mut out = result.unwrap(hpack.fields(list_max, list_max / hpack.FIELD_OVERHEAD))
     // The dynamic table allocates lazily on the first entry (4 KiB cap); the 4096
     // repeated references after it allocate nothing at all.
-    let r = result.unwrap(bound bytes hpack.table_charge(4096) {
-        hpack.decode_with(mut d, block, 0, list.len(block), list_max, mut scratch, mut out)
-    })
+    let r = result.unwrap(
+        bound bytes hpack.table_charge(4096) {
+            hpack.decode_with(mut d, block, 0, list.len(block), list_max, mut scratch, mut out)
+        },
+    )
     if r != Ok(Over(4097 * 4033)) {
         return fail("bomb", "not Over with the list's whole size")
     }
@@ -107,8 +122,8 @@ pub fn hpack_bomb_stops_storing_and_stays_in_sync() -> Result[(), String] {
     // table after the refusal.
     let mut wide = hpack.decoder(4096)
     let mut wide_out = result.unwrap(hpack.fields(0, 0))
-    if hpack.decode(mut wide, block, 0, list.len(block), 4611686018427387904, mut wide_out) != Ok(
-        Whole) {
+    if hpack.decode(mut wide, block, 0, list.len(block), 4611686018427387904, mut wide_out)
+        != Ok(Whole) {
         return fail("bomb oracle", "refused")
     }
     let _ = hpack.decode(mut d, next, 0, list.len(next), list_max, mut out)

@@ -247,40 +247,74 @@ fn reference() -> std.model.Model[Ref, Act] {
     let mut init: List[Ref] = list.new()
     list.push(mut init, Ref(st: [Idle, Idle], peer_last: 0, mem: None, dead: false, last: Quiet))
     let mut always: List[std.model.Always[Ref, Act]] = list.new()
-    list.push(mut always, std.model.Always(label: string.from("remembered is closed"), holds: fn(
-        prev: Ref, a: Act, next: Ref) -> bool {
-        match next.mem {
-            Some(Seen(k)) => next.st[k] == Closed,
-            Some(Ours(k)) => next.st[k] == Closed,
-            None => true,
-        }
-    }))
-    list.push(mut always, std.model.Always(label: string.from("no stream reopens"), holds: fn(
-        prev: Ref, a: Act, next: Ref) -> bool {
-        for k in 0u64 .. 2 {
-            if prev.st[k] == Closed && next.st[k] != Closed {
-                return false
-            }
-        }
-        true
-    }))
+    list.push(
+        mut always,
+        std.model.Always(
+            label: string.from("remembered is closed"),
+            holds: fn(prev: Ref, a: Act, next: Ref) -> bool {
+                match next.mem {
+                    Some(Seen(k)) => next.st[k] == Closed,
+                    Some(Ours(k)) => next.st[k] == Closed,
+                    None => true,
+                }
+            },
+        ),
+    )
+    list.push(
+        mut always,
+        std.model.Always(
+            label: string.from("no stream reopens"),
+            holds: fn(prev: Ref, a: Act, next: Ref) -> bool {
+                for k in 0u64 .. 2 {
+                    if prev.st[k] == Closed && next.st[k] != Closed {
+                        return false
+                    }
+                }
+                true
+            },
+        ),
+    )
     let mut sometimes: List[std.model.Sometimes[Ref]] = list.new()
-    list.push(mut sometimes, std.model.Sometimes(label: string.from("strict connection error"),
-        holds: fn(s: Ref) -> bool {
-        s.last == ConnErr(CODE_STREAM_CLOSED)
-    }))
-    list.push(mut sometimes, std.model.Sometimes(label: string.from("strict stream error"),
-        holds: fn(s: Ref) -> bool {
-        s.last == StreamErr(CODE_STREAM_CLOSED) && s.mem != None
-    }))
-    list.push(mut sometimes, std.model.Sometimes(label: string.from("minimal processing"),
-        holds: fn(s: Ref) -> bool {
-        s.last == Ignored && s.st[0] == Closed && s.mem != Some(Seen(0))
-    }))
-    std.model.Model(init: take init, start: Start, actions: ref_actions, step: ref_step, done: fn(
-        s: Ref) -> bool {
-        s.dead
-    }, always: take always, sometimes: take sometimes, sometimes_step: list.new(), show: show_act)
+    list.push(
+        mut sometimes,
+        std.model.Sometimes(
+            label: string.from("strict connection error"),
+            holds: fn(s: Ref) -> bool {
+                s.last == ConnErr(CODE_STREAM_CLOSED)
+            },
+        ),
+    )
+    list.push(
+        mut sometimes,
+        std.model.Sometimes(
+            label: string.from("strict stream error"),
+            holds: fn(s: Ref) -> bool {
+                s.last == StreamErr(CODE_STREAM_CLOSED) && s.mem != None
+            },
+        ),
+    )
+    list.push(
+        mut sometimes,
+        std.model.Sometimes(
+            label: string.from("minimal processing"),
+            holds: fn(s: Ref) -> bool {
+                s.last == Ignored && s.st[0] == Closed && s.mem != Some(Seen(0))
+            },
+        ),
+    )
+    std.model.Model(
+        init: take init,
+        start: Start,
+        actions: ref_actions,
+        step: ref_step,
+        done: fn(s: Ref) -> bool {
+            s.dead
+        },
+        always: take always,
+        sometimes: take sometimes,
+        sometimes_step: list.new(),
+        show: show_act,
+    )
 }
 
 fn ref_bounds() -> std.model.Bounds {
@@ -289,18 +323,22 @@ fn ref_bounds() -> std.model.Bounds {
 
 // The engine side: the same actions on a real server engine with peer_closed_memory 1.
 fn boundary() -> std.model.Boundary[Ref, Act, Act, Obs] {
-    std.model.Boundary(label: fn(a: Act) -> Act {
-        a
-    }, observe: fn(prev: Ref, a: Act, next: Ref) -> Option[Obs] {
-        if a == Start {
-            return None
-        }
-        Some(next.last)
-    }, show: fn(a: Act, o: Obs, mut out: String) {
-        show_act(a, mut out)
-        string.push(mut out, " -> ")
-        show_obs(o, mut out)
-    })
+    std.model.Boundary(
+        label: fn(a: Act) -> Act {
+            a
+        },
+        observe: fn(prev: Ref, a: Act, next: Ref) -> Option[Obs] {
+            if a == Start {
+                return None
+            }
+            Some(next.last)
+        },
+        show: fn(a: Act, o: Obs, mut out: String) {
+            show_act(a, mut out)
+            string.push(mut out, " -> ")
+            show_obs(o, mut out)
+        },
+    )
 }
 
 fn show_obs(o: Obs, mut out: String) {
@@ -373,14 +411,22 @@ fn apply(mut p: Peer, mut opened: Inline[bool, 2], a: Act) -> Obs {
         },
         Respond(k) => {
             let status = text_fields(b":status: 200\n")
-            return match engine.send_headers(mut p.c, mut p.pool, stream_id(k), status, true,
-                mut p.scratch, mut p.out) {
+            return match engine.send_headers(
+                mut p.c,
+                mut p.pool,
+                stream_id(k),
+                status,
+                true,
+                mut p.scratch,
+                mut p.out,
+            ) {
                 Ok(()) => Sent,
                 Error(_) => Refused,
             }
         },
-        LocalReset(k) => return match engine.reset(mut p.c, mut p.pool, stream_id(k), Cancel,
-            mut p.out) {
+        LocalReset(
+            k,
+        ) => return match engine.reset(mut p.c, mut p.pool, stream_id(k), Cancel, mut p.out) {
             Ok(()) => Sent,
             Error(_) => Refused,
         },

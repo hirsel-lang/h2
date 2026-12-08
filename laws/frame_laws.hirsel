@@ -39,8 +39,12 @@ pub fn frame_encoders_match_rfc9113_layouts() -> Result[(), String] {
     expect("DATA", out, 1, b"\x00\x00\x05\x00\x01\x00\x00\x00\x01hello")?
     out = list.new()
     frame.write_block(3, b"abcde", 2, true, mut out)
-    expect("HEADERS+CONTINUATION", out, 3,
-        b"\x00\x00\x02\x01\x01\x00\x00\x00\x03ab\x00\x00\x02\x09\x00\x00\x00\x00\x03cd\x00\x00\x01\x09\x04\x00\x00\x00\x03e")?
+    expect(
+        "HEADERS+CONTINUATION",
+        out,
+        3,
+        b"\x00\x00\x02\x01\x01\x00\x00\x00\x03ab\x00\x00\x02\x09\x00\x00\x00\x00\x03cd\x00\x00\x01\x09\x04\x00\x00\x00\x03e",
+    )?
     out = list.new()
     frame.write_block(5, b"", 16384, false, mut out)
     expect("empty HEADERS", out, 1, b"\x00\x00\x00\x01\x04\x00\x00\x00\x05")?
@@ -55,20 +59,32 @@ pub fn frame_encoders_match_rfc9113_layouts() -> Result[(), String] {
     list.push(mut s, (frame.SETTINGS_MAX_CONCURRENT_STREAMS, 100))
     out = list.new()
     frame.write_settings(s, mut out)
-    expect("SETTINGS", out, 1,
-        b"\x00\x00\x0c\x04\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x03\x00\x00\x00\x64")?
+    expect(
+        "SETTINGS",
+        out,
+        1,
+        b"\x00\x00\x0c\x04\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x03\x00\x00\x00\x64",
+    )?
     out = list.new()
     frame.write_settings_ack(mut out)
     expect("SETTINGS ACK", out, 1, b"\x00\x00\x00\x04\x01\x00\x00\x00\x00")?
     let ping_data: Inline[u8, 8] = [1, 2, 3, 4, 5, 6, 7, 8]
     out = list.new()
     frame.write_ping(true, ping_data, mut out)
-    expect("PING ACK", out, 1,
-        b"\x00\x00\x08\x06\x01\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08")?
+    expect(
+        "PING ACK",
+        out,
+        1,
+        b"\x00\x00\x08\x06\x01\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08",
+    )?
     out = list.new()
     frame.write_goaway(7, 1, b"hi", mut out)
-    expect("GOAWAY", out, 1,
-        b"\x00\x00\x0a\x07\x00\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x01hi")?
+    expect(
+        "GOAWAY",
+        out,
+        1,
+        b"\x00\x00\x0a\x07\x00\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x01hi",
+    )?
     out = list.new()
     frame.write_window_update(9, 65536, mut out)
     expect("WINDOW_UPDATE", out, 1, b"\x00\x00\x04\x08\x00\x00\x00\x00\x09\x00\x01\x00\x00")?

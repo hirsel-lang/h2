@@ -73,9 +73,23 @@ fn is_key_char(c: u8) -> bool {
 }
 
 fn is_tchar(c: u8) -> bool {
-    is_alpha(c) || is_digit(c) || c == b'!' || c == b'#' || c == b'$' || c == b'%' || c == b'&' ||
-        c == b'\'' || c == b'*' || c == b'+' || c == b'-' || c == b'.' || c == b'^' || c == b'_' ||
-        c == b'`' || c == b'|' || c == b'~'
+    is_alpha(c)
+        || is_digit(c)
+        || c == b'!'
+        || c == b'#'
+        || c == b'$'
+        || c == b'%'
+        || c == b'&'
+        || c == b'\''
+        || c == b'*'
+        || c == b'+'
+        || c == b'-'
+        || c == b'.'
+        || c == b'^'
+        || c == b'_'
+        || c == b'`'
+        || c == b'|'
+        || c == b'~'
 }
 
 fn skip_sp(b: Bytes, mut at: u64, end: u64) {
@@ -414,8 +428,11 @@ pub opaque type Nodes: send {
 pub fn nodes(capacity: u64) -> Result[Nodes, Capacity] {
     let mut rows: List[Node] = list.new()
     list.try_reserve(mut rows, capacity)?
-    list.fill(mut rows, capacity,
-        Node(id: 0, urgency: 0, incremental: false, prev: NONE, next: NONE))
+    list.fill(
+        mut rows,
+        capacity,
+        Node(id: 0, urgency: 0, incremental: false, prev: NONE, next: NONE),
+    )
     Ok(Nodes(rows: take rows))
 }
 
@@ -533,8 +550,15 @@ fn unlink_node(mut s: Scheduler, mut n: Nodes, idx: u64) {
 
 /// Links an idle slot with its stream ID and priority.
 pub fn activate(mut s: Scheduler, mut n: Nodes, idx: u64, id: u32, p: Priority) {
-    n.rows[idx] = Node(id: int.widen(id), urgency: p.urgency, incremental: p.incremental,
-        prev: NONE, next: NONE)
+    n.rows[
+        idx
+    ] = Node(
+        id: int.widen(id),
+        urgency: p.urgency,
+        incremental: p.incremental,
+        prev: NONE,
+        next: NONE,
+    )
     link_node(mut s, mut n, idx)
 }
 

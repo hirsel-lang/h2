@@ -6,9 +6,14 @@ fn field(mut f: h2.hpack.Fields, name: String, value: String) {
 }
 
 /// Feed side's out to other until it has nothing to say; keep the events.
-fn deliver(mut from: Bytes, mut to: h2.engine.Connection, mut pool: h2.engine.StreamPool,
-    mut scratch: h2.engine.Scratch, mut back: Bytes, mut events: List[h2.engine.Event]) -> Result[
-    (), Exit] {
+fn deliver(
+    mut from: Bytes,
+    mut to: h2.engine.Connection,
+    mut pool: h2.engine.StreamPool,
+    mut scratch: h2.engine.Scratch,
+    mut back: Bytes,
+    mut events: List[h2.engine.Event],
+) -> Result[(), Exit] {
     let mut at: u64 = 0
     loop {
         match h2.engine.receive(mut to, mut pool, from, mut at, mut scratch, mut back) {
@@ -25,8 +30,11 @@ fn deliver(mut from: Bytes, mut to: h2.engine.Connection, mut pool: h2.engine.St
 /// The engines alone, with no authority.
 fn engines() -> Result[(), Exit] {
     let l = h2.limits()
-    let mut pool = result.unwrap(h2.engine.stream_pool(l.max_concurrent_streams +
-        l.tuning.local_streams_max, l.max_concurrent_streams))
+    let mut pool = result
+        .unwrap(h2.engine.stream_pool(
+        l.max_concurrent_streams + l.tuning.local_streams_max,
+        l.max_concurrent_streams,
+    ))
     let mut scratch = result.unwrap(h2.engine.scratch(l))
     let mut client = result.unwrap(h2.engine.new(Client, l, pool))
     let mut server = result.unwrap(h2.engine.new(Server, l, pool))
@@ -41,8 +49,8 @@ fn engines() -> Result[(), Exit] {
     field(mut request, ":scheme", "https")
     field(mut request, ":authority", "example.test")
     field(mut request, ":path", "/")
-    let stream = result.unwrap(
-        h2.engine.open(mut client, mut pool, request, true, mut scratch, mut c_out))
+    let stream = result
+        .unwrap(h2.engine.open(mut client, mut pool, request, true, mut scratch, mut c_out))
     deliver(mut c_out, mut server, mut pool, mut scratch, mut s_out, mut s_events)?
     deliver(mut s_out, mut client, mut pool, mut scratch, mut c_out, mut c_events)?
     deliver(mut c_out, mut server, mut pool, mut scratch, mut s_out, mut s_events)?
@@ -58,10 +66,28 @@ fn engines() -> Result[(), Exit] {
     let body = string.as_bytes("hello")
     let mut response = result.unwrap(h2.hpack.fields(256, 8))
     field(mut response, ":status", "200")
-    result.unwrap(h2.engine.send_headers(mut server, mut pool, stream, response, false, mut scratch,
-        mut s_out))
-    let sent = result.unwrap(
-        h2.engine.send_data(mut server, mut pool, stream, body, 0, 5, true, 1024, mut s_out))
+    result
+        .unwrap(h2.engine.send_headers(
+        mut server,
+        mut pool,
+        stream,
+        response,
+        false,
+        mut scratch,
+        mut s_out,
+    ))
+    let sent = result
+        .unwrap(h2.engine.send_data(
+        mut server,
+        mut pool,
+        stream,
+        body,
+        0,
+        5,
+        true,
+        1024,
+        mut s_out,
+    ))
     if sent != 5 {
         return Error(Exit(status: 3))
     }
@@ -144,8 +170,10 @@ type SimLink: send {
 fn sim_network(take link: SimLink) waits {
     let SimLink(port: take port, tasks, net, clock, plan: take initial) = take link
     let mut plan = take initial
-    let mut network = std.sim.net.new(
-        std.sim.net.Config(queue_bytes: 16, fragment_bytes: 3, latency_ns: 0))
+    let mut network = std
+        .sim
+        .net
+        .new(std.sim.net.Config(queue_bytes: 16, fragment_bytes: 3, latency_ns: 0))
     std.sim.net.set_source(mut network, V4(127, 0, 0, 1))
     let _ = std.sim.net.serve(tasks, net, network, mut plan, clock, take port)
 }
@@ -171,8 +199,10 @@ fn ask(n: Net, tasks: Tasks, clock: Clock, addr: Addr) -> Result[Bytes, h2.conn.
     let target = h2.conn.Target(addr, name: string.from(""), trust: System)
     let mut o = h2.conn.options()
     o.task_bytes = 8388608
-    let (take owner, take client) = h2.conn.connect_cleartext(n, tasks, clock, target, take o,
-        until)?
+    let (
+        take owner,
+        take client,
+    ) = h2.conn.connect_cleartext(n, tasks, clock, target, take o, until)?
     let mut request = result.unwrap(h2.hpack.fields(256, 4))
     field(mut request, ":method", "GET")
     field(mut request, ":scheme", "http")
@@ -205,8 +235,12 @@ fn served_state(tasks: Tasks) -> Result[(), Exit] waits {
     let plan = std.sim.world.detach(mut world)
     let ticker = task.spawn(tasks, bytes 65536, take world, sim_clock)
     let (n, take port) = provide.net(bytes 4096)
-    let link = task.spawn(tasks, bytes 4194304,
-        SimLink(port: take port, tasks, net: n, clock, plan: take plan), sim_network)
+    let link = task.spawn(
+        tasks,
+        bytes 4194304,
+        SimLink(port: take port, tasks, net: n, clock, plan: take plan),
+        sim_network,
+    )
     let Ok((take listener, addr)) = host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 1) else {
         return Error(Exit(status: 6))
     }
@@ -214,8 +248,12 @@ fn served_state(tasks: Tasks) -> Result[(), Exit] waits {
     o.task_bytes = 8388608
     let app = App(greeting: string.from("hello"), clock, tasks)
     // serve keeps task_bytes and four io_bytes for each connection it accepts.
-    let server = task.spawn(tasks, bytes 16777216,
-        ServerJob(listener: take listener, app: take app, o: take o), run_server)
+    let server = task.spawn(
+        tasks,
+        bytes 16777216,
+        ServerJob(listener: take listener, app: take app, o: take o),
+        run_server,
+    )
     let Ok(take body) = ask(n, tasks, clock, addr) else {
         return Error(Exit(status: 7))
     }

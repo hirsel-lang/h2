@@ -77,9 +77,15 @@ pub type Settings: key {
 /// The RFC 9113 §6.5.2 initial values: 4096, push enabled, no stream limit, 65535, 16384,
 /// no header list limit, RFC 7540 priorities not disabled.
 pub fn initial_settings() -> Settings {
-    Settings(header_table_size: 4096, enable_push: true, max_concurrent_streams: None,
-        initial_window_size: 65535, max_frame_size: 16384, max_header_list_size: None,
-        no_rfc7540_priorities: false)
+    Settings(
+        header_table_size: 4096,
+        enable_push: true,
+        max_concurrent_streams: None,
+        initial_window_size: 65535,
+        max_frame_size: 16384,
+        max_header_list_size: None,
+        no_rfc7540_priorities: false,
+    )
 }
 
 /// Default cap on peer-reset streams whose handler work is still unreleased.
@@ -170,15 +176,27 @@ pub type Limits: key {
 }
 
 pub fn tuning() -> Tuning {
-    Tuning(header_table_size: 4096, initial_window_size: 65535, connection_window: 1048576,
-        max_frame_size: 16384, max_header_list_size: 16384, header_block_max: 16384,
-        continuation_max: 8, encoder_table_max: 4096, local_streams_max: 100,
-        peer_closed_memory: 64, reaction_max: 128, nuisance_max: 400, goaway_debug_max: 256,
+    Tuning(
+        header_table_size: 4096,
+        initial_window_size: 65535,
+        connection_window: 1048576,
+        max_frame_size: 16384,
+        max_header_list_size: 16384,
+        header_block_max: 16384,
+        continuation_max: 8,
+        encoder_table_max: 4096,
+        local_streams_max: 100,
+        peer_closed_memory: 64,
+        reaction_max: 128,
+        nuisance_max: 400,
+        goaway_debug_max: 256,
         pending_reset_max: DEFAULT_PENDING_RESET_MAX,
         local_error_reset_max: DEFAULT_LOCAL_ERROR_RESET_MAX,
-        max_malformed_streams: MAX_MALFORMED_STREAMS_PER_CONN, data_frame_budget: Auto,
+        max_malformed_streams: MAX_MALFORMED_STREAMS_PER_CONN,
+        data_frame_budget: Auto,
         data_frame_overhead_threshold: DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD,
-        empty_data_max: DEFAULT_EMPTY_DATA_MAX)
+        empty_data_max: DEFAULT_EMPTY_DATA_MAX,
+    )
 }
 
 /// The standalone engine's defaults.

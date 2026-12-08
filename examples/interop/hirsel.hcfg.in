@@ -1,7 +1,7 @@
 pkg_v1.Package(
     name: "hirsel.ai/h2_interop",
     version: "1.0.0",
-    min_hirsel: "0.4.4",
+    min_hirsel: "0.5.0",
     description: Some("HTTP/2 client and server for interoperability checks"),
     charge: ChargeV1,
     sources: [("main.hirsel", "main")],

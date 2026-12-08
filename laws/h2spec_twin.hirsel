@@ -33,10 +33,23 @@ pub fn twin() -> Twin {
     let mut c = result.unwrap(engine.new(Server, h2.limits(), pool))
     let mut out: Bytes = list.new()
     engine.start(mut c, mut out)
-    Twin(enc: hpack.encoder(4096), c: take c, pool: take pool, scratch: take scratch, out: take out,
-        sent: list.new(), trace: string.from(""), cursor: 0, dead: false,
-        status: text_fields(b":status: 200\n"), bodies: list.new(), run: false, run_stream: 0,
-        run_len: 0, run_hash: 0)
+    Twin(
+        enc: hpack.encoder(4096),
+        c: take c,
+        pool: take pool,
+        scratch: take scratch,
+        out: take out,
+        sent: list.new(),
+        trace: string.from(""),
+        cursor: 0,
+        dead: false,
+        status: text_fields(b":status: 200\n"),
+        bodies: list.new(),
+        run: false,
+        run_stream: 0,
+        run_len: 0,
+        run_hash: 0,
+    )
 }
 
 // ---------------------------------------------------------------------------------------
@@ -142,10 +155,23 @@ fn on_event(mut t: Twin, b: Bytes, ev: engine.Event) {
             line(mut t, "writable", int.widen(stream))
             pump_all(mut t, stream)
         },
-        PeerReset(stream, code) => line(mut t, "peer-reset", (int.widen(stream) : u64) * 65536 +
-            int.widen(h2.code_wire(code))),
-        StreamError(stream, code, ..) => line(mut t, "stream-error", (int.widen(stream) : u64) *
-            65536 + int.widen(h2.code_wire(code))),
+        PeerReset(
+            stream,
+            code,
+        ) => line(
+            mut t,
+            "peer-reset",
+            (int.widen(stream) : u64) * 65536 + int.widen(h2.code_wire(code)),
+        ),
+        StreamError(
+            stream,
+            code,
+            ..,
+        ) => line(
+            mut t,
+            "stream-error",
+            (int.widen(stream) : u64) * 65536 + int.widen(h2.code_wire(code)),
+        ),
         Pong(_) => line(mut t, "pong", 0),
         GoAway(last_stream, ..) => line(mut t, "goaway", int.widen(last_stream)),
         Unprocessed(stream) => line(mut t, "unprocessed", int.widen(stream)),
@@ -160,8 +186,15 @@ fn on_event(mut t: Twin, b: Bytes, ev: engine.Event) {
 
 /// The handler: a 200 head, then the body as far as the send windows allow.
 fn respond(mut t: Twin, stream: u32) {
-    match engine.send_headers(mut t.c, mut t.pool, stream, t.status, false, mut t.scratch,
-        mut t.out) {
+    match engine.send_headers(
+        mut t.c,
+        mut t.pool,
+        stream,
+        t.status,
+        false,
+        mut t.scratch,
+        mut t.out,
+    ) {
         Ok(()) => {
             list.push(mut t.bodies, (stream, 0))
             pump_all(mut t, stream)
@@ -179,8 +212,17 @@ fn pump_all(mut t: Twin, stream: u32) {
             i += 1
             continue
         }
-        match engine.send_data(mut t.c, mut t.pool, s, body(), done, BODY_LEN, true, 1048576,
-            mut t.out) {
+        match engine.send_data(
+            mut t.c,
+            mut t.pool,
+            s,
+            body(),
+            done,
+            BODY_LEN,
+            true,
+            1048576,
+            mut t.out,
+        ) {
             Ok(n) => {
                 if done + n == BODY_LEN {
                     list.remove(mut t.bodies, i)
@@ -200,8 +242,10 @@ fn pump_all(mut t: Twin, stream: u32) {
 // ---------------------------------------------------------------------------------------
 // The client: h2spec's Conn writers (spec/connection.go), byte for byte.
 pub fn raw(mut b: Bytes, kind: u8, flags: u8, stream: u32, payload: Bytes) {
-    frame.write_header(frame.Header(length: int.narrow(list.len(payload)), kind, flags, stream),
-        mut b)
+    frame.write_header(
+        frame.Header(length: int.narrow(list.len(payload)), kind, flags, stream),
+        mut b,
+    )
     list.append(mut b, payload)
 }
 
@@ -285,14 +329,25 @@ fn priority_fields(mut p: Bytes, dependency: u32, exclusive: bool, weight: u8) {
 }
 
 /// WriteHeaders with a PriorityParam.
-pub fn headers_priority(mut t: Twin, stream: u32, text: String, dependency: u32, exclusive: bool,
-    weight: u8) {
+pub fn headers_priority(
+    mut t: Twin,
+    stream: u32,
+    text: String,
+    dependency: u32,
+    exclusive: bool,
+    weight: u8,
+) {
     let block = encode(mut t, text)
     let mut p: Bytes = list.new()
     priority_fields(mut p, dependency, exclusive, weight)
     list.append(mut p, block)
-    send_frame(mut t, frame.HEADERS, frame.END_STREAM | frame.END_HEADERS | frame.PRIORITY_FLAG,
-        stream, p)
+    send_frame(
+        mut t,
+        frame.HEADERS,
+        frame.END_STREAM | frame.END_HEADERS | frame.PRIORITY_FLAG,
+        stream,
+        p,
+    )
 }
 
 pub fn continuation(mut t: Twin, stream: u32, end_headers: bool, block: Bytes) {
@@ -533,8 +588,8 @@ pub fn frame_of(mut t: Twin, kind: u8) -> Result[(), String] {
 /// VerifyStreamClose: END_STREAM on DATA or HEADERS, or RST_STREAM(NO_ERROR).
 pub fn stream_closed(mut t: Twin) -> Result[(), String] {
     while let Some((h, at)) = next_frame(mut t) {
-        let ends = (h.kind == frame.DATA || h.kind == frame.HEADERS) && h.flags &
-            frame.END_STREAM != 0
+        let ends = (h.kind == frame.DATA || h.kind == frame.HEADERS)
+            && h.flags & frame.END_STREAM != 0
         if ends || (h.kind == frame.RST_STREAM && word(t, at) == 0) {
             return Ok(())
         }
@@ -603,8 +658,12 @@ pub type Runs {
 /// Runs one twin row. Live: the row's own checks. Splits (A7): the row's client bytes are
 /// fed again whole, split at every position (around every frame boundary for inputs over
 /// 2 KiB), and one byte at a time; each run's trace and output must equal the live run's.
-pub fn row(mode: Mode, id: String, run_body: scoped fn(mut Twin) -> Result[(), String],
-    mut runs: Runs) -> Result[(), String] {
+pub fn row(
+    mode: Mode,
+    id: String,
+    run_body: scoped fn(mut Twin) -> Result[(), String],
+    mut runs: Runs,
+) -> Result[(), String] {
     runs.count += 1
     let mut t = twin()
     if let Error(e) = run_body(mut t) {
@@ -865,8 +924,13 @@ fn g3_2_3(mut t: Twin) -> Result[(), String] {
     headers_on(mut t, 1)
 }
 
-fn priority_then_get(mut t: Twin, stream: u32, dependency: u32, exclusive: bool, weight: u8) ->
-    Result[(), String] {
+fn priority_then_get(
+    mut t: Twin,
+    stream: u32,
+    dependency: u32,
+    exclusive: bool,
+    weight: u8,
+) -> Result[(), String] {
     handshake(mut t)
     priority(mut t, stream, dependency, exclusive, weight)
     get(mut t, 1)
@@ -903,9 +967,26 @@ fn g3_4_1(mut t: Twin) -> Result[(), String] {
 
 fn g3_5_1(mut t: Twin) -> Result[(), String] {
     handshake(mut t)
-    settings(mut t, with_setting(with_setting(with_setting(
-        with_setting(with_setting(with_setting(list.new(), 0x1, 4096), 0x2, 1), 0x3, 100), 0x4,
-        65535), 0x5, 16384), 0x6, 100))
+    settings(
+        mut t,
+        with_setting(
+            with_setting(
+                with_setting(
+                    with_setting(
+                        with_setting(with_setting(list.new(), 0x1, 4096), 0x2, 1),
+                        0x3,
+                        100,
+                    ),
+                    0x4,
+                    65535,
+                ),
+                0x5,
+                16384,
+            ),
+            0x6,
+            100,
+        ),
+    )
     settings_ack(mut t)
 }
 
@@ -1663,8 +1744,10 @@ fn h8_1_2_2_2(mut t: Twin) -> Result[(), String] {
 }
 
 fn h8_1_2_3_1(mut t: Twin) -> Result[(), String] {
-    malformed(mut t,
-        string.from(":method: GET\n:scheme: http\n:path: \n:authority: 127.0.0.1:8080\n"))
+    malformed(
+        mut t,
+        string.from(":method: GET\n:scheme: http\n:path: \n:authority: 127.0.0.1:8080\n"),
+    )
 }
 
 fn h8_1_2_3_2(mut t: Twin) -> Result[(), String] {

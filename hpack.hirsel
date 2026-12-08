@@ -161,8 +161,8 @@ pub fn table_charge(storage: u64) -> u64 {
     if storage == 0 {
         return 0
     }
-    option.unwrap(charge.seq(1, storage)) + option.unwrap(charge.seq(bytes[Entry], storage /
-        FIELD_OVERHEAD))
+    option.unwrap(charge.seq(1, storage))
+        + option.unwrap(charge.seq(bytes[Entry], storage / FIELD_OVERHEAD))
 }
 
 fn ensure_table(mut t: Table) {
@@ -235,8 +235,8 @@ fn ring_equal(t: Table, at: u64, len: u64, b: Bytes) -> bool {
         return list.slice(t.ring, at, at + len) == b
     }
     let first = r - at
-    list.slice(t.ring, at, r) == list.slice(b, 0, first) && list.slice(t.ring, 0, len - first) ==
-        list.slice(b, first, len)
+    list.slice(t.ring, at, r) == list.slice(b, 0, first)
+        && list.slice(t.ring, 0, len - first) == list.slice(b, first, len)
 }
 
 fn ring_write(mut t: Table, at: u64, b: Bytes) -> u64 {
@@ -275,8 +275,15 @@ fn insert(mut t: Table, nm: Bytes, val: Bytes) {
     let next = ring_write(mut t, mid, val)
     t.next = next
     let slot = (t.head + t.count) % list.len(t.entries)
-    let _ = list.set(mut t.entries, slot, Entry(at: int.narrow(at),
-        name_len: int.narrow(list.len(nm)), value_len: int.narrow(list.len(val))))
+    let _ = list.set(
+        mut t.entries,
+        slot,
+        Entry(
+            at: int.narrow(at),
+            name_len: int.narrow(list.len(nm)),
+            value_len: int.narrow(list.len(val)),
+        ),
+    )
     t.count += 1
     t.size += esize
 }
@@ -376,8 +383,9 @@ fn resize_table(mut t: Table, storage: u64) {
             let first = std.order.min(n, old_len - src)
             list.copy_from_slice(mut next.ring, at, list.slice(t.ring, src, src + first))
             list.copy_from_slice(mut next.ring, at + first, list.slice(t.ring, 0, n - first))
-            next.entries[i] = Entry(at: int.narrow(at), name_len: e.name_len,
-                value_len: e.value_len)
+            next.entries[
+                i
+            ] = Entry(at: int.narrow(at), name_len: e.name_len, value_len: e.value_len)
             at += n
         }
         next.count = t.count
@@ -447,8 +455,15 @@ fn index_value(t: Table, i: u64, mut buf: Bytes) {
 /// buffer. Every instruction is executed to the end of the block whatever list_max, so the
 /// table stays in sync with the peer's encoder; fields past list_max are not stored and the
 /// result is Over(total size).
-pub fn decode_with(mut d: Decoder, input: Bytes, at: u64, end: u64, list_max: u64, mut buf: Bytes,
-    mut out: Fields) -> Result[Fit, HpackError] {
+pub fn decode_with(
+    mut d: Decoder,
+    input: Bytes,
+    at: u64,
+    end: u64,
+    list_max: u64,
+    mut buf: Bytes,
+    mut out: Fields,
+) -> Result[Fit, HpackError] {
     clear(mut out)
     let mut i = at
     let mut fields_seen = false
@@ -517,8 +532,14 @@ pub fn decode_with(mut d: Decoder, input: Bytes, at: u64, end: u64, list_max: u6
 }
 
 /// Decodes the block input[at..end) onto out, allocating and releasing scratch per block.
-pub fn decode(mut d: Decoder, input: Bytes, at: u64, end: u64, list_max: u64, mut out: Fields) ->
-    Result[Fit, HpackError] {
+pub fn decode(
+    mut d: Decoder,
+    input: Bytes,
+    at: u64,
+    end: u64,
+    list_max: u64,
+    mut out: Fields,
+) -> Result[Fit, HpackError] {
     let mut s: Bytes = list.new()
     decode_with(mut d, input, at, end, list_max, mut s, mut out)
 }

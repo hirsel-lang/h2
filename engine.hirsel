@@ -253,8 +253,12 @@ fn build_pool(wire_slots: u64, handler_slots: u64) -> Result[StreamPool, Capacit
     let streams: Slots[Stream] = slots(wire_slots)?
     let work: Slots[WorkSlot] = slots(handler_slots)?
     let nodes = absprio.nodes(wire_slots)?
-    Ok(StreamPool(identity: unique.new(), streams: take streams, work: take work,
-        nodes: take nodes))
+    Ok(StreamPool(
+        identity: unique.new(),
+        streams: take streams,
+        work: take work,
+        nodes: take nodes,
+    ))
 }
 
 /// A pool sized for all stream slots of one connection.
@@ -388,9 +392,12 @@ pub fn reservation(l: h2.Limits) -> u64 {
 
 /// The logical charge of scratch(l): decode scratch, decoded field list, and send block.
 pub fn scratch_reservation(l: h2.Limits) -> u64 {
-    hpack.scratch_charge(decoder_storage(l), l.tuning.header_block_max) + hpack.fields_charge(
-        l.tuning.max_header_list_size, l.tuning.max_header_list_size / hpack.FIELD_OVERHEAD) +
-        option.unwrap(charge.seq(1, send_block_len(l)))
+    hpack.scratch_charge(decoder_storage(l), l.tuning.header_block_max)
+        + hpack.fields_charge(
+            l.tuning.max_header_list_size,
+            l.tuning.max_header_list_size / hpack.FIELD_OVERHEAD,
+        )
+        + option.unwrap(charge.seq(1, send_block_len(l)))
 }
 
 /// Maximum additional connection-owned charge during header decoding, SETTINGS ACK
@@ -401,18 +408,21 @@ pub fn active_reservation(l: h2.Limits) -> u64 {
     } else {
         0
     }
-    hpack.table_charge(decoder_storage(l)) + hpack.table_charge(l.tuning.encoder_table_max) +
-        shrink_overlap + option.unwrap(charge.seq(1, l.tuning.header_block_max)) + option.unwrap(
-        charge.seq(bytes[(u32, absprio.Priority)], pending_priority_cap(l))) + option.unwrap(
-        charge.seq(1, l.tuning.goaway_debug_max)) + option.unwrap(
-        charge.seq(1, PRIORITY_UPDATE_PAYLOAD_MAX))
+    hpack.table_charge(decoder_storage(l))
+        + hpack.table_charge(l.tuning.encoder_table_max)
+        + shrink_overlap
+        + option.unwrap(charge.seq(1, l.tuning.header_block_max))
+        + option.unwrap(charge.seq(bytes[(u32, absprio.Priority)], pending_priority_cap(l)))
+        + option.unwrap(charge.seq(1, l.tuning.goaway_debug_max))
+        + option.unwrap(charge.seq(1, PRIORITY_UPDATE_PAYLOAD_MAX))
 }
 
 /// Exact logical heap bytes currently retained by c (persistent memory plus any populated
 /// HPACK tables and active buffers). Pool and scratch backing are charged to the worker.
 pub fn retained_bytes(c: Connection) -> u64 {
-    let mut total = reservation(c.l) + hpack.decoder_retained(c.decoder) + hpack.encoder_retained(
-        c.encoder)
+    let mut total = reservation(c.l)
+        + hpack.decoder_retained(c.decoder)
+        + hpack.encoder_retained(c.encoder)
     if list.len(c.block) > 0 {
         total += option.unwrap(charge.seq(1, list.capacity(c.block)))
     }
@@ -420,8 +430,8 @@ pub fn retained_bytes(c: Connection) -> u64 {
         total += option.unwrap(charge.seq(1, list.capacity(c.prio_buf)))
     }
     if list.len(c.pending_priorities) > 0 {
-        total += option.unwrap(
-            charge.seq(bytes[(u32, absprio.Priority)], list.capacity(c.pending_priorities)))
+        total += option
+            .unwrap(charge.seq(bytes[(u32, absprio.Priority)], list.capacity(c.pending_priorities)))
     }
     if list.len(c.debug) > 0 {
         total += option.unwrap(charge.seq(1, list.capacity(c.debug)))
@@ -443,12 +453,17 @@ pub fn scratch(take l: h2.Limits) -> Result[Scratch, Refusal] {
 
 fn build_scratch(l: h2.Limits) -> Result[Scratch, Capacity] {
     let decode_scratch = hpack.scratch(decoder_storage(l), l.tuning.header_block_max)?
-    let field_list = hpack.fields(l.tuning.max_header_list_size, l.tuning.max_header_list_size /
-        hpack.FIELD_OVERHEAD)?
+    let field_list = hpack.fields(
+        l.tuning.max_header_list_size,
+        l.tuning.max_header_list_size / hpack.FIELD_OVERHEAD,
+    )?
     let mut send_block: Bytes = list.new()
     list.try_reserve(mut send_block, send_block_len(l))?
-    Ok(Scratch(decode_scratch: take decode_scratch, fields: take field_list,
-        send_block: take send_block))
+    Ok(Scratch(
+        decode_scratch: take decode_scratch,
+        fields: take field_list,
+        send_block: take send_block,
+    ))
 }
 
 /// The fields decoded by the last receive_with Head, Informational or Trailers event.
@@ -483,21 +498,66 @@ fn build(role: h2.Role, l: h2.Limits, pool: Unique) -> Result[Connection, Capaci
         Server => 2,
     }
     let conn_recv: i64 = int.narrow(l.tuning.connection_window)
-    let data_budget_max = h2.resolve_data_frame_budget(l.tuning.data_frame_budget,
-        l.tuning.connection_window)
-    Ok(Connection(role, l, rx, carry: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        expect: AnyFrame, started: false, got_settings: false, block: list.new(), block_stream: 0,
-        block_end_stream: false, block_dependency: None, prio_stream: 0, prio_buf: list.new(),
-        prio_overflow: false, decoder: take decoder, encoder: take encoder, pool,
-        stream_head: NO_SLOT, work_head: NO_SLOT, work_count: 0, scheduler: absprio.scheduler(),
-        pending_priorities: list.new(), live: 0, peer_live: 0, local_live: 0, peer_last: 0,
-        local_next, memory: take memory, memory_head: 0, memory_count: 0,
-        peer: h2.initial_settings(), settings_initial: 65535, unacked: false, acked: false,
-        conn_send: DEFAULT_WINDOW, conn_recv, conn_unacked: 0, conn_delivered: 0,
-        credit_pending: false, draining: None, goaway_sent: None, goaway_received: None,
-        goaway_code: 0, debug: list.new(), nuisance: 0, reactions: 0, pending_resets: 0,
-        local_error_resets: 0, malformed_streams: 0, data_budget_max, data_budget: data_budget_max,
-        empty_data_frames: 0, pending: 0, dead: None))
+    let data_budget_max = h2.resolve_data_frame_budget(
+        l.tuning.data_frame_budget,
+        l.tuning.connection_window,
+    )
+    Ok(Connection(
+        role,
+        l,
+        rx,
+        carry: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        expect: AnyFrame,
+        started: false,
+        got_settings: false,
+        block: list.new(),
+        block_stream: 0,
+        block_end_stream: false,
+        block_dependency: None,
+        prio_stream: 0,
+        prio_buf: list.new(),
+        prio_overflow: false,
+        decoder: take decoder,
+        encoder: take encoder,
+        pool,
+        stream_head: NO_SLOT,
+        work_head: NO_SLOT,
+        work_count: 0,
+        scheduler: absprio.scheduler(),
+        pending_priorities: list.new(),
+        live: 0,
+        peer_live: 0,
+        local_live: 0,
+        peer_last: 0,
+        local_next,
+        memory: take memory,
+        memory_head: 0,
+        memory_count: 0,
+        peer: h2.initial_settings(),
+        settings_initial: 65535,
+        unacked: false,
+        acked: false,
+        conn_send: DEFAULT_WINDOW,
+        conn_recv,
+        conn_unacked: 0,
+        conn_delivered: 0,
+        credit_pending: false,
+        draining: None,
+        goaway_sent: None,
+        goaway_received: None,
+        goaway_code: 0,
+        debug: list.new(),
+        nuisance: 0,
+        reactions: 0,
+        pending_resets: 0,
+        local_error_resets: 0,
+        malformed_streams: 0,
+        data_budget_max,
+        data_budget: data_budget_max,
+        empty_data_frames: 0,
+        pending: 0,
+        dead: None,
+    ))
 }
 
 /// Writes the connection preface (client), our SETTINGS, and the connection window's
@@ -615,18 +675,43 @@ fn drop_slot(mut c: Connection, mut p: StreamPool, i: u64) {
     c.stream_head = vacate(mut p.streams, c.stream_head, i)
 }
 
-fn insert(mut c: Connection, mut p: StreamPool, id: u32, st: StreamState, local: bool,
-    prio: absprio.Priority) -> u64 {
+fn insert(
+    mut c: Connection,
+    mut p: StreamPool,
+    id: u32,
+    st: StreamState,
+    local: bool,
+    prio: absprio.Priority,
+) -> u64 {
     let recv: i64 = if c.acked {
         int.narrow(c.l.tuning.initial_window_size)
     } else {
         DEFAULT_WINDOW
     }
     let send: i64 = int.widen(c.peer.initial_window_size)
-    c.stream_head = occupy(mut p.streams, c.stream_head, Stream(id, state: st, send_window: send,
-        recv_window: recv, recv_unacked: 0, delivered: 0, recv_phase: HeadNext,
-        send_phase: HeadNext, recv_length: None, data_seen: false, send_length: None,
-        priority: prio, no_content: false, wake: false, gone: false, scheduled: false))
+    c
+        .stream_head = occupy(
+        mut p.streams,
+        c.stream_head,
+        Stream(
+            id,
+            state: st,
+            send_window: send,
+            recv_window: recv,
+            recv_unacked: 0,
+            delivered: 0,
+            recv_phase: HeadNext,
+            send_phase: HeadNext,
+            recv_length: None,
+            data_seen: false,
+            send_length: None,
+            priority: prio,
+            no_content: false,
+            wake: false,
+            gone: false,
+            scheduled: false,
+        ),
+    )
     c.live += 1
     if local {
         c.local_live += 1
@@ -651,8 +736,12 @@ fn find_work(c: Connection, p: StreamPool, id: u32) -> Option[u64] {
 
 /// Marks a peer-initiated stream in c.work as reset (either peer RST_STREAM or server
 /// StreamError) and enforces pending_reset_max.
-fn note_pending_reset(mut c: Connection, mut p: StreamPool, id: u32, mut out: Bytes) -> Result[(),
-    ConnError] {
+fn note_pending_reset(
+    mut c: Connection,
+    mut p: StreamPool,
+    id: u32,
+    mut out: Bytes,
+) -> Result[(), ConnError] {
     let Some(k) = find_work(c, p, id) else {
         return Ok(())
     }
@@ -807,8 +896,13 @@ fn nuisance(mut c: Connection, mut out: Bytes) -> Result[(), ConnError] {
 /// RST_STREAM for id, the record (if any) closed and remembered as reset. Handler work
 /// credit in c.work is NOT released here (A4); server-sent error resets also count against
 /// pending_reset_max, local_error_reset_max and max_malformed_streams (MadeYouReset).
-fn stream_error(mut c: Connection, mut p: StreamPool, id: u32, why: StreamReason, mut out: Bytes) ->
-    Result[Event, ConnError] {
+fn stream_error(
+    mut c: Connection,
+    mut p: StreamPool,
+    id: u32,
+    why: StreamReason,
+    mut out: Bytes,
+) -> Result[Event, ConnError] {
     let code = stream_code(why)
     frame.write_rst_stream(id, h2.code_wire(code), mut out)
     if let Some(i) = find(c, p, id) {
@@ -857,8 +951,14 @@ fn credit_conn(mut c: Connection, n: u64, reaction: bool, mut out: Bytes) -> Res
     Ok(())
 }
 
-fn credit_stream(mut c: Connection, mut p: StreamPool, i: u64, n: u64, reaction: bool,
-    mut out: Bytes) -> Result[(), ConnError] {
+fn credit_stream(
+    mut c: Connection,
+    mut p: StreamPool,
+    i: u64,
+    n: u64,
+    reaction: bool,
+    mut out: Bytes,
+) -> Result[(), ConnError] {
     p.streams.rows[i].value.recv_unacked += n
     let s = p.streams.rows[i].value
     let owed = s.recv_unacked
@@ -878,20 +978,37 @@ fn credit_stream(mut c: Connection, mut p: StreamPool, i: u64, n: u64, reaction:
 // Receive.
 /// Consumes input[at..] until one event using worker scratch. Read any Head,
 /// Informational or Trailers fields from scratch_fields before the next receive.
-pub fn receive(mut c: Connection, mut p: StreamPool, input: Bytes, mut at: u64, mut s: Scratch,
-    mut out: Bytes) -> Result[Event, ConnError] {
+pub fn receive(
+    mut c: Connection,
+    mut p: StreamPool,
+    input: Bytes,
+    mut at: u64,
+    mut s: Scratch,
+    mut out: Bytes,
+) -> Result[Event, ConnError] {
     check_pool(c, p)
     let t = c.l.tuning
-    assert(list.capacity(s.decode_scratch) >= hpack.scratch_len(decoder_storage(c.l),
-        t.header_block_max))
-    assert(hpack.fields_fit(s.fields, t.max_header_list_size, t.max_header_list_size /
-        hpack.FIELD_OVERHEAD))
+    assert(
+        list.capacity(s.decode_scratch)
+            >= hpack.scratch_len(decoder_storage(c.l), t.header_block_max),
+    )
+    assert(hpack.fields_fit(
+        s.fields,
+        t.max_header_list_size,
+        t.max_header_list_size / hpack.FIELD_OVERHEAD,
+    ))
     receive_core(mut c, mut p, input, mut at, mut s.decode_scratch, mut s.fields, mut out)
 }
 
-fn receive_core(mut c: Connection, mut p: StreamPool, input: Bytes, mut at: u64,
-    mut decode_scratch: Bytes, mut decoded: hpack.Fields, mut out: Bytes) -> Result[Event,
-    ConnError] {
+fn receive_core(
+    mut c: Connection,
+    mut p: StreamPool,
+    input: Bytes,
+    mut at: u64,
+    mut decode_scratch: Bytes,
+    mut decoded: hpack.Fields,
+    mut out: Bytes,
+) -> Result[Event, ConnError] {
     if let Some(e) = c.dead {
         return Error(e)
     }
@@ -981,8 +1098,16 @@ fn receive_core(mut c: Connection, mut p: StreamPool, input: Bytes, mut at: u64,
                     let hi = at + left
                     at = hi + pad
                     c.rx = RxHeader(got: 0)
-                    return finish_block(mut c, mut p, input, lo, hi, mut decode_scratch,
-                        mut decoded, mut out)
+                    return finish_block(
+                        mut c,
+                        mut p,
+                        input,
+                        lo,
+                        hi,
+                        mut decode_scratch,
+                        mut decoded,
+                        mut out,
+                    )
                 }
                 if left > 0 {
                     if at == end {
@@ -1017,8 +1142,16 @@ fn receive_core(mut c: Connection, mut p: StreamPool, input: Bytes, mut at: u64,
                 c.rx = RxHeader(got: 0)
                 if end_headers {
                     let block = replace(mut c.block, list.new())
-                    return finish_block(mut c, mut p, block, 0, list.len(block), mut decode_scratch,
-                        mut decoded, mut out)
+                    return finish_block(
+                        mut c,
+                        mut p,
+                        block,
+                        0,
+                        list.len(block),
+                        mut decode_scratch,
+                        mut decoded,
+                        mut out,
+                    )
                 }
             },
             RxEntries(left, got) => {
@@ -1135,8 +1268,12 @@ fn carried_header(c: Connection) -> frame.Header {
     let l0: u32 = int.widen(c.carry[0])
     let l1: u32 = int.widen(c.carry[1])
     let l2: u32 = int.widen(c.carry[2])
-    frame.Header(length: (l0 << 16) | (l1 << 8) | l2, kind: c.carry[3], flags: c.carry[4],
-        stream: carry_word(c, 5) & 0x7fffffff)
+    frame.Header(
+        length: (l0 << 16) | (l1 << 8) | l2,
+        kind: c.carry[3],
+        flags: c.carry[4],
+        stream: carry_word(c, 5) & 0x7fffffff,
+    )
 }
 
 fn skip(mut c: Connection, n: u64) {
@@ -1148,8 +1285,12 @@ fn skip(mut c: Connection, n: u64) {
 }
 
 /// The checks of a frame header, before any payload byte (H2-DESIGN §3.4 order).
-fn on_header(mut c: Connection, mut p: StreamPool, h: frame.Header, mut out: Bytes) -> Result[
-    Option[Event], ConnError] {
+fn on_header(
+    mut c: Connection,
+    mut p: StreamPool,
+    h: frame.Header,
+    mut out: Bytes,
+) -> Result[Option[Event], ConnError] {
     let length: u64 = int.widen(h.length)
     if length > c.l.tuning.max_frame_size {
         return Error(conn_error(mut c, FrameTooLarge, mut out))
@@ -1186,8 +1327,11 @@ fn on_header(mut c: Connection, mut p: StreamPool, h: frame.Header, mut out: Byt
         return Ok(Some(Ignored))
     }
     let k = h.kind
-    let on_zero = k == frame.DATA || k == frame.HEADERS || k == frame.PRIORITY || k ==
-        frame.RST_STREAM || k == frame.CONTINUATION
+    let on_zero = k == frame.DATA
+        || k == frame.HEADERS
+        || k == frame.PRIORITY
+        || k == frame.RST_STREAM
+        || k == frame.CONTINUATION
     if on_zero && h.stream == 0 {
         return Error(conn_error(mut c, StreamZero(k), mut out))
     }
@@ -1296,8 +1440,12 @@ fn on_header(mut c: Connection, mut p: StreamPool, h: frame.Header, mut out: Byt
 }
 
 /// The fixed prefix of h is in the carry.
-fn on_fixed(mut c: Connection, mut p: StreamPool, h: frame.Header, mut out: Bytes) -> Result[Option[
-    Event], ConnError] {
+fn on_fixed(
+    mut c: Connection,
+    mut p: StreamPool,
+    h: frame.Header,
+    mut out: Bytes,
+) -> Result[Option[Event], ConnError] {
     let length: u64 = int.widen(h.length)
     let k = h.kind
     if k == frame.DATA {
@@ -1391,8 +1539,11 @@ fn on_fixed(mut c: Connection, mut p: StreamPool, h: frame.Header, mut out: Byte
 }
 
 /// Finishes a PRIORITY_UPDATE frame (RFC 9218 §7.1) and releases prio_buf.
-fn finish_priority_update(mut c: Connection, mut p: StreamPool, mut out: Bytes) -> Result[Event,
-    ConnError] {
+fn finish_priority_update(
+    mut c: Connection,
+    mut p: StreamPool,
+    mut out: Bytes,
+) -> Result[Event, ConnError] {
     let target = c.prio_stream
     let prio = if c.prio_overflow {
         absprio.default()
@@ -1417,8 +1568,12 @@ fn finish_priority_update(mut c: Connection, mut p: StreamPool, mut out: Bytes) 
 }
 
 /// Charges a DATA frame payload against the DataFrameBudget and empty-DATA cap.
-fn charge_data_frame(mut c: Connection, data: u64, end_stream: bool, mut out: Bytes) -> Result[(),
-    ConnError] {
+fn charge_data_frame(
+    mut c: Connection,
+    data: u64,
+    end_stream: bool,
+    mut out: Bytes,
+) -> Result[(), ConnError] {
     if data == 0 {
         if !end_stream {
             c.empty_data_frames += 1
@@ -1450,8 +1605,14 @@ fn charge_data_frame(mut c: Connection, data: u64, end_stream: bool, mut out: By
 
 /// A DATA frame of data payload bytes and padding (pad length byte included) has a valid
 /// header. The whole frame is charged to both windows before anything else.
-fn data_header(mut c: Connection, mut p: StreamPool, h: frame.Header, data: u64, padding: u64,
-    mut out: Bytes) -> Result[Option[Event], ConnError] {
+fn data_header(
+    mut c: Connection,
+    mut p: StreamPool,
+    h: frame.Header,
+    data: u64,
+    padding: u64,
+    mut out: Bytes,
+) -> Result[Option[Event], ConnError] {
     let length: u64 = int.widen(h.length)
     let charge: i64 = int.narrow(length)
     let end_stream = h.flags & frame.END_STREAM != 0
@@ -1501,8 +1662,9 @@ fn data_header(mut c: Connection, mut p: StreamPool, h: frame.Header, data: u64,
         if data > left {
             credit_conn(mut c, length, true, mut out)?
             skip(mut c, data + pad_after)
-            return Ok(
-                Some(stream_error(mut c, mut p, id, Malformed(ContentLengthMismatch), mut out)?))
+            return Ok(Some(
+                stream_error(mut c, mut p, id, Malformed(ContentLengthMismatch), mut out)?,
+            ))
         }
         p.streams.rows[i].value.recv_length = Some(left - data)
     }
@@ -1525,8 +1687,15 @@ fn data_header(mut c: Connection, mut p: StreamPool, h: frame.Header, data: u64,
 }
 
 /// Delivers input[lo..hi) of a DATA frame; end_stream on its last chunk.
-fn data_chunk(mut c: Connection, mut p: StreamPool, id: u32, lo: u64, hi: u64, end_stream: bool,
-    mut out: Bytes) -> Result[Event, ConnError] {
+fn data_chunk(
+    mut c: Connection,
+    mut p: StreamPool,
+    id: u32,
+    lo: u64,
+    hi: u64,
+    end_stream: bool,
+    mut out: Bytes,
+) -> Result[Event, ConnError] {
     let n = hi - lo
     let Some(i) = find(c, p, id) else {
         credit_conn(mut c, n, true, mut out)?
@@ -1552,8 +1721,13 @@ fn data_chunk(mut c: Connection, mut p: StreamPool, id: u32, lo: u64, hi: u64, e
 
 /// The peer ended its side of id with ev's frame: the content-length check, then the
 /// state transition. A stream the peer ends after we did is remembered.
-fn peer_ended(mut c: Connection, mut p: StreamPool, id: u32, ev: Event, mut out: Bytes) -> Result[
-    Event, ConnError] {
+fn peer_ended(
+    mut c: Connection,
+    mut p: StreamPool,
+    id: u32,
+    ev: Event,
+    mut out: Bytes,
+) -> Result[Event, ConnError] {
     let Some(i) = find(c, p, id) else {
         return Ok(ev)
     }
@@ -1576,8 +1750,13 @@ fn peer_ended(mut c: Connection, mut p: StreamPool, id: u32, ev: Event, mut out:
 }
 
 /// A header block fragment of fragment bytes and pad bytes of padding follows.
-fn block_start(mut c: Connection, h: frame.Header, fragment: u64, pad: u64, mut out: Bytes) ->
-    Result[Option[Event], ConnError] {
+fn block_start(
+    mut c: Connection,
+    h: frame.Header,
+    fragment: u64,
+    pad: u64,
+    mut out: Bytes,
+) -> Result[Option[Event], ConnError] {
     if list.len(c.block) + fragment > c.l.tuning.header_block_max {
         return Error(conn_error(mut c, HeaderBlockTooLarge, mut out))
     }
@@ -1595,11 +1774,25 @@ fn block_start(mut c: Connection, h: frame.Header, fragment: u64, pad: u64, mut 
 
 /// END_HEADERS: decode the block once, whatever the stream's fate, release block storage
 /// immediately, then apply §3.5.
-fn finish_block(mut c: Connection, mut p: StreamPool, input: Bytes, lo: u64, hi: u64,
-    mut decode_scratch: Bytes, mut decoded: hpack.Fields, mut out: Bytes) -> Result[Event,
-    ConnError] {
-    let fit = match hpack.decode_with(mut c.decoder, input, lo, hi, c.l.tuning.max_header_list_size,
-        mut decode_scratch, mut decoded) {
+fn finish_block(
+    mut c: Connection,
+    mut p: StreamPool,
+    input: Bytes,
+    lo: u64,
+    hi: u64,
+    mut decode_scratch: Bytes,
+    mut decoded: hpack.Fields,
+    mut out: Bytes,
+) -> Result[Event, ConnError] {
+    let fit = match hpack.decode_with(
+        mut c.decoder,
+        input,
+        lo,
+        hi,
+        c.l.tuning.max_header_list_size,
+        mut decode_scratch,
+        mut decoded,
+    ) {
         Ok(f) => f,
         Error(e) => return Error(conn_error(mut c, Hpack(e), mut out)),
     }
@@ -1608,8 +1801,16 @@ fn finish_block(mut c: Connection, mut p: StreamPool, input: Bytes, lo: u64, hi:
     let self_dependent = c.block_dependency == Some(id)
     let found = find(c, p, id)
     let Some(i) = found else {
-        return block_without_record(mut c, mut p, id, end_stream, self_dependent, fit, decoded,
-            mut out)
+        return block_without_record(
+            mut c,
+            mut p,
+            id,
+            end_stream,
+            self_dependent,
+            fit,
+            decoded,
+            mut out,
+        )
     }
     let s = p.streams.rows[i].value
     if s.state == HalfClosedRemote {
@@ -1658,9 +1859,16 @@ fn finish_block(mut c: Connection, mut p: StreamPool, input: Bytes, lo: u64, hi:
 
 /// A decoded block for an id with no live record: opens a stream (server), or is refused,
 /// ignored, or a connection error by the id's place in RFC 9113 §5.1.
-fn block_without_record(mut c: Connection, mut p: StreamPool, id: u32, end_stream: bool,
-    self_dependent: bool, fit: hpack.Fit, decoded: hpack.Fields, mut out: Bytes) -> Result[Event,
-    ConnError] {
+fn block_without_record(
+    mut c: Connection,
+    mut p: StreamPool,
+    id: u32,
+    end_stream: bool,
+    self_dependent: bool,
+    fit: hpack.Fit,
+    decoded: hpack.Fields,
+    mut out: Bytes,
+) -> Result[Event, ConnError] {
     if !peer_initiated(c, id) {
         if c.role == Server {
             return Error(conn_error(mut c, EvenStream, mut out))
@@ -1698,8 +1906,10 @@ fn block_without_record(mut c: Connection, mut p: StreamPool, id: u32, end_strea
     if self_dependent {
         return stream_error(mut c, mut p, id, SelfDependency, mut out)
     }
-    if c.peer_live >= c.l.max_concurrent_streams || c.work_count >= c.l.max_concurrent_streams ||
-        full(p.streams) || full(p.work) {
+    if c.peer_live >= c.l.max_concurrent_streams
+        || c.work_count >= c.l.max_concurrent_streams
+        || full(p.streams)
+        || full(p.work) {
         return stream_error(mut c, mut p, id, Refused, mut out)
     }
     if let Over(_) = fit {
@@ -1726,8 +1936,13 @@ fn block_without_record(mut c: Connection, mut p: StreamPool, id: u32, end_strea
     Ok(ev)
 }
 
-fn on_rst(mut c: Connection, mut p: StreamPool, id: u32, code: u32, mut out: Bytes) -> Result[Event,
-    ConnError] {
+fn on_rst(
+    mut c: Connection,
+    mut p: StreamPool,
+    id: u32,
+    code: u32,
+    mut out: Bytes,
+) -> Result[Event, ConnError] {
     let Some(i) = find(c, p, id) else {
         if idle(c, id) {
             return Error(conn_error(mut c, IdleStream(frame.RST_STREAM), mut out))
@@ -1745,8 +1960,13 @@ fn on_rst(mut c: Connection, mut p: StreamPool, id: u32, code: u32, mut out: Byt
     Ok(PeerReset(stream: id, code: h2.code_of(code)))
 }
 
-fn on_window_update(mut c: Connection, mut p: StreamPool, id: u32, increment: u32,
-    mut out: Bytes) -> Result[Option[Event], ConnError] {
+fn on_window_update(
+    mut c: Connection,
+    mut p: StreamPool,
+    id: u32,
+    increment: u32,
+    mut out: Bytes,
+) -> Result[Option[Event], ConnError] {
     let inc: i64 = int.widen(increment)
     if id == 0 {
         if inc == 0 {
@@ -1964,8 +2184,14 @@ fn check_send(c: Connection, f: hpack.Fields, kind: Kind) -> Result[Shape, SendR
     Ok(shape)
 }
 
-fn write_fields_with(mut c: Connection, id: u32, f: hpack.Fields, end_stream: bool,
-    mut send_block: Bytes, mut out: Bytes) {
+fn write_fields_with(
+    mut c: Connection,
+    id: u32,
+    f: hpack.Fields,
+    end_stream: bool,
+    mut send_block: Bytes,
+    mut out: Bytes,
+) {
     list.clear(mut send_block)
     hpack.encode(mut c.encoder, f, mut send_block)
     let max: u64 = int.widen(c.peer.max_frame_size)
@@ -1985,15 +2211,27 @@ fn local_ended(mut c: Connection, mut p: StreamPool, i: u64) {
 }
 
 /// Opens a stream with request head f (client only); its id.
-pub fn open(mut c: Connection, mut p: StreamPool, f: hpack.Fields, end_stream: bool, mut s: Scratch,
-    mut out: Bytes) -> Result[u32, SendRefusal] {
+pub fn open(
+    mut c: Connection,
+    mut p: StreamPool,
+    f: hpack.Fields,
+    end_stream: bool,
+    mut s: Scratch,
+    mut out: Bytes,
+) -> Result[u32, SendRefusal] {
     check_pool(c, p)
     assert(list.capacity(s.send_block) >= send_block_len(c.l))
     open_core(mut c, mut p, f, end_stream, mut s.send_block, mut out)
 }
 
-fn open_core(mut c: Connection, mut p: StreamPool, f: hpack.Fields, end_stream: bool,
-    mut send_block: Bytes, mut out: Bytes) -> Result[u32, SendRefusal] {
+fn open_core(
+    mut c: Connection,
+    mut p: StreamPool,
+    f: hpack.Fields,
+    end_stream: bool,
+    mut send_block: Bytes,
+    mut out: Bytes,
+) -> Result[u32, SendRefusal] {
     usable(c)?
     if c.role != Client {
         return Error(WrongRole)
@@ -2040,15 +2278,29 @@ fn open_core(mut c: Connection, mut p: StreamPool, f: hpack.Fields, end_stream: 
 }
 
 /// A response head, a 1xx, or trailers on stream, by the stream's send phase.
-pub fn send_headers(mut c: Connection, mut p: StreamPool, stream: u32, f: hpack.Fields,
-    end_stream: bool, mut s: Scratch, mut out: Bytes) -> Result[(), SendRefusal] {
+pub fn send_headers(
+    mut c: Connection,
+    mut p: StreamPool,
+    stream: u32,
+    f: hpack.Fields,
+    end_stream: bool,
+    mut s: Scratch,
+    mut out: Bytes,
+) -> Result[(), SendRefusal] {
     check_pool(c, p)
     assert(list.capacity(s.send_block) >= send_block_len(c.l))
     send_headers_core(mut c, mut p, stream, f, end_stream, mut s.send_block, mut out)
 }
 
-fn send_headers_core(mut c: Connection, mut p: StreamPool, stream: u32, f: hpack.Fields,
-    end_stream: bool, mut send_block: Bytes, mut out: Bytes) -> Result[(), SendRefusal] {
+fn send_headers_core(
+    mut c: Connection,
+    mut p: StreamPool,
+    stream: u32,
+    f: hpack.Fields,
+    end_stream: bool,
+    mut send_block: Bytes,
+    mut out: Bytes,
+) -> Result[(), SendRefusal] {
     usable(c)?
     let Some(i) = find(c, p, stream) else {
         return Error(NotOpen(state(c, p, stream)))
@@ -2106,8 +2358,11 @@ fn send_headers_core(mut c: Connection, mut p: StreamPool, stream: u32, f: hpack
 }
 
 /// Checks both forms of a terminal response before the caller arms a deadline.
-pub fn check_terminal_headers(c: Connection, trailers_only: hpack.Fields, trailers: hpack.Fields) ->
-    Result[(), SendRefusal] {
+pub fn check_terminal_headers(
+    c: Connection,
+    trailers_only: hpack.Fields,
+    trailers: hpack.Fields,
+) -> Result[(), SendRefusal] {
     let shape = check_send(c, trailers_only, ResponseHead)?
     if shape.status < 200 {
         return Error(Message(BadStatus))
@@ -2122,18 +2377,37 @@ pub fn check_terminal_headers(c: Connection, trailers_only: hpack.Fields, traile
 }
 
 /// Sends a final HEADERS block in the appropriate form for the server's send phase.
-pub fn send_terminal_headers(mut c: Connection, mut p: StreamPool, stream: u32,
-    trailers_only: hpack.Fields, trailers: hpack.Fields, mut s: Scratch, mut out: Bytes) -> Result[
-    (), SendRefusal] {
+pub fn send_terminal_headers(
+    mut c: Connection,
+    mut p: StreamPool,
+    stream: u32,
+    trailers_only: hpack.Fields,
+    trailers: hpack.Fields,
+    mut s: Scratch,
+    mut out: Bytes,
+) -> Result[(), SendRefusal] {
     check_pool(c, p)
     assert(list.capacity(s.send_block) >= send_block_len(c.l))
-    send_terminal_headers_core(mut c, mut p, stream, trailers_only, trailers, mut s.send_block,
-        mut out)
+    send_terminal_headers_core(
+        mut c,
+        mut p,
+        stream,
+        trailers_only,
+        trailers,
+        mut s.send_block,
+        mut out,
+    )
 }
 
-fn send_terminal_headers_core(mut c: Connection, mut p: StreamPool, stream: u32,
-    trailers_only: hpack.Fields, trailers: hpack.Fields, mut send_block: Bytes, mut out: Bytes) ->
-    Result[(), SendRefusal] {
+fn send_terminal_headers_core(
+    mut c: Connection,
+    mut p: StreamPool,
+    stream: u32,
+    trailers_only: hpack.Fields,
+    trailers: hpack.Fields,
+    mut send_block: Bytes,
+    mut out: Bytes,
+) -> Result[(), SendRefusal] {
     if c.role != Server {
         return Error(WrongRole)
     }
@@ -2149,8 +2423,17 @@ fn send_terminal_headers_core(mut c: Connection, mut p: StreamPool, stream: u32,
 
 /// Writes DATA from b[lo..hi) as far as both send windows, the peer's frame size and
 /// budget (bytes appended, frame headers included) allow; the payload bytes taken.
-pub fn send_data(mut c: Connection, mut p: StreamPool, stream: u32, b: Bytes, lo: u64, hi: u64,
-    end_stream: bool, budget: u64, mut out: Bytes) -> Result[u64, SendRefusal] {
+pub fn send_data(
+    mut c: Connection,
+    mut p: StreamPool,
+    stream: u32,
+    b: Bytes,
+    lo: u64,
+    hi: u64,
+    end_stream: bool,
+    budget: u64,
+    mut out: Bytes,
+) -> Result[u64, SendRefusal] {
     check_pool(c, p)
     usable(c)?
     let Some(i) = find(c, p, stream) else {
@@ -2252,8 +2535,10 @@ pub fn write_credit(mut c: Connection, mut p: StreamPool, budget: u64, mut out: 
         let i: u64 = int.widen(cursor)
         cursor = p.streams.rows[i].next
         let stream = p.streams.rows[i].value
-        if !stream.gone && stream.recv_phase != Ended && stream.recv_unacked > 0 &&
-            stream.recv_unacked >= recv_target(c) / 2 {
+        if !stream.gone
+            && stream.recv_phase != Ended
+            && stream.recv_unacked > 0
+            && stream.recv_unacked >= recv_target(c) / 2 {
             if frames_left == 0 {
                 return true
             }
@@ -2272,8 +2557,13 @@ pub fn write_credit(mut c: Connection, mut p: StreamPool, budget: u64, mut out: 
 }
 
 /// RST_STREAM(code) on a live stream; the stream closes and is not remembered.
-pub fn reset(mut c: Connection, mut p: StreamPool, stream: u32, code: h2.Code, mut out: Bytes) ->
-    Result[(), SendRefusal] {
+pub fn reset(
+    mut c: Connection,
+    mut p: StreamPool,
+    stream: u32,
+    code: h2.Code,
+    mut out: Bytes,
+) -> Result[(), SendRefusal] {
     check_pool(c, p)
     usable(c)?
     let Some(i) = find(c, p, stream) else {
@@ -2286,8 +2576,11 @@ pub fn reset(mut c: Connection, mut p: StreamPool, stream: u32, code: h2.Code, m
     Ok(())
 }
 
-pub fn ping(mut c: Connection, ping_data: Inline[u8, 8], mut out: Bytes) -> Result[(),
-    SendRefusal] {
+pub fn ping(
+    mut c: Connection,
+    ping_data: Inline[u8, 8],
+    mut out: Bytes,
+) -> Result[(), SendRefusal] {
     usable(c)?
     frame.write_ping(false, ping_data, mut out)
     Ok(())
@@ -2364,8 +2657,12 @@ pub fn stream_priority(c: Connection, p: StreamPool, stream: u32) -> absprio.Pri
 
 /// Sets stream's RFC 9218 urgency and incremental flag (for example from server-side
 /// defaults or overrides) and re-buckets it if scheduled.
-pub fn set_priority(mut c: Connection, mut p: StreamPool, stream: u32,
-    requested: absprio.Priority) {
+pub fn set_priority(
+    mut c: Connection,
+    mut p: StreamPool,
+    stream: u32,
+    requested: absprio.Priority,
+) {
     check_pool(c, p)
     let prio = absprio.priority(requested.urgency, requested.incremental)
     if let Some(i) = find(c, p, stream) {
@@ -2377,8 +2674,13 @@ pub fn set_priority(mut c: Connection, mut p: StreamPool, stream: u32,
 }
 
 /// Sends a PRIORITY_UPDATE (frame 0x10, RFC 9218 §7.1) for stream (client only).
-pub fn send_priority_update(mut c: Connection, mut p: StreamPool, stream: u32,
-    requested: absprio.Priority, mut out: Bytes) -> Result[(), SendRefusal] {
+pub fn send_priority_update(
+    mut c: Connection,
+    mut p: StreamPool,
+    stream: u32,
+    requested: absprio.Priority,
+    mut out: Bytes,
+) -> Result[(), SendRefusal] {
     check_pool(c, p)
     usable(c)?
     if c.role != Client {

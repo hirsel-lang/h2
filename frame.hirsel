@@ -67,8 +67,12 @@ pub type Header: key {
 pub fn read_header(b: Bytes, at: u64) -> Header {
     let length_and_kind: u32 = list.word_be(b, at)
     let raw: u32 = list.word_be(b, at + 5)
-    Header(length: length_and_kind >> 8, kind: int.truncate(length_and_kind), flags: b[at + 4],
-        stream: raw & 0x7fffffff)
+    Header(
+        length: length_and_kind >> 8,
+        kind: int.truncate(length_and_kind),
+        flags: b[at + 4],
+        stream: raw & 0x7fffffff,
+    )
 }
 
 /// Appends h. h.length is below 2^24 and h.stream below 2^31.

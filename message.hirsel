@@ -100,8 +100,11 @@ fn pseudo(n: Bytes) -> Option[u64] {
 }
 
 fn connection_specific(n: Bytes) -> bool {
-    is(n, "connection") || is(n, "keep-alive") || is(n, "proxy-connection") || is(n,
-        "transfer-encoding") || is(n, "upgrade")
+    is(n, "connection")
+        || is(n, "keep-alive")
+        || is(n, "proxy-connection")
+        || is(n, "transfer-encoding")
+        || is(n, "upgrade")
 }
 
 /// Checks f as kind; the status and content-length of a valid head.

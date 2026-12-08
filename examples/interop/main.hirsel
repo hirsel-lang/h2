@@ -28,16 +28,25 @@ fn answer(body: Bytes, take s: h2.conn.Stream) waits {
     let _ = h2.conn.write(s, body, true)
 }
 
-fn names(take first: std.x509_build.San, take second: std.x509_build.San) -> List[
-    std.x509_build.San] {
+fn names(
+    take first: std.x509_build.San,
+    take second: std.x509_build.San,
+) -> List[std.x509_build.San] {
     let mut all: List[std.x509_build.San] = list.new()
     list.push(mut all, take first)
     list.push(mut all, take second)
     take all
 }
 
-fn serve(n: Net, c: Clock, tasks: Tasks, d: Dir, r: Random, out: Stdout, tls: bool) -> Result[(),
-    Exit] waits {
+fn serve(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    d: Dir,
+    r: Random,
+    out: Stdout,
+    tls: bool,
+) -> Result[(), Exit] waits {
     let mut identities: List[std.https.Identity] = list.new()
     if tls {
         let now = host.wall_ms(c) / 1000 * 1000
@@ -49,8 +58,16 @@ fn serve(n: Net, c: Clock, tasks: Tasks, d: Dir, r: Random, out: Stdout, tls: bo
         std.https.push_roots(mut roots, ca)
         result.unwrap(host.write(mut f, roots))
         result.unwrap(host.close(take f))
-        list.push(mut identities, result.unwrap(std.https.issue(mut ca, r, "localhost",
-            names(Address(V4(127, 0, 0, 1)), Dns("localhost")))))
+        list.push(
+            mut identities,
+            result
+                .unwrap(std.https.issue(
+                mut ca,
+                r,
+                "localhost",
+                names(Address(V4(127, 0, 0, 1)), Dns("localhost")),
+            )),
+        )
     }
     let (listener, addr) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 64))
     let mut listeners: List[Listener] = list.new()
@@ -85,8 +102,17 @@ fn file(d: Dir, name: String) -> Bytes waits {
     take data
 }
 
-fn get(n: Net, c: Clock, tasks: Tasks, d: Dir, out: Stdout, port: u16, tls: bool, name: String,
-    roots: String) -> Result[(), h2.conn.Error] waits {
+fn get(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    d: Dir,
+    out: Stdout,
+    port: u16,
+    tls: bool,
+    name: String,
+    roots: String,
+) -> Result[(), h2.conn.Error] waits {
     let until = At(c, int.saturating_add(host.mono_ns(c), 10000000000u64))
     let trust: Trust = if tls {
         Roots(file(d, roots))
@@ -101,11 +127,15 @@ fn get(n: Net, c: Clock, tasks: Tasks, d: Dir, out: Stdout, port: u16, tls: bool
     }
     let mut head = result.unwrap(h2.hpack.fields(1024, 8))
     field(mut head, ":method", "GET")
-    field(mut head, ":scheme", if tls {
-        "https"
-    } else {
-        "http"
-    })
+    field(
+        mut head,
+        ":scheme",
+        if tls {
+            "https"
+        } else {
+            "http"
+        },
+    )
     field(mut head, ":authority", "localhost")
     field(mut head, ":path", "/")
     let s = h2.conn.open(client, head, true, until)?
@@ -144,8 +174,15 @@ fn arg(argv: Args, i: u64) -> String {
     take a
 }
 
-pub fn main(n: Net, c: Clock, tasks: Tasks, d: Dir, r: Random, out: Stdout, argv: Args) -> Result[
-    (), Exit] waits {
+pub fn main(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    d: Dir,
+    r: Random,
+    out: Stdout,
+    argv: Args,
+) -> Result[(), Exit] waits {
     let mode = arg(argv, 0)
     if mode == "serve" {
         return serve(n, c, tasks, d, r, out, arg(argv, 1) == "tls")

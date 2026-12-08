@@ -17,8 +17,10 @@ fn law_clock(take initial: std.sim.world.World) waits {
 fn law_network(take link: LawLink) waits {
     let LawLink(port: take port, tasks, net, clock, plan: take initial) = take link
     let mut plan = take initial
-    let mut network = std.sim.net.new(
-        std.sim.net.Config(queue_bytes: 16, fragment_bytes: 3, latency_ns: 0))
+    let mut network = std
+        .sim
+        .net
+        .new(std.sim.net.Config(queue_bytes: 16, fragment_bytes: 3, latency_ns: 0))
     std.sim.net.set_source(mut network, V4(127, 0, 0, 1))
     let _ = std.sim.net.serve(tasks, net, network, mut plan, clock, take port)
 }
@@ -36,8 +38,12 @@ fn law_world(tasks: Tasks) -> LawWorld {
     let plan = std.sim.world.detach(mut world)
     let ticker = task.spawn(tasks, bytes 65536, take world, law_clock)
     let (n, take port) = provide.net(bytes 4096)
-    let link = task.spawn(tasks, bytes 4194304,
-        LawLink(port: take port, tasks, net: n, clock, plan: take plan), law_network)
+    let link = task.spawn(
+        tasks,
+        bytes 4194304,
+        LawLink(port: take port, tasks, net: n, clock, plan: take plan),
+        law_network,
+    )
     LawWorld(clock, net: n, ticker: take ticker, link: take link)
 }
 
@@ -114,8 +120,12 @@ fn read_frame(mut r: ReadHalf) -> Result[Frame, NetError] waits {
         n = (n << 8) | byte
     }
     let payload = read_exact(mut r, n)?
-    Ok(Frame(kind: head[3], flags: head[4], stream: get_u32(head, 5) & 0x7fffffff,
-        payload: take payload))
+    Ok(Frame(
+        kind: head[3],
+        flags: head[4],
+        stream: get_u32(head, 5) & 0x7fffffff,
+        payload: take payload,
+    ))
 }
 
 fn put(mut w: WriteHalf, b: Bytes) -> Result[(), NetError] waits {
@@ -188,17 +198,30 @@ fn never_acks(take job: SilentServer) -> Result[(u64, u32), NetError] waits {
 }
 
 @test
-fn a_missed_settings_ack_closes_with_settings_timeout_at_ten_seconds(tasks: Tasks) -> Result[(),
-    String] waits {
+fn a_missed_settings_ack_closes_with_settings_timeout_at_ten_seconds(
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
-    let peer = task.spawn(tasks, bytes 1048576,
-        SilentServer(listener: take listener, clock: world.clock), never_acks)
+    let peer = task.spawn(
+        tasks,
+        bytes 1048576,
+        SilentServer(listener: take listener, clock: world.clock),
+        never_acks,
+    )
     let target = Target(addr, name: string.from(""), trust: System)
     let mut o = options()
     o.task_bytes = engine.reservation(h2.limits()) + 4194304
-    let Ok((take owner, take client)) = connect_cleartext(world.net, tasks, world.clock, target,
-        take o, At(world.clock, 1000000000)) else {
+    let Ok(
+        (take owner, take client),
+    ) = connect_cleartext(
+        world.net,
+        tasks,
+        world.clock,
+        target,
+        take o,
+        At(world.clock, 1000000000),
+    ) else {
         return Error("the client could not connect to the scripted server")
     }
     let Ok(Ok((at, code))) = task.join(take peer) else {
@@ -277,8 +300,9 @@ fn eight_mebibytes(_clock: Clock, take s: Stream) waits {
 }
 
 @test
-fn a_peer_that_stops_reading_is_calmed_within_the_connection_budget(tasks: Tasks) -> Result[(),
-    String] waits {
+fn a_peer_that_stops_reading_is_calmed_within_the_connection_budget(
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     // The connection funds its engine, its reader and writer and the one handler, plus a
@@ -286,8 +310,18 @@ fn a_peer_that_stops_reading_is_calmed_within_the_connection_budget(tasks: Tasks
     // the 8 MiB response would not fit.
     let mut o = options()
     o.task_bytes = engine.reservation(h2.limits()) + 2 * o.io_bytes + o.handler_bytes + 2097152
-    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
-        clock: world.clock, tasks, o: take o, handler: eight_mebibytes), serve_one)
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeJob(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            o: take o,
+            handler: eight_mebibytes,
+        ),
+        serve_one,
+    )
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
         return Error("the peer could not connect")
     }
@@ -365,12 +399,23 @@ fn racing_client(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits 
 }
 
 @test
-fn a_cancel_racing_in_flight_trailers_keeps_the_connection(tasks: Tasks) -> Result[(),
-    String] waits {
+fn a_cancel_racing_in_flight_trailers_keeps_the_connection(
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
-    let server = task.spawn(tasks, bytes 33554432, ServeJob(listener: take listener,
-        clock: world.clock, tasks, o: options(), handler: cancel_first), serve_one)
+    let server = task.spawn(
+        tasks,
+        bytes 33554432,
+        ServeJob(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            o: options(),
+            handler: cancel_first,
+        ),
+        serve_one,
+    )
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
         return Error("the peer could not connect")
     }
@@ -454,8 +499,18 @@ fn default_options_fund_every_advertised_stream(tasks: Tasks) -> Result[(), Stri
     if o.task_bytes >= 33554432 {
         return Error("default task_bytes is still 32 MiB or larger")
     }
-    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
-        clock: world.clock, tasks, o: take o, handler: hold_handler), serve_one)
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeJob(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            o: take o,
+            handler: hold_handler,
+        ),
+        serve_one,
+    )
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
         return Error("the peer could not connect")
     }
@@ -478,8 +533,11 @@ fn default_options_fund_every_advertised_stream(tasks: Tasks) -> Result[(), Stri
 // the read buffer, so chunks waiting in the inbox cannot fail the reader. 4.0.0 charged
 // every chunk to the reader, which failed while the connection task was behind, and the
 // peer never saw the refusal.
-fn burst_past_the_limit(mut r: ReadHalf, mut w: WriteHalf, expected: u64) -> Result[(),
-    String] waits {
+fn burst_past_the_limit(
+    mut r: ReadHalf,
+    mut w: WriteHalf,
+    expected: u64,
+) -> Result[(), String] waits {
     let mut start = client_preface()
     list.append(mut start, raw_frame(4, 0, 0, b""))
     if let Error(_) = put(mut w, start) {
@@ -525,16 +583,27 @@ fn burst_past_the_limit(mut r: ReadHalf, mut w: WriteHalf, expected: u64) -> Res
 }
 
 @test
-fn a_burst_past_the_limit_is_refused_whatever_the_reader_budget(tasks: Tasks) -> Result[(),
-    String] waits {
+fn a_burst_past_the_limit_is_refused_whatever_the_reader_budget(
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let mut o = options()
     o.task_bytes = o.task_bytes - 2 * (o.io_bytes - 4096)
     o.io_bytes = 4096
     let expected = funded_limits(o, Server).max_concurrent_streams
-    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
-        clock: world.clock, tasks, o: take o, handler: hold_handler), serve_one)
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeJob(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            o: take o,
+            handler: hold_handler,
+        ),
+        serve_one,
+    )
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
         return Error("the peer could not connect")
     }
@@ -609,19 +678,31 @@ fn request_head() -> hpack.Fields {
 }
 
 @test
-fn peer_cancellation_releases_the_clock_blocked_handlers_slot(tasks: Tasks) -> Result[(),
-    String] waits {
+fn peer_cancellation_releases_the_clock_blocked_handlers_slot(
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let o = single_handler_options()
-    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
-        clock: world.clock, tasks, o: take o, handler: blocked_handler), serve_one)
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeJob(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            o: take o,
+            handler: blocked_handler,
+        ),
+        serve_one,
+    )
     let target = Target(addr, name: string.from(""), trust: System)
     let mut client_options = options()
     client_options.task_bytes = 8388608
     let until = At(world.clock, 1000000000)
-    let Ok((take owner, take client)) = connect_cleartext(world.net, tasks, world.clock, target,
-        take client_options, until) else {
+    let Ok(
+        (take owner, take client),
+    ) = connect_cleartext(world.net, tasks, world.clock, target, take client_options, until) else {
         return Error("the client could not connect")
     }
     let head = request_head()
@@ -676,8 +757,12 @@ fn finish_early(tasks: Tasks, cause: EarlyEnd) -> Result[(), String] waits {
     } else {
         blocked_handler
     }
-    let server = task.spawn(tasks, bytes o.task_bytes,
-        ServeJob(listener: take listener, clock: world.clock, tasks, o: take o, handler), serve_one)
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeJob(listener: take listener, clock: world.clock, tasks, o: take o, handler),
+        serve_one,
+    )
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
         return Error("the peer could not connect")
     }
@@ -689,13 +774,15 @@ fn finish_early(tasks: Tasks, cause: EarlyEnd) -> Result[(), String] waits {
     match cause {
         PeerGoAway => {
             // RFC 9113 §6.8: last stream 0 and INTERNAL_ERROR (0x2).
-            if let Error(_) = put(mut writer,
-                raw_frame(7, 0, 0, b"\x00\x00\x00\x00\x00\x00\x00\x02")) {
+            if let Error(
+                _,
+            ) = put(mut writer, raw_frame(7, 0, 0, b"\x00\x00\x00\x00\x00\x00\x00\x02")) {
                 return Error("the peer could not write GOAWAY")
             }
             let mut rest: Bytes = list.with_capacity(1)
-            if let Ok(0) = host.recv_bounded(mut reader, mut rest, 1, At(world.clock,
-                2000000000)) {} else {
+            if let Ok(
+                0,
+            ) = host.recv_bounded(mut reader, mut rest, 1, At(world.clock, 2000000000)) {} else {
                 return Error("a fatal GOAWAY left the connection and handler active")
             }
         },
@@ -727,8 +814,9 @@ fn finish_early(tasks: Tasks, cause: EarlyEnd) -> Result[(), String] waits {
 }
 
 @test
-fn early_stream_ends_cancel_handlers_waiting_outside_stream_io(tasks: Tasks) -> Result[(),
-    String] waits {
+fn early_stream_ends_cancel_handlers_waiting_outside_stream_io(
+    tasks: Tasks,
+) -> Result[(), String] waits {
     finish_early(tasks, PeerGoAway)?
     finish_early(tasks, LostTransport)?
     finish_early(tasks, ConfiguredDeadline)?
@@ -780,8 +868,12 @@ fn grpc_deadline_handler(clock: Clock, take initial: Stream) waits {
     }
 }
 
-fn check_deadline_head(mut r: ReadHalf, mut d: hpack.Decoder, first: bool, end: bool) -> Result[(),
-    String] waits {
+fn check_deadline_head(
+    mut r: ReadHalf,
+    mut d: hpack.Decoder,
+    first: bool,
+    end: bool,
+) -> Result[(), String] waits {
     let f = await_frame(mut r, 1, 1)?
     let flags: u8 = if end {
         5
@@ -792,14 +884,17 @@ fn check_deadline_head(mut r: ReadHalf, mut d: hpack.Decoder, first: bool, end: 
         return Error("the deadline response HEADERS have the wrong flags")
     }
     let mut fields = result.unwrap(hpack.fields(256, 8))
-    if let Ok(Whole) = hpack.decode(mut d, f.payload, 0, list.len(f.payload), 65536,
-        mut fields) {} else {
+    if let Ok(
+        Whole,
+    ) = hpack.decode(mut d, f.payload, 0, list.len(f.payload), 65536, mut fields) {} else {
         return Error("the deadline response failed HPACK decoding")
     }
     if first {
-        if hpack.count(fields) < 2 || hpack.name(fields, 0) != b":status" || hpack.value(fields,
-            0) != b"200" || hpack.name(fields, 1) != b"content-type" || hpack.value(fields, 1) !=
-            b"application/grpc" {
+        if hpack.count(fields) < 2
+            || hpack.name(fields, 0) != b":status"
+            || hpack.value(fields, 0) != b"200"
+            || hpack.name(fields, 1) != b"content-type"
+            || hpack.value(fields, 1) != b"application/grpc" {
             return Error("the response head lacks HTTP 200 or application/grpc")
         }
     }
@@ -809,16 +904,20 @@ fn check_deadline_head(mut r: ReadHalf, mut d: hpack.Decoder, first: bool, end: 
         } else {
             0
         }
-        if hpack.count(fields) != status + 1 || hpack.name(fields, status) != b"grpc-status" ||
-            hpack.value(fields, status) != b"4" {
+        if hpack.count(fields) != status + 1
+            || hpack.name(fields, status) != b"grpc-status"
+            || hpack.value(fields, status) != b"4" {
             return Error("the deadline response lacks grpc-status 4")
         }
     }
     Ok(())
 }
 
-fn expect_grpc_deadline(tasks: Tasks, started: bool, half_closed: bool) -> Result[(),
-    String] waits {
+fn expect_grpc_deadline(
+    tasks: Tasks,
+    started: bool,
+    half_closed: bool,
+) -> Result[(), String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let mut o = single_handler_options()
@@ -826,8 +925,18 @@ fn expect_grpc_deadline(tasks: Tasks, started: bool, half_closed: bool) -> Resul
         o.handler_timeout_ns = SHORT_DEADLINE
         o.handler_timeout_expiry = grpc_deadline()
     }
-    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
-        clock: world.clock, tasks, o: take o, handler: grpc_deadline_handler), serve_one)
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeJob(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            o: take o,
+            handler: grpc_deadline_handler,
+        ),
+        serve_one,
+    )
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
         return Error("the peer could not connect")
     }
@@ -906,8 +1015,9 @@ fn deadline_before_head_sends_grpc_trailers_only(tasks: Tasks) -> Result[(), Str
 }
 
 @test
-fn deadline_after_data_discards_queued_writes_and_sends_grpc_trailers(tasks: Tasks) -> Result[(),
-    String] waits {
+fn deadline_after_data_discards_queued_writes_and_sends_grpc_trailers(
+    tasks: Tasks,
+) -> Result[(), String] waits {
     expect_grpc_deadline(tasks, true, true)?
     expect_grpc_deadline(tasks, true, false)
 }
@@ -959,19 +1069,30 @@ fn failing_handler(clock: Clock, take s: Stream) waits {
 
 /// The next frame on stream 1 must be HEADERS with END_STREAM and END_HEADERS carrying
 /// exactly the fields of grpc_internal: the last two alone after a response head.
-fn check_internal_headers(mut r: ReadHalf, mut d: hpack.Decoder, after_head: bool) -> Result[(),
-    String] waits {
+fn check_internal_headers(
+    mut r: ReadHalf,
+    mut d: hpack.Decoder,
+    after_head: bool,
+) -> Result[(), String] waits {
     let f = await_frame(mut r, 1, 1)?
     if f.flags != 5 {
         return Error("the failure response is not one HEADERS frame that ends the stream")
     }
     let mut fields = result.unwrap(hpack.fields(256, 8))
-    if let Ok(Whole) = hpack.decode(mut d, f.payload, 0, list.len(f.payload), 65536,
-        mut fields) {} else {
+    if let Ok(
+        Whole,
+    ) = hpack.decode(mut d, f.payload, 0, list.len(f.payload), 65536, mut fields) {} else {
         return Error("the failure response failed HPACK decoding")
     }
-    let expected: Inline[(Bytes, Bytes), 4] = [(b":status", b"200"), (b"content-type",
-        b"application/grpc"), (b"grpc-status", b"13"), (b"grpc-message", b"handler failed")]
+    let expected: Inline[
+        (Bytes, Bytes),
+        4,
+    ] = [
+        (b":status", b"200"),
+        (b"content-type", b"application/grpc"),
+        (b"grpc-status", b"13"),
+        (b"grpc-message", b"handler failed"),
+    ]
     let skip: u64 = if after_head {
         2
     } else {
@@ -981,24 +1102,38 @@ fn check_internal_headers(mut r: ReadHalf, mut d: hpack.Decoder, after_head: boo
         return Error("the failure response does not carry exactly the configured fields")
     }
     for i in 0u64 .. 4 - skip {
-        if hpack.name(fields, i) != expected[i + skip].0 || hpack.value(fields, i) != expected[i +
-            skip].1 {
+        if hpack.name(fields, i) != expected[i + skip].0
+            || hpack.value(fields, i) != expected[i + skip].1 {
             return Error("the failure response does not carry exactly the configured fields")
         }
     }
     Ok(())
 }
 
-fn expect_handler_failure(tasks: Tasks, configured: bool, started: bool, half_closed: bool) ->
-    Result[(), String] waits {
+fn expect_handler_failure(
+    tasks: Tasks,
+    configured: bool,
+    started: bool,
+    half_closed: bool,
+) -> Result[(), String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let mut o = single_handler_options()
     if configured {
         o.on_handler_failure = grpc_internal()
     }
-    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
-        clock: world.clock, tasks, o: take o, handler: failing_handler), serve_one)
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeJob(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            o: take o,
+            handler: failing_handler,
+        ),
+        serve_one,
+    )
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
         return Error("the peer could not connect")
     }
@@ -1074,8 +1209,9 @@ fn expect_handler_failure(tasks: Tasks, configured: bool, started: bool, half_cl
 }
 
 @test
-fn a_failed_handler_ends_its_stream_with_the_configured_response(tasks: Tasks) -> Result[(),
-    String] waits {
+fn a_failed_handler_ends_its_stream_with_the_configured_response(
+    tasks: Tasks,
+) -> Result[(), String] waits {
     expect_handler_failure(tasks, true, false, false)?
     expect_handler_failure(tasks, true, false, true)?
     expect_handler_failure(tasks, true, true, false)?
@@ -1103,8 +1239,10 @@ fn read_queued_request(clock: Clock, take s: Stream) waits {
         match next(s) {
             Ok(Body(take b, false)) => list.append(mut body, b),
             Ok(Tail(take fields)) => {
-                if hpack.count(fields) != 1 || hpack.name(fields, 0) != b"grpc-status" ||
-                    hpack.value(fields, 0) != b"0" || body != b"payload" {
+                if hpack.count(fields) != 1
+                    || hpack.name(fields, 0) != b"grpc-status"
+                    || hpack.value(fields, 0) != b"0"
+                    || body != b"payload" {
                     return
                 }
                 break
@@ -1119,15 +1257,26 @@ fn read_queued_request(clock: Clock, take s: Stream) waits {
 }
 
 @test
-fn reading_a_queued_head_unblocks_data_and_request_trailers(tasks: Tasks) -> Result[(),
-    String] waits {
+fn reading_a_queued_head_unblocks_data_and_request_trailers(
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let mut o = single_handler_options()
     o.stream_cap = 1
     o.handler_timeout_ns = 2 * SHORT_DEADLINE
-    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
-        clock: world.clock, tasks, o: take o, handler: read_queued_request), serve_one)
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeJob(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            o: take o,
+            handler: read_queued_request,
+        ),
+        serve_one,
+    )
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
         return Error("the peer could not connect")
     }
@@ -1171,14 +1320,25 @@ fn await_control(mut r: ReadHalf, kind: u8, flags: u8) -> Result[Frame, String] 
 }
 
 @test
-fn peer_ping_interval_tolerates_two_strikes_then_sends_debug_goaway(tasks: Tasks) -> Result[(),
-    String] waits {
+fn peer_ping_interval_tolerates_two_strikes_then_sends_debug_goaway(
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let mut o = single_handler_options()
     o.min_peer_ping_ns = 100000000
-    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
-        clock: world.clock, tasks, o: take o, handler: blocked_handler), serve_one)
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeJob(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            o: take o,
+            handler: blocked_handler,
+        ),
+        serve_one,
+    )
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
         return Error("the peer could not connect")
     }
@@ -1205,8 +1365,9 @@ fn peer_ping_interval_tolerates_two_strikes_then_sends_debug_goaway(tasks: Tasks
     let Ok(take go) = read_frame(mut reader) else {
         return Error("the peer did not receive a GOAWAY")
     }
-    if go.kind != 7 || go.stream != 0 || go.payload !=
-        b"\x00\x00\x00\x00\x00\x00\x00\x0btoo_many_pings" {
+    if go.kind != 7
+        || go.stream != 0
+        || go.payload != b"\x00\x00\x00\x00\x00\x00\x00\x0btoo_many_pings" {
         return Error("the third strike did not send ENHANCE_YOUR_CALM with too_many_pings")
     }
     let _ = (take reader, take writer)
@@ -1253,8 +1414,9 @@ fn keepalive_peer(take job: SilentServer) -> Result[(), String] waits {
     let _ = await_frame(mut reader, 1, 1)?
     for i in 1u64 .. 3 {
         let ping = await_control(mut reader, 6, 0)?
-        if ping.flags != 0 || list.len(ping.payload) != 8 || host.mono_ns(clock) != OPEN_AT + i *
-            KEEPALIVE_INTERVAL {
+        if ping.flags != 0
+            || list.len(ping.payload) != 8
+            || host.mono_ns(clock) != OPEN_AT + i * KEEPALIVE_INTERVAL {
             return Error("the client PING did not follow the configured active interval")
         }
         if i == 1 {
@@ -1275,15 +1437,20 @@ fn keepalive_peer(take job: SilentServer) -> Result[(), String] waits {
 fn client_keepalive_runs_only_while_a_stream_is_active(tasks: Tasks) -> Result[(), String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
-    let peer = task.spawn(tasks, bytes 1048576,
-        SilentServer(listener: take listener, clock: world.clock), keepalive_peer)
+    let peer = task.spawn(
+        tasks,
+        bytes 1048576,
+        SilentServer(listener: take listener, clock: world.clock),
+        keepalive_peer,
+    )
     let target = Target(addr, name: string.from(""), trust: System)
     let mut o = options()
     o.task_bytes = 8388608
     o.keepalive_ns = KEEPALIVE_INTERVAL
     let until = At(world.clock, 2000000000)
-    let Ok((take owner, take client)) = connect_cleartext(world.net, tasks, world.clock, target,
-        take o, until) else {
+    let Ok(
+        (take owner, take client),
+    ) = connect_cleartext(world.net, tasks, world.clock, target, take o, until) else {
         return Error("the client could not connect")
     }
     host.sleep_until(world.clock, OPEN_AT)
@@ -1382,8 +1549,9 @@ fn read_statuses(client: Client, clock: Clock, until: Until) -> Result[(), Strin
     if body != b"msg" {
         return Error("the response body changed")
     }
-    if hpack.count(tail) != 1 || hpack.name(tail, 0) != b"grpc-status" || hpack.value(tail, 0) !=
-        b"0" {
+    if hpack.count(tail) != 1
+        || hpack.name(tail, 0) != b"grpc-status"
+        || hpack.value(tail, 0) != b"0" {
         return Error("the response trailers changed")
     }
     let Ok(take refused) = open(client, head, true, until) else {
@@ -1441,14 +1609,19 @@ fn fatal_goaway_peer(take job: SilentServer) -> Result[(), String] waits {
 fn check_client_fatal_goaway(tasks: Tasks) -> Result[(), String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
-    let peer = task.spawn(tasks, bytes 1048576,
-        SilentServer(listener: take listener, clock: world.clock), fatal_goaway_peer)
+    let peer = task.spawn(
+        tasks,
+        bytes 1048576,
+        SilentServer(listener: take listener, clock: world.clock),
+        fatal_goaway_peer,
+    )
     let target = Target(addr, name: string.from(""), trust: System)
     let mut o = options()
     o.task_bytes = 8388608
     let until = At(world.clock, 2000000000)
-    let Ok((take owner, take client)) = connect_cleartext(world.net, tasks, world.clock, target,
-        take o, until) else {
+    let Ok(
+        (take owner, take client),
+    ) = connect_cleartext(world.net, tasks, world.clock, target, take o, until) else {
         return Error("the client could not connect for fatal GOAWAY")
     }
     let Ok(take first) = open(client, request_head(), true, until) else {
@@ -1465,28 +1638,36 @@ fn check_client_fatal_goaway(tasks: Tasks) -> Result[(), String] waits {
     match stream_outcome {
         Error(GoAway(1, EnhanceYourCalm)) => {},
         _ => return Error(
-            "fatal client GOAWAY did not fail an in-flight stream with GoAway(1, EnhanceYourCalm)"),
+            "fatal client GOAWAY did not fail an in-flight stream with GoAway(1, EnhanceYourCalm)",
+        ),
     }
     match conn_outcome {
         Error(GoAway(1, EnhanceYourCalm)) => Ok(()),
         _ => Error(
-            "fatal client GOAWAY did not end the connection with GoAway(1, EnhanceYourCalm)"),
+            "fatal client GOAWAY did not end the connection with GoAway(1, EnhanceYourCalm)",
+        ),
     }
 }
 
 @test
-fn a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes(tasks: Tasks) -> Result[(),
-    String] waits {
+fn a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes(
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
-    let peer = task.spawn(tasks, bytes 1048576,
-        SilentServer(listener: take listener, clock: world.clock), status_peer)
+    let peer = task.spawn(
+        tasks,
+        bytes 1048576,
+        SilentServer(listener: take listener, clock: world.clock),
+        status_peer,
+    )
     let target = Target(addr, name: string.from(""), trust: System)
     let mut o = options()
     o.task_bytes = 8388608
     let until = At(world.clock, 2000000000)
-    let Ok((take owner, take client)) = connect_cleartext(world.net, tasks, world.clock, target,
-        take o, until) else {
+    let Ok(
+        (take owner, take client),
+    ) = connect_cleartext(world.net, tasks, world.clock, target, take o, until) else {
         return Error("the client could not connect")
     }
     let read = read_statuses(client, world.clock, until)
@@ -1542,13 +1723,15 @@ fn serve_twice(take job: ServeTwice) -> (Result[(), Error], Result[(), Error]) w
     let ServeTwice(listener: take l, clock, tasks, o: take o, handler) = take job
     let mut listener = take l
     let first = match accept_one(mut listener) {
-        Ok((take r, take w)) => serve_connection(tasks, clock, take r, take w, clone(o), clock,
-            handler),
+        Ok(
+            (take r, take w),
+        ) => serve_connection(tasks, clock, take r, take w, clone(o), clock, handler),
         Error(e) => Error(Net(e)),
     }
     let second = match accept_one(mut listener) {
-        Ok((take r, take w)) => serve_connection(tasks, clock, take r, take w, take o, clock,
-            handler),
+        Ok(
+            (take r, take w),
+        ) => serve_connection(tasks, clock, take r, take w, take o, clock, handler),
         Error(e) => Error(Net(e)),
     }
     (take first, take second)
@@ -1640,13 +1823,24 @@ fn reset_flood(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
 }
 
 @test
-fn a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound(tasks: Tasks) -> Result[(),
-    String] waits {
+fn a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound(
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let o = options()
-    let server = task.spawn(tasks, bytes o.task_bytes, ServeTwice(listener: take listener,
-        clock: world.clock, tasks, o: take o, handler: clock_blocked), serve_twice)
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeTwice(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            o: take o,
+            handler: clock_blocked,
+        ),
+        serve_twice,
+    )
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
         return Error("the peer could not connect")
     }
@@ -1700,14 +1894,25 @@ fn blocked_flood_writer(mut w: WriteHalf) waits {
 }
 
 @test
-fn goaway_is_flushed_while_peer_is_blocked_writing_a_reset_flood(tasks: Tasks) -> Result[(),
-    String] waits {
+fn goaway_is_flushed_while_peer_is_blocked_writing_a_reset_flood(
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let mut o = options()
     o.task_bytes = 4194304
-    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
-        clock: world.clock, tasks, o: take o, handler: clock_blocked), serve_one)
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeJob(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            o: take o,
+            handler: clock_blocked,
+        ),
+        serve_one,
+    )
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
         return Error("the peer could not connect")
     }
@@ -1779,9 +1984,19 @@ fn check_two_phase(tasks: Tasks, ack_ping: bool) -> Result[(), String] waits {
     let (take listener, addr) = listen_law(world.net)?
     let (take stop_tx, take stop_rx): (Sender[Until], Receiver[Until]) = channel.new(1)
     let o = options()
-    let server = task.spawn(tasks, bytes o.task_bytes, ServeStopJob(listener: take listener,
-        clock: world.clock, tasks, o: take o, handler: delayed_ok_handler, stop: take stop_rx),
-        serve_one_with_stop)
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeStopJob(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            o: take o,
+            handler: delayed_ok_handler,
+            stop: take stop_rx,
+        ),
+        serve_one_with_stop,
+    )
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
         return Error("the peer could not connect")
     }
@@ -1850,8 +2065,9 @@ fn check_two_phase(tasks: Tasks, ack_ping: bool) -> Result[(), String] waits {
 }
 
 @test
-fn two_phase_goaway_completes_accepted_streams_and_caps_ping_at_one_second(tasks: Tasks) -> Result[
-    (), String] waits {
+fn two_phase_goaway_completes_accepted_streams_and_caps_ping_at_one_second(
+    tasks: Tasks,
+) -> Result[(), String] waits {
     check_two_phase(tasks, true)?
     check_two_phase(tasks, false)
 }
@@ -1874,8 +2090,18 @@ fn rfc9218_priority_orders_data_on_the_wire(tasks: Tasks) -> Result[(), String] 
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let o = options()
-    let server = task.spawn(tasks, bytes o.task_bytes, ServeJob(listener: take listener,
-        clock: world.clock, tasks, o: take o, handler: prio_body_handler), serve_one)
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeJob(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            o: take o,
+            handler: prio_body_handler,
+        ),
+        serve_one,
+    )
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
         return Error("the peer could not connect")
     }
@@ -1887,12 +2113,18 @@ fn rfc9218_priority_orders_data_on_the_wire(tasks: Tasks) -> Result[(), String] 
     list.append(mut start, raw_frame(4, 0, 0, b"\x00\x04\x00\x00\x00\x00"))
     list.append(mut start, raw_frame(4, 1, 0, b""))
     // Stream 1: u=5, Stream 3: u=1, Stream 5: u=3, i (then raised to u=0 via PRIORITY_UPDATE).
-    list.append(mut start,
-        raw_frame(1, 5, 1, b"\x82\x86\x84\x01\x09localhost\x00\x08priority\x03u=5"))
-    list.append(mut start,
-        raw_frame(1, 5, 3, b"\x82\x86\x84\x01\x09localhost\x00\x08priority\x03u=1"))
-    list.append(mut start,
-        raw_frame(1, 5, 5, b"\x82\x86\x84\x01\x09localhost\x00\x08priority\x06u=3, i"))
+    list.append(
+        mut start,
+        raw_frame(1, 5, 1, b"\x82\x86\x84\x01\x09localhost\x00\x08priority\x03u=5"),
+    )
+    list.append(
+        mut start,
+        raw_frame(1, 5, 3, b"\x82\x86\x84\x01\x09localhost\x00\x08priority\x03u=1"),
+    )
+    list.append(
+        mut start,
+        raw_frame(1, 5, 5, b"\x82\x86\x84\x01\x09localhost\x00\x08priority\x06u=3, i"),
+    )
     if let Error(_) = put(mut writer, start) {
         return Error("could not write prioritized requests")
     }

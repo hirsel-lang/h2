@@ -19,8 +19,15 @@ fn peer(role: h2.Role, l: h2.Limits) -> Peer {
     let mut c = result.unwrap(engine.new(role, l, pool))
     let mut out: Bytes = list.new()
     engine.start(mut c, mut out)
-    Peer(c: take c, pool: take pool, scratch: take scratch, out: take out, enc: hpack.encoder(4096),
-        events: list.new(), err: None)
+    Peer(
+        c: take c,
+        pool: take pool,
+        scratch: take scratch,
+        out: take out,
+        enc: hpack.encoder(4096),
+        events: list.new(),
+        err: None,
+    )
 }
 
 fn push(mut p: Peer, b: Bytes) {
@@ -138,8 +145,10 @@ fn draw_send_script(mut s: std.prop.Source) -> SendScript {
     let mut ops: List[SendOp] = list.new()
     for _ in 0u64 .. 1 + std.prop.below(mut s, 24) {
         match std.prop.below(mut s, 8) {
-            0 ..= 2 => list.push(mut ops,
-                Send(std.prop.below(mut s, 2), std.prop.below(mut s, 40000))),
+            0 ..= 2 => list.push(
+                mut ops,
+                Send(std.prop.below(mut s, 2), std.prop.below(mut s, 40000)),
+            ),
             3 ..= 5 => {
                 let incs: Inline[u32, 5] = [1, 5, 100, 30000, 2147483647]
                 // Target 0 is the connection, 1 and 2 the two streams.
@@ -212,8 +221,17 @@ fn send_windows(sc: SendScript) -> Result[(), String] {
         p.enc = take c_enc
         push_frame(mut p, frame.HEADERS, frame.END_STREAM | frame.END_HEADERS, ids[k], block)
         let status = text_fields(b":status: 200\n")
-        if let Error(_) = engine.send_headers(mut p.c, mut p.pool, ids[k], status, false,
-            mut p.scratch, mut p.out) {
+        if let Error(
+            _,
+        ) = engine.send_headers(
+            mut p.c,
+            mut p.pool,
+            ids[k],
+            status,
+            false,
+            mut p.scratch,
+            mut p.out,
+        ) {
             return Error(string.from("response head refused"))
         }
     }
@@ -230,8 +248,17 @@ fn send_windows(sc: SendScript) -> Result[(), String] {
                 if !live[k] {
                     continue
                 }
-                let got = match engine.send_data(mut p.c, mut p.pool, ids[k], payload, 0, n, false,
-                    1 << 30, mut p.out) {
+                let got = match engine.send_data(
+                    mut p.c,
+                    mut p.pool,
+                    ids[k],
+                    payload,
+                    0,
+                    n,
+                    false,
+                    1 << 30,
+                    mut p.out,
+                ) {
                     Ok(x) => x,
                     Error(_) => return Error(string.from("send_data refused on a live stream")),
                 }
@@ -463,8 +490,8 @@ pub fn engine_cancel_race_is_ignored() -> Result[(), String] {
     let mut l = h2.limits()
     l.tuning.connection_window = 65535
     let mut p = client(l)
-    let s1 = result.unwrap(
-        engine.open(mut p.c, mut p.pool, request(), true, mut p.scratch, mut p.out))
+    let s1 = result
+        .unwrap(engine.open(mut p.c, mut p.pool, request(), true, mut p.scratch, mut p.out))
     result.unwrap(engine.reset(mut p.c, mut p.pool, s1, Cancel, mut p.out))
     list.clear(mut p.events)
     let from = list.len(p.out)
@@ -489,14 +516,16 @@ pub fn engine_cancel_race_is_ignored() -> Result[(), String] {
     }
     // HPACK in sync: the next response reuses the late head's dynamic entries.
     list.clear(mut p.events)
-    let s3 = result.unwrap(
-        engine.open(mut p.c, mut p.pool, request(), true, mut p.scratch, mut p.out))
+    let s3 = result
+        .unwrap(engine.open(mut p.c, mut p.pool, request(), true, mut p.scratch, mut p.out))
     remote_headers(mut p, s3, string.from(":status: 200\nx-race: late\n"), true)
     if list.len(p.events) != 1 || p.events[0] != Head(stream: s3, end_stream: true) {
         return fail(string.from("race"), string.from("next response is not its Head"))
     }
-    if !same_fields(engine.scratch_fields(p.scratch), text_fields(
-        b":status: 200\nx-race: late\n")) {
+    if !same_fields(
+        engine.scratch_fields(p.scratch),
+        text_fields(b":status: 200\nx-race: late\n"),
+    ) {
         return fail(string.from("race"), string.from("HPACK out of sync after the race"))
     }
     // The same frames on a stream the peer ended are strict errors (§3.5).
@@ -600,11 +629,13 @@ pub fn engine_ping_backlog_is_calm() -> Result[(), String] {
         return fail(string.from("ping"), string.from("not calm at reaction_max PINGs"))
     }
     let go = before + l.tuning.reaction_max * 17
-    if list.len(p.out) != go + 17 + list.len(b"reaction_backlog") || frame.read_header(p.out,
-        go).kind != frame.GOAWAY || list.slice(p.out, go + 17, list.len(p.out)) != list.slice(
-        b"reaction_backlog", 0, 16) {
-        return fail(string.from("ping"),
-            string.from("the bounded GOAWAY did not explain the backlog"))
+    if list.len(p.out) != go + 17 + list.len(b"reaction_backlog")
+        || frame.read_header(p.out, go).kind != frame.GOAWAY
+        || list.slice(p.out, go + 17, list.len(p.out)) != list.slice(b"reaction_backlog", 0, 16) {
+        return fail(
+            string.from("ping"),
+            string.from("the bounded GOAWAY did not explain the backlog"),
+        )
     }
     Ok(())
 }
@@ -704,10 +735,26 @@ pub fn engine_reservation_is_exact() -> Result[(), String] {
                 match engine.receive(mut c, mut pool, input, mut at, mut worker_scratch, mut out) {
                     Ok(NeedMore) => break,
                     Ok(Head(stream: s, end_stream: true)) => {
-                        let _ = engine.send_headers(mut c, mut pool, s, status, false,
-                            mut worker_scratch, mut out)
-                        let _ = engine.send_data(mut c, mut pool, s, input, 0, 18, true, 1 << 20,
-                            mut out)
+                        let _ = engine.send_headers(
+                            mut c,
+                            mut pool,
+                            s,
+                            status,
+                            false,
+                            mut worker_scratch,
+                            mut out,
+                        )
+                        let _ = engine.send_data(
+                            mut c,
+                            mut pool,
+                            s,
+                            input,
+                            0,
+                            18,
+                            true,
+                            1 << 20,
+                            mut out,
+                        )
                         let _ = engine.release_stream(mut c, mut pool, s)
                     },
                     Ok(Data(stream: s, lo, hi, ..)) => {
@@ -723,8 +770,10 @@ pub fn engine_reservation_is_exact() -> Result[(), String] {
             true
         }
         if let Ok(true) = ran {} else {
-            return fail(string.from("funding"),
-                string.from("the corpus exceeded active_reservation"))
+            return fail(
+                string.from("funding"),
+                string.from("the corpus exceeded active_reservation"),
+            )
         }
     }
     Ok(())
@@ -732,8 +781,13 @@ pub fn engine_reservation_is_exact() -> Result[(), String] {
 
 // ---------------------------------------------------------------------------------------
 // A14: send-side validation refuses before any byte and before the encoder moves.
-fn refuses(label: String, server_side: bool, text: String, end_stream: bool, want: engine.Fault) ->
-    Result[(), String] {
+fn refuses(
+    label: String,
+    server_side: bool,
+    text: String,
+    end_stream: bool,
+    want: engine.Fault,
+) -> Result[(), String] {
     let f = text_fields(string.as_bytes(text))
     let mut p = if server_side {
         server(h2.limits(), 65535)
@@ -765,8 +819,8 @@ fn refuses(label: String, server_side: bool, text: String, end_stream: bool, wan
         text_fields(string.as_bytes(with(common("GET"), "x-after: refusal\n")))
     }
     if server_side {
-        result.unwrap(
-            engine.send_headers(mut p.c, mut p.pool, 1, ok, true, mut p.scratch, mut p.out))
+        result
+            .unwrap(engine.send_headers(mut p.c, mut p.pool, 1, ok, true, mut p.scratch, mut p.out))
     } else {
         let _ = result.unwrap(engine.open(mut p.c, mut p.pool, ok, true, mut p.scratch, mut p.out))
     }
@@ -791,28 +845,68 @@ pub fn engine_send_validation_refuses_every_fault() -> Result[(), String] {
     refuses("uppercase", true, string.from(":status: 200\nX-A: b\n"), true, UppercaseName)?
     refuses("bad name", true, string.from(":status: 200\nx a: b\n"), true, BadName)?
     refuses("bad value", true, string.from(":status: 200\nx-a: b\r\n"), true, BadValue)?
-    refuses("pseudo after regular", true, string.from("x-a: b\n:status: 200\n"), true,
-        PseudoAfterRegular)?
+    refuses(
+        "pseudo after regular",
+        true,
+        string.from("x-a: b\n:status: 200\n"),
+        true,
+        PseudoAfterRegular,
+    )?
     refuses("unknown pseudo", true, string.from(":status: 200\n:x: y\n"), true, UnknownPseudo)?
     refuses("duplicate", true, string.from(":status: 200\n:status: 200\n"), true, DuplicatePseudo)?
     refuses("missing", true, string.from("x-a: b\n"), true, MissingPseudo)?
-    refuses("wrong direction", true, string.from(":status: 200\n:path: /\n"), true,
-        WrongDirectionPseudo)?
-    refuses("connection", true, string.from(":status: 200\nconnection: close\n"), true,
-        ConnectionSpecific)?
+    refuses(
+        "wrong direction",
+        true,
+        string.from(":status: 200\n:path: /\n"),
+        true,
+        WrongDirectionPseudo,
+    )?
+    refuses(
+        "connection",
+        true,
+        string.from(":status: 200\nconnection: close\n"),
+        true,
+        ConnectionSpecific,
+    )?
     refuses("te", true, string.from(":status: 200\nte: gzip\n"), true, TeNotTrailers)?
     refuses("bad status", true, string.from(":status: 20\n"), true, BadStatus)?
     refuses("1xx with end", true, string.from(":status: 103\n"), true, BadStatus)?
-    refuses("bad content-length", true, string.from(":status: 200\ncontent-length: x\n"), true,
-        BadContentLength)?
-    refuses("content-length without body", true, string.from(":status: 200\ncontent-length: 5\n"),
-        true, ContentLengthMismatch)?
-    refuses("empty path", false, string.from(":method: GET\n:scheme: http\n:path: \n"), true,
-        EmptyPath)?
-    refuses("request with status", false, with(get_head, ":status: 200\n"), true,
-        WrongDirectionPseudo)?
-    refuses("request missing method", false, string.from(":scheme: http\n:path: /\n"), true,
-        MissingPseudo)?
+    refuses(
+        "bad content-length",
+        true,
+        string.from(":status: 200\ncontent-length: x\n"),
+        true,
+        BadContentLength,
+    )?
+    refuses(
+        "content-length without body",
+        true,
+        string.from(":status: 200\ncontent-length: 5\n"),
+        true,
+        ContentLengthMismatch,
+    )?
+    refuses(
+        "empty path",
+        false,
+        string.from(":method: GET\n:scheme: http\n:path: \n"),
+        true,
+        EmptyPath,
+    )?
+    refuses(
+        "request with status",
+        false,
+        with(get_head, ":status: 200\n"),
+        true,
+        WrongDirectionPseudo,
+    )?
+    refuses(
+        "request missing method",
+        false,
+        string.from(":scheme: http\n:path: /\n"),
+        true,
+        MissingPseudo,
+    )?
     Ok(())
 }
 
@@ -828,8 +922,9 @@ pub fn engine_no_content_response_keeps_its_content_length() -> Result[(), Strin
     let mut p = server(h2.limits(), 65535)
     remote_headers(mut p, 1, common("HEAD"), true)
     let before = list.len(p.out)
-    if let Error(_) = engine.send_headers(mut p.c, mut p.pool, 1, declared, true, mut p.scratch,
-        mut p.out) {
+    if let Error(
+        _,
+    ) = engine.send_headers(mut p.c, mut p.pool, 1, declared, true, mut p.scratch, mut p.out) {
         return fail(label, string.from("HEAD response with content-length refused"))
     }
     let h = frame.read_header(p.out, before)
@@ -838,10 +933,18 @@ pub fn engine_no_content_response_keeps_its_content_length() -> Result[(), Strin
     }
     // Server, HEAD, head open: no DATA byte may follow; an empty END_STREAM may.
     remote_headers(mut p, 3, common("HEAD"), true)
-    result.unwrap(
-        engine.send_headers(mut p.c, mut p.pool, 3, declared, false, mut p.scratch, mut p.out))
-    if engine.send_data(mut p.c, mut p.pool, 3, b"x", 0, 1, false, 65536, mut p.out) != Error(
-        Message(ContentLengthMismatch)) {
+    result
+        .unwrap(engine.send_headers(
+        mut p.c,
+        mut p.pool,
+        3,
+        declared,
+        false,
+        mut p.scratch,
+        mut p.out,
+    ))
+    if engine.send_data(mut p.c, mut p.pool, 3, b"x", 0, 1, false, 65536, mut p.out)
+        != Error(Message(ContentLengthMismatch)) {
         return fail(label, string.from("DATA bytes accepted on a HEAD response"))
     }
     if engine.send_data(mut p.c, mut p.pool, 3, b"", 0, 0, true, 65536, mut p.out) != Ok(0) {
@@ -849,14 +952,30 @@ pub fn engine_no_content_response_keeps_its_content_length() -> Result[(), Strin
     }
     // Server, 304 to GET.
     remote_headers(mut p, 5, common("GET"), true)
-    if let Error(_) = engine.send_headers(mut p.c, mut p.pool, 5,
-        text_fields(b":status: 304\ncontent-length: 5\n"), true, mut p.scratch, mut p.out) {
+    if let Error(
+        _,
+    ) = engine.send_headers(
+        mut p.c,
+        mut p.pool,
+        5,
+        text_fields(b":status: 304\ncontent-length: 5\n"),
+        true,
+        mut p.scratch,
+        mut p.out,
+    ) {
         return fail(label, string.from("304 with content-length refused"))
     }
     // Client, HEAD: the response head and an empty END_STREAM DATA end the stream cleanly.
     let mut q = client(h2.limits())
-    let id = result.unwrap(engine.open(mut q.c, mut q.pool,
-        text_fields(string.as_bytes(common("HEAD"))), true, mut q.scratch, mut q.out))
+    let id = result
+        .unwrap(engine.open(
+        mut q.c,
+        mut q.pool,
+        text_fields(string.as_bytes(common("HEAD"))),
+        true,
+        mut q.scratch,
+        mut q.out,
+    ))
     remote_headers(mut q, id, string.from(":status: 200\ncontent-length: 5\n"), false)
     remote_data(mut q, id, b"", true)
     for ev in q.events {
@@ -877,8 +996,18 @@ pub fn engine_goaway_reports_unprocessed_streams() -> Result[(), String] {
     let mut p = client(h2.limits())
     let mut ids: List[u32] = list.new()
     for _ in 0u64 .. 4 {
-        list.push(mut ids, result.unwrap(
-            engine.open(mut p.c, mut p.pool, request(), false, mut p.scratch, mut p.out)))
+        list.push(
+            mut ids,
+            result
+                .unwrap(engine.open(
+                mut p.c,
+                mut p.pool,
+                request(),
+                false,
+                mut p.scratch,
+                mut p.out,
+            )),
+        )
     }
     list.clear(mut p.events)
     // GOAWAY(last 3): streams 5 and 7 were not processed; 1 and 3 live on.
@@ -997,8 +1126,11 @@ fn check_a4_script(sc: A4Script) -> Result[(), String] {
                 if at_cap {
                     let mut refused = false
                     for k in ev_from .. list.len(p.events) {
-                        if let StreamError(stream, code: RefusedStream,
-                            why: Refused) = p.events[k] {
+                        if let StreamError(
+                            stream,
+                            code: RefusedStream,
+                            why: Refused,
+                        ) = p.events[k] {
                             if stream == id {
                                 refused = true
                             }
@@ -1006,13 +1138,15 @@ fn check_a4_script(sc: A4Script) -> Result[(), String] {
                         if let Head(stream, ..) = p.events[k] {
                             if stream == id {
                                 return Error(string.from(
-                                    "A4 breached: Head accepted while live handler work at cap"))
+                                    "A4 breached: Head accepted while live handler work at cap",
+                                ))
                             }
                         }
                     }
                     if !refused {
-                        return Error(
-                            string.from("stream past work cap not refused with REFUSED_STREAM"))
+                        return Error(string.from(
+                            "stream past work cap not refused with REFUSED_STREAM",
+                        ))
                     }
                 } else {
                     let mut accepted = false
@@ -1051,8 +1185,15 @@ fn check_a4_script(sc: A4Script) -> Result[(), String] {
                 let idx = pick % list.len(oracle_work)
                 let id = list.swap_remove(mut oracle_work, idx)
                 if engine.state(p.c, p.pool, id) != Closed {
-                    let _ = engine.send_headers(mut p.c, mut p.pool, id,
-                        text_fields(b":status: 200\n"), true, mut p.scratch, mut p.out)
+                    let _ = engine.send_headers(
+                        mut p.c,
+                        mut p.pool,
+                        id,
+                        text_fields(b":status: 200\n"),
+                        true,
+                        mut p.scratch,
+                        mut p.out,
+                    )
                 }
                 if !engine.release_stream(mut p.c, mut p.pool, id) {
                     return Error(string.from("release_stream returned false for live work"))
@@ -1129,8 +1270,12 @@ pub fn engine_anti_dos_reset_malformed_and_data_frame_budgets() -> Result[(), St
     let mut mid: u32 = 1
     for k in 1u64 .. 34 {
         // Malformed request head (uppercase field name).
-        remote_headers(mut m, mid, string.from(":method: GET\n:scheme: http\n:path: /\nBad: 1\n"),
-            true)
+        remote_headers(
+            mut m,
+            mid,
+            string.from(":method: GET\n:scheme: http\n:path: /\nBad: 1\n"),
+            true,
+        )
         mid += 2
         // Interleave a valid stream and a tick: must NOT reset malformed_streams.
         if k <= 32 {
@@ -1148,8 +1293,9 @@ pub fn engine_anti_dos_reset_malformed_and_data_frame_budgets() -> Result[(), St
         return fail(string.from("malformed_streams"), string.from("33rd malformed stream not calm"))
     }
     // 4. DataFrameBudget: Auto has 25,600 B floor; Fixed(25600) stops 101st 1-byte DATA frame.
-    if h2.resolve_data_frame_budget(Auto, 65535) != 32767 || h2.resolve_data_frame_budget(Auto,
-        4096) != 25600 || h2.resolve_data_frame_budget(Fixed(25600), 1048576) != 25600 {
+    if h2.resolve_data_frame_budget(Auto, 65535) != 32767
+        || h2.resolve_data_frame_budget(Auto, 4096) != 25600
+        || h2.resolve_data_frame_budget(Fixed(25600), 1048576) != 25600 {
         return fail(string.from("data_frame_budget"), string.from("Auto floor or Fixed mismatch"))
     }
     let mut l3 = h2.limits()
@@ -1163,8 +1309,10 @@ pub fn engine_anti_dos_reset_malformed_and_data_frame_budgets() -> Result[(), St
         let _ = engine.write_credit(mut d.c, mut d.pool, 1 << 20, mut d.out)
         engine.drained(mut d.c)
         if k <= 100 && d.err != None {
-            return fail(string.from("data_frame_budget"),
-                string.from("failed before 101st tiny DATA"))
+            return fail(
+                string.from("data_frame_budget"),
+                string.from("failed before 101st tiny DATA"),
+            )
         }
     }
     if !calm(d) {
@@ -1204,8 +1352,8 @@ pub fn absprio_rfc9218_parsing_and_scheduling_order() -> Result[(), String] {
     if absprio.parse(b"u=7, i") != absprio.Priority(urgency: 7, incremental: true) {
         return fail(string.from("absprio"), string.from("u=7, i"))
     }
-    if absprio.parse(b"i=?1, u=2;foo=bar, extra=\"a, b\", list=(1 2)") != absprio.Priority(
-        urgency: 2, incremental: true) {
+    if absprio.parse(b"i=?1, u=2;foo=bar, extra=\"a, b\", list=(1 2)")
+        != absprio.Priority(urgency: 2, incremental: true) {
         return fail(string.from("absprio"), string.from("complex valid dictionary"))
     }
     if absprio.parse(b"u=1, u=5, i, i=?0") != absprio.Priority(urgency: 5, incremental: false) {
@@ -1240,8 +1388,8 @@ pub fn absprio_rfc9218_parsing_and_scheduling_order() -> Result[(), String] {
     // Stream 11: caller override to u=1, i=false (higher ID than stream 5 at urgency 1).
     remote_headers(mut p, 11, common("GET"), true)
     engine.set_priority(mut p.c, mut p.pool, 11, absprio.priority(1, false))
-    if engine.stream_priority(p.c, p.pool, 5) != absprio.priority(1, false) ||
-        engine.stream_priority(p.c, p.pool, 9) != absprio.priority(0, false) {
+    if engine.stream_priority(p.c, p.pool, 5) != absprio.priority(1, false)
+        || engine.stream_priority(p.c, p.pool, 9) != absprio.priority(0, false) {
         return fail(string.from("absprio"), string.from("PRIORITY_UPDATE before/after HEADERS"))
     }
     // Schedule all six streams. Each stream has 2 chunks to send.
@@ -1270,8 +1418,10 @@ pub fn absprio_rfc9218_parsing_and_scheduling_order() -> Result[(), String] {
     }
     for i in 0u64 .. 12 {
         if order[i] != want[i] {
-            return fail(string.from("absprio"),
-                string.from("DATA schedule order violated RFC 9218 §7"))
+            return fail(
+                string.from("absprio"),
+                string.from("DATA schedule order violated RFC 9218 §7"),
+            )
         }
     }
     Ok(())
@@ -1294,16 +1444,21 @@ pub fn engine_two_phase_goaway_completes_accepted_and_rejects_above() -> Result[
     let last1 = raw_last1 & 0x7fffffff
     let code1: u32 = list.word_be(p.out, from1 + 13)
     let h2f = frame.read_header(p.out, from1 + 17)
-    if h1.kind != frame.GOAWAY || last1 != 2147483647 || code1 != 0 || h2f.kind != frame.PING ||
-        h2f.flags != 0 {
+    if h1.kind != frame.GOAWAY
+        || last1 != 2147483647
+        || code1 != 0
+        || h2f.kind != frame.PING
+        || h2f.flags != 0 {
         return fail(string.from("goaway2"), string.from("phase 1 did not send GOAWAY(2^31-1)+PING"))
     }
     // In-flight stream 3 arrives before PING ACK: MUST still be accepted (RFC 9113 §6.8).
     let ev_before = list.len(p.events)
     remote_headers(mut p, 3, common("GET"), true)
     if p.events[ev_before] != Head(stream: 3, end_stream: true) {
-        return fail(string.from("goaway2"),
-            string.from("in-flight stream 3 refused during phase 1"))
+        return fail(
+            string.from("goaway2"),
+            string.from("in-flight stream 3 refused during phase 1"),
+        )
     }
     // Client ACKs the PING -> engine automatically emits Phase 2 GOAWAY(3, NO_ERROR).
     let from2 = list.len(p.out)
@@ -1328,18 +1483,20 @@ pub fn engine_two_phase_goaway_completes_accepted_and_rejects_above() -> Result[
     }
     // Accepted streams 1 and 3 complete cleanly; quiescent only after work is released.
     let ok200 = text_fields(b":status: 200\n")
-    result.unwrap(
-        engine.send_headers(mut p.c, mut p.pool, 1, ok200, true, mut p.scratch, mut p.out))
-    result.unwrap(
-        engine.send_headers(mut p.c, mut p.pool, 3, ok200, true, mut p.scratch, mut p.out))
+    result
+        .unwrap(engine.send_headers(mut p.c, mut p.pool, 1, ok200, true, mut p.scratch, mut p.out))
+    result
+        .unwrap(engine.send_headers(mut p.c, mut p.pool, 3, ok200, true, mut p.scratch, mut p.out))
     if engine.quiescent(p.c) {
         return fail(string.from("goaway2"), string.from("quiescent before handler work released"))
     }
     let _ = engine.release_stream(mut p.c, mut p.pool, 1)
     let _ = engine.release_stream(mut p.c, mut p.pool, 3)
     if !engine.quiescent(p.c) {
-        return fail(string.from("goaway2"),
-            string.from("not quiescent after all streams completed"))
+        return fail(
+            string.from("goaway2"),
+            string.from("not quiescent after all streams completed"),
+        )
     }
     // Timeout fallback path: finish_goaway without PING ACK also emits GOAWAY(last_stream_id).
     let mut q = server(h2.limits(), 65535)
@@ -1351,8 +1508,10 @@ pub fn engine_two_phase_goaway_completes_accepted_and_rejects_above() -> Result[
     let raw_qlast: u32 = list.word_be(q.out, qfrom + 9)
     let qlast = raw_qlast & 0x7fffffff
     if qh.kind != frame.GOAWAY || qlast != 1 || engine.draining(q.c) {
-        return fail(string.from("goaway2"),
-            string.from("timeout finish_goaway did not emit GOAWAY(1)"))
+        return fail(
+            string.from("goaway2"),
+            string.from("timeout finish_goaway did not emit GOAWAY(1)"),
+        )
     }
     Ok(())
 }
@@ -1368,9 +1527,11 @@ fn check_idle_cap(label: String, l: h2.Limits) -> Result[(), String] {
     // Connection constructs inside exact engine.reservation(l).
     let mut pool = result.unwrap(engine.connection_pool(l))
     let mut worker_scratch = result.unwrap(engine.scratch(l))
-    let mut c = result.unwrap(bound bytes res {
-        result.unwrap(engine.new(Server, l, pool))
-    })
+    let mut c = result.unwrap(
+        bound bytes res {
+            result.unwrap(engine.new(Server, l, pool))
+        },
+    )
     let mut out: Bytes = list.new()
     engine.start(mut c, mut out)
     if engine.retained_bytes(c) > cap {
@@ -1383,18 +1544,28 @@ fn check_idle_cap(label: String, l: h2.Limits) -> Result[(), String] {
     frame.write_settings(list.new(), mut wire)
     frame.write_settings_ack(mut wire)
     let mut req_block: Bytes = list.new()
-    hpack.encode(mut enc,
-        text_fields(string.as_bytes(with(common("GET"), "x-custom-idle: populate-dynamic-table\n"))),
-        mut req_block)
+    hpack.encode(
+        mut enc,
+        text_fields(string
+            .as_bytes(with(common("GET"), "x-custom-idle: populate-dynamic-table\n"))),
+        mut req_block,
+    )
     frame.write_block(1, req_block, 16384, true, mut wire)
     let mut at: u64 = 0
     loop {
         match engine.receive(mut c, mut pool, wire, mut at, mut worker_scratch, mut out) {
             Ok(NeedMore) => break,
             Ok(Head(stream: 1, end_stream: true)) => {
-                result.unwrap(engine.send_headers(mut c, mut pool, 1,
-                    text_fields(b":status: 200\nx-resp: dynamic-entry\n"), true, mut worker_scratch,
-                    mut out))
+                result
+                    .unwrap(engine.send_headers(
+                    mut c,
+                    mut pool,
+                    1,
+                    text_fields(b":status: 200\nx-resp: dynamic-entry\n"),
+                    true,
+                    mut worker_scratch,
+                    mut out,
+                ))
                 let _ = engine.release_stream(mut c, mut pool, 1)
             },
             Ok(_) => {},
@@ -1437,18 +1608,38 @@ pub fn engine_settings_ack_reclaims_hpack_history() -> Result[(), String] {
     push(mut p, preface)
     // RFC 7541 Appendix A indices: GET (2), http (6), / (4). A literal
     // with an indexed :authority name seeds dynamic index 62.
-    push_frame(mut p, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 1,
-        b"\x82\x86\x84\x41\x06a.test")
+    push_frame(
+        mut p,
+        frame.HEADERS,
+        frame.END_HEADERS | frame.END_STREAM,
+        1,
+        b"\x82\x86\x84\x41\x06a.test",
+    )
     push_frame(mut p, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 3, b"\x82\x86\x84\xbe")
     if p.events[list.len(p.events) - 1] != Head(stream: 3, end_stream: true) {
         return Error(string.from("pre-ACK dynamic index was refused"))
     }
-    push_frame(mut p, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 5,
-        b"\x82\x86\x84\x41\x06b.test")
-    push_frame(mut p, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 7,
-        b"\x82\x86\x84\x41\x06c.test")
-    push_frame(mut p, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 9,
-        b"\x82\x86\x84\x41\x06d.test")
+    push_frame(
+        mut p,
+        frame.HEADERS,
+        frame.END_HEADERS | frame.END_STREAM,
+        5,
+        b"\x82\x86\x84\x41\x06b.test",
+    )
+    push_frame(
+        mut p,
+        frame.HEADERS,
+        frame.END_HEADERS | frame.END_STREAM,
+        7,
+        b"\x82\x86\x84\x41\x06c.test",
+    )
+    push_frame(
+        mut p,
+        frame.HEADERS,
+        frame.END_HEADERS | frame.END_STREAM,
+        9,
+        b"\x82\x86\x84\x41\x06d.test",
+    )
     if p.events[list.len(p.events) - 1] != Head(stream: 9, end_stream: true) {
         return Error(string.from("pre-ACK insertion was refused"))
     }
@@ -1461,25 +1652,30 @@ pub fn engine_settings_ack_reclaims_hpack_history() -> Result[(), String] {
     // ACK alone evicts the two oldest of four 48-byte entries. The first
     // HEADERS after ACK references the newest without a size update.
     push_frame(mut p, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 11, b"\x82\x86\x84\xbe")
-    if p.events[list.len(p.events) - 1] != Head(stream: 11, end_stream: true) || hpack.value(
-        engine.scratch_fields(p.scratch), 3) != b"d.test" {
+    if p.events[list.len(p.events) - 1] != Head(stream: 11, end_stream: true)
+        || hpack.value(engine.scratch_fields(p.scratch), 3) != b"d.test" {
         return Error(string.from("ACK lost the newest legal dynamic entry"))
     }
     push_frame(mut p, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 13, b"\x82\x86\x84\xbf")
-    if p.events[list.len(p.events) - 1] != Head(stream: 13, end_stream: true) || hpack.value(
-        engine.scratch_fields(p.scratch), 3) != b"c.test" {
+    if p.events[list.len(p.events) - 1] != Head(stream: 13, end_stream: true)
+        || hpack.value(engine.scratch_fields(p.scratch), 3) != b"c.test" {
         return Error(string.from("reclaimed table lost the preceding legal dynamic entry"))
     }
     // An incremental literal works without a size update and evicts c.test under the 128-byte cap.
-    push_frame(mut p, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 15,
-        b"\x82\x86\x84\x41\x06e.test")
-    if p.events[list.len(p.events) - 1] != Head(stream: 15, end_stream: true) || hpack.value(
-        engine.scratch_fields(p.scratch), 3) != b"e.test" {
+    push_frame(
+        mut p,
+        frame.HEADERS,
+        frame.END_HEADERS | frame.END_STREAM,
+        15,
+        b"\x82\x86\x84\x41\x06e.test",
+    )
+    if p.events[list.len(p.events) - 1] != Head(stream: 15, end_stream: true)
+        || hpack.value(engine.scratch_fields(p.scratch), 3) != b"e.test" {
         return Error(string.from("ACK refused an incremental literal without a size update"))
     }
     push_frame(mut p, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 17, b"\x82\x86\x84\xbe")
-    if p.events[list.len(p.events) - 1] != Head(stream: 17, end_stream: true) || hpack.value(
-        engine.scratch_fields(p.scratch), 3) != b"e.test" {
+    if p.events[list.len(p.events) - 1] != Head(stream: 17, end_stream: true)
+        || hpack.value(engine.scratch_fields(p.scratch), 3) != b"e.test" {
         return Error(string.from("post-ACK insertion did not become the newest entry"))
     }
     push_frame(mut p, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 19, b"\x82\x86\x84\xc0")
@@ -1488,14 +1684,24 @@ pub fn engine_settings_ack_reclaims_hpack_history() -> Result[(), String] {
     }
     let mut oversized = server(l, 65535)
     // 31 + 98 = 129, one byte over the acknowledged bound.
-    push_frame(mut oversized, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 1,
-        b"\x3f\x62\x82\x86\x84")
+    push_frame(
+        mut oversized,
+        frame.HEADERS,
+        frame.END_HEADERS | frame.END_STREAM,
+        1,
+        b"\x3f\x62\x82\x86\x84",
+    )
     if oversized.err != Some(engine.ConnError(code: Compression, why: Hpack(SizeUpdateTooLarge))) {
         return Error(string.from("ACK permitted an update above the advertised cap"))
     }
     let mut misplaced = server(l, 65535)
-    push_frame(mut misplaced, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 1,
-        b"\x82\x3f\x61\x86\x84")
+    push_frame(
+        mut misplaced,
+        frame.HEADERS,
+        frame.END_HEADERS | frame.END_STREAM,
+        1,
+        b"\x82\x3f\x61\x86\x84",
+    )
     if misplaced.err != Some(engine.ConnError(code: Compression, why: Hpack(SizeUpdateMisplaced))) {
         return Error(string.from("ACK permitted a size update after a field"))
     }
@@ -1504,13 +1710,22 @@ pub fn engine_settings_ack_reclaims_hpack_history() -> Result[(), String] {
 
 fn pool_head(stream: u32) -> Bytes {
     let mut wire: Bytes = list.new()
-    raw(mut wire, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, stream,
-        b"\x82\x86\x84\x01\x06a.test")
+    raw(
+        mut wire,
+        frame.HEADERS,
+        frame.END_HEADERS | frame.END_STREAM,
+        stream,
+        b"\x82\x86\x84\x01\x06a.test",
+    )
     take wire
 }
 
-fn pool_server(l: h2.Limits, mut pool: engine.StreamPool, mut scratch: engine.Scratch,
-    mut out: Bytes) -> engine.Connection {
+fn pool_server(
+    l: h2.Limits,
+    mut pool: engine.StreamPool,
+    mut scratch: engine.Scratch,
+    mut out: Bytes,
+) -> engine.Connection {
     let mut c = result.unwrap(engine.new(Server, l, pool))
     engine.start(mut c, mut out)
     let mut wire: Bytes = clone(string.as_bytes(frame.PREFACE))
@@ -1522,8 +1737,13 @@ fn pool_server(l: h2.Limits, mut pool: engine.StreamPool, mut scratch: engine.Sc
     take c
 }
 
-fn pool_receive(mut c: engine.Connection, mut pool: engine.StreamPool, mut scratch: engine.Scratch,
-    mut out: Bytes, wire: Bytes) -> Result[engine.Event, engine.ConnError] {
+fn pool_receive(
+    mut c: engine.Connection,
+    mut pool: engine.StreamPool,
+    mut scratch: engine.Scratch,
+    mut out: Bytes,
+    wire: Bytes,
+) -> Result[engine.Event, engine.ConnError] {
     let mut at: u64 = 0
     engine.receive(mut c, mut pool, wire, mut at, mut scratch, mut out)
 }
@@ -1547,11 +1767,15 @@ pub fn engine_worker_pool_reuses_slots_without_hot_allocations() -> Result[(), S
     let ran = bound bytes 0 {
         for k in 0u64 .. 16 {
             let id: u32 = int.narrow(k * 2 + 1)
-            assert(pool_receive(mut a, mut pool, mut scratch, mut out, heads[k]) == Ok(
-                Head(stream: id, end_stream: true)))
+            assert(
+                pool_receive(mut a, mut pool, mut scratch, mut out, heads[k])
+                    == Ok(Head(stream: id, end_stream: true)),
+            )
             assert(hpack.value(engine.scratch_fields(scratch), 3) == string.as_bytes("a.test"))
-            assert(pool_receive(mut b, mut pool, mut scratch, mut out, heads[k]) == Ok(
-                Head(stream: id, end_stream: true)))
+            assert(
+                pool_receive(mut b, mut pool, mut scratch, mut out, heads[k])
+                    == Ok(Head(stream: id, end_stream: true)),
+            )
             engine.set_priority(mut a, mut pool, id, absprio.priority(3, true))
             engine.set_priority(mut b, mut pool, id, absprio.priority(3, true))
             engine.schedule_stream(mut a, mut pool, id)
@@ -1563,32 +1787,58 @@ pub fn engine_worker_pool_reuses_slots_without_hot_allocations() -> Result[(), S
             assert(engine.next_scheduled(mut a, mut pool) == Some(expected))
         }
         assert(engine.next_scheduled(mut b, mut pool) == Some(1))
-        assert(pool_receive(mut b, mut pool, mut scratch, mut out, heads[16]) == Ok(
-            StreamError(stream: 33, code: RefusedStream, why: Refused)))
+        assert(
+            pool_receive(mut b, mut pool, mut scratch, mut out, heads[16])
+                == Ok(StreamError(stream: 33, code: RefusedStream, why: Refused)),
+        )
         result.unwrap(engine.reset(mut a, mut pool, 1, Cancel, mut out))
-        assert(pool_receive(mut b, mut pool, mut scratch, mut out, heads[17]) == Ok(
-            StreamError(stream: 35, code: RefusedStream, why: Refused)))
+        assert(
+            pool_receive(mut b, mut pool, mut scratch, mut out, heads[17])
+                == Ok(StreamError(stream: 35, code: RefusedStream, why: Refused)),
+        )
         assert(engine.release_stream(mut a, mut pool, 1))
         assert(!engine.release_stream(mut a, mut pool, 1))
-        assert(pool_receive(mut b, mut pool, mut scratch, mut out, heads[18]) == Ok(
-            Head(stream: 37, end_stream: true)))
+        assert(
+            pool_receive(mut b, mut pool, mut scratch, mut out, heads[18])
+                == Ok(Head(stream: 37, end_stream: true)),
+        )
         assert(engine.stream_priority(b, pool, 37) == absprio.default())
         // Retire everything except b's reused slot. A stale scheduler link would dispatch
         // a departed stream using the successor's index.
         engine.discard_streams(mut a, mut pool)
         for k in 0u32 .. 16 {
             let id = k * 2 + 1
-            result.unwrap(
-                engine.send_headers(mut b, mut pool, id, status, true, mut scratch, mut out))
+            result
+                .unwrap(engine.send_headers(
+                mut b,
+                mut pool,
+                id,
+                status,
+                true,
+                mut scratch,
+                mut out,
+            ))
             assert(engine.release_stream(mut b, mut pool, id))
         }
         assert(engine.next_scheduled(mut b, mut pool) == None)
         engine.schedule_stream(mut b, mut pool, 37)
         assert(engine.next_scheduled(mut b, mut pool) == Some(37))
         result.unwrap(engine.send_headers(mut b, mut pool, 37, status, false, mut scratch, mut out))
-        assert(result.unwrap(
-            engine.send_data(mut b, mut pool, 37, string.as_bytes("hot"), 0, 3, true, 12,
-            mut out)) == 3)
+        assert(
+            result
+                .unwrap(engine.send_data(
+                mut b,
+                mut pool,
+                37,
+                string.as_bytes("hot"),
+                0,
+                3,
+                true,
+                12,
+                mut out,
+            ))
+                == 3,
+        )
         assert(engine.release_stream(mut b, mut pool, 37))
         true
     }
@@ -1597,8 +1847,10 @@ pub fn engine_worker_pool_reuses_slots_without_hot_allocations() -> Result[(), S
     }
     let at = list.len(out) - 12
     let h = frame.read_header(out, at)
-    if h.kind != frame.DATA || h.stream != 37 || h.flags & frame.END_STREAM == 0 || list.slice(out,
-        at + frame.HEADER_LEN, list.len(out)) != b"hot" {
+    if h.kind != frame.DATA
+        || h.stream != 37
+        || h.flags & frame.END_STREAM == 0
+        || list.slice(out, at + frame.HEADER_LEN, list.len(out)) != b"hot" {
         return Error(string.from("the reused stream changed the final DATA frame"))
     }
     Ok(())
@@ -1621,12 +1873,14 @@ pub fn engine_credit_release_is_independent_of_response_output() -> Result[(), S
     if list.len(p.out) != before || engine.send_room(p.c, p.pool, 1) != 0 {
         return Error(string.from("credit release wrote or changed outbound DATA credit"))
     }
-    if !engine.write_credit(mut p.c, mut p.pool, 12, mut p.out) || list.len(p.out) != before ||
-        engine.write_credit(mut p.c, mut p.pool, 13, mut p.out) {
+    if !engine.write_credit(mut p.c, mut p.pool, 12, mut p.out)
+        || list.len(p.out) != before
+        || engine.write_credit(mut p.c, mut p.pool, 13, mut p.out) {
         return Error(string.from("blocked credit was lost or exceeded the control budget"))
     }
-    if credited(p.out, before, 1) != 16384 || credited(p.out, before, 3) != 0 || credited(p.out,
-        before, 0) != 0 {
+    if credited(p.out, before, 1) != 16384
+        || credited(p.out, before, 3) != 0
+        || credited(p.out, before, 0) != 0 {
         return Error(string.from("control turn credited the other stream or unreleased bytes"))
     }
     let mut reset: Bytes = list.new()
@@ -1634,15 +1888,24 @@ pub fn engine_credit_release_is_independent_of_response_output() -> Result[(), S
     push(mut p, reset)
     engine.consumed(mut p.c, mut p.pool, 3, 16384)
     let _ = engine.write_credit(mut p.c, mut p.pool, 1 << 20, mut p.out)
-    if credited(p.out, before, 0) != 32768 || credited(p.out, before, 3) != 0 ||
-        !engine.release_stream(mut p.c, mut p.pool, 3) || engine.release_stream(mut p.c, mut p.pool,
-        3) {
+    if credited(p.out, before, 0) != 32768
+        || credited(p.out, before, 3) != 0
+        || !engine.release_stream(mut p.c, mut p.pool, 3)
+        || engine.release_stream(mut p.c, mut p.pool, 3) {
         return Error(string.from("reset stranded delivered DATA or duplicated handler release"))
     }
     let from = list.len(p.out)
     let unavailable = text_fields(b":status: 503\nretry-after: 1\ncontent-length: 0\n")
-    result.unwrap(
-        engine.send_headers(mut p.c, mut p.pool, 1, unavailable, true, mut p.scratch, mut p.out))
+    result
+        .unwrap(engine.send_headers(
+        mut p.c,
+        mut p.pool,
+        1,
+        unavailable,
+        true,
+        mut p.scratch,
+        mut p.out,
+    ))
     let h = frame.read_header(p.out, from)
     if h.kind != frame.HEADERS || h.stream != 1 || h.flags & frame.END_STREAM == 0 {
         return Error(string.from("final refusal HEADERS waited for DATA credit"))
@@ -1711,8 +1974,13 @@ pub fn engine_head_state_tracks_partial_headers_and_continuations() -> Result[()
     list.push(mut h_payload, 0)
     list.push(mut h_payload, 0)
     let mut h_frame: Bytes = list.new()
-    raw(mut h_frame, frame.HEADERS, frame.PADDED | frame.PRIORITY_FLAG | frame.END_STREAM, 1,
-        h_payload)
+    raw(
+        mut h_frame,
+        frame.HEADERS,
+        frame.PADDED | frame.PRIORITY_FLAG | frame.END_STREAM,
+        1,
+        h_payload,
+    )
     // Bytes 1..3 -> PartialFrameHeader; byte 4 (kind == HEADERS) -> OpenHeaderBlock.
     push(mut p, list.slice(h_frame, 0, 3))
     if engine.head_state(p.c) != PartialFrameHeader {
@@ -1749,8 +2017,13 @@ pub fn engine_head_state_tracks_partial_headers_and_continuations() -> Result[()
     }
     // Final CONTINUATION with END_HEADERS, split before its last payload byte.
     let mut c2: Bytes = list.new()
-    raw(mut c2, frame.CONTINUATION, frame.END_HEADERS, 1,
-        list.slice(block, split2, list.len(block)))
+    raw(
+        mut c2,
+        frame.CONTINUATION,
+        frame.END_HEADERS,
+        1,
+        list.slice(block, split2, list.len(block)),
+    )
     push(mut p, list.slice(c2, 0, list.len(c2) - 1))
     if engine.head_state(p.c) != OpenHeaderBlock {
         return Error(string.from("incomplete END_HEADERS CONTINUATION closed OpenHeaderBlock"))
@@ -1766,8 +2039,13 @@ pub fn engine_head_state_tracks_partial_headers_and_continuations() -> Result[()
     list.push(mut p_payload, 0)
     list.push(mut p_payload, 0)
     let mut p_frame: Bytes = list.new()
-    raw(mut p_frame, frame.HEADERS, frame.PADDED | frame.END_HEADERS | frame.END_STREAM, 3,
-        p_payload)
+    raw(
+        mut p_frame,
+        frame.HEADERS,
+        frame.PADDED | frame.END_HEADERS | frame.END_STREAM,
+        3,
+        p_payload,
+    )
     push(mut p, list.slice(p_frame, 0, list.len(p_frame) - 1))
     if engine.head_state(p.c) != OpenHeaderBlock {
         return Error(string.from("padded END_HEADERS before final pad byte closed head early"))
