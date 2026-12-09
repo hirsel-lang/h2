@@ -290,3 +290,179 @@ pub fn hpack_encode_decode_agree_under_table_changes() -> Result[(), String] {
         Error(()) => Error(string.from("decode(encode(f)) or table agreement falsified")),
     }
 }
+
+/// First 1-based RFC 7541 Appendix A index for the name at static entry i (1..=61).
+fn static_first_index(i: u64) -> u64 {
+    if i == 2 || i == 3 {
+        2
+    } else if i == 4 || i == 5 {
+        4
+    } else if i == 6 || i == 7 {
+        6
+    } else if i >= 8 && i <= 14 {
+        8
+    } else {
+        i
+    }
+}
+
+fn check_literal_prefix(
+    label: String,
+    block: Bytes,
+    flags: u8,
+    want_index: u64,
+) -> Result[(), String] {
+    if list.len(block) == 0 || block[0] & 0xf0 != flags {
+        return fail(label, "wrong literal representation prefix")
+    }
+    let mut at: u64 = 0
+    match field_coding.read_prefixed(block, mut at, list.len(block), 4) {
+        Ok(Some(got)) => if got == want_index {
+            Ok(())
+        } else {
+            fail(label, "wrong static name index")
+        },
+        _ => fail(label, "could not read 4-bit name index"),
+    }
+}
+
+fn check_miss(
+    mut enc: hpack.Encoder,
+    mut dec: hpack.Decoder,
+    nm: Bytes,
+    val: Bytes,
+) -> Result[(), String] {
+    let mut f = result.unwrap(hpack.fields(list.len(nm) + list.len(val), 1))
+    hpack.push(mut f, nm, val, false)
+    let mut block: Bytes = list.new()
+    hpack.encode(mut enc, f, mut block)
+    check_literal_prefix("static miss", block, 0x00, 0)?
+    let mut got = result.unwrap(hpack.fields(list.len(nm) + list.len(val), 1))
+    if hpack.decode(mut dec, block, 0, list.len(block), 65536, mut got) != Ok(Whole)
+        || !same_fields(f, got) {
+        return fail("static miss", "round-trip mismatch")
+    }
+    Ok(())
+}
+
+@test
+pub fn hpack_static_lookup_parity_all_entries_and_misses() -> Result[(), String] {
+    // Prime a zero-table encoder so subsequent blocks carry no dynamic-table size update.
+    let mut enc = hpack.encoder(0)
+    let mut dec = hpack.decoder(0)
+    let mut block: Bytes = list.new()
+    let empty = hpack.empty_fields()
+    hpack.encode(mut enc, empty, mut block)
+    let mut empty_out = result.unwrap(hpack.fields(0, 0))
+    if hpack.decode(mut dec, block, 0, list.len(block), 65536, mut empty_out) != Ok(Whole) {
+        return fail("prime encoder(0)", "decode failed")
+    }
+
+    let mut entry_fields = result.unwrap(hpack.fields(128, 1))
+    let mut f = result.unwrap(hpack.fields(128, 1))
+    let mut got = result.unwrap(hpack.fields(128, 1))
+    let non_static_val = b"__non_static_value__"
+
+    // 1. Every RFC 7541 Appendix A entry (1..=61): exact match, sensitive exact match,
+    // and name-only match.
+    for i in 1u64 .. hpack.STATIC_COUNT + 1 {
+        let mut idx_block: Bytes = list.new()
+        let idx_byte: u8 = int.narrow(0x80 | i)
+        list.push(mut idx_block, idx_byte)
+        if hpack.decode(mut dec, idx_block, 0, 1, 65536, mut entry_fields) != Ok(Whole)
+            || hpack.count(entry_fields) != 1 {
+            return fail("decode static entry", "unexpected decode result")
+        }
+        let nm = hpack.name(entry_fields, 0)
+        let val = hpack.value(entry_fields, 0)
+
+        // Exact (name, value) match -> single indexed byte 0x80 | i.
+        list.clear(mut block)
+        hpack.encode(mut enc, entry_fields, mut block)
+        if list.len(block) != 1 || block[0] != idx_byte {
+            return fail("static exact match", "did not emit exact static index")
+        }
+
+        // Sensitive exact match -> never-indexed (0x10) with static index i.
+        hpack.clear(mut f)
+        hpack.push(mut f, nm, val, true)
+        list.clear(mut block)
+        hpack.encode(mut enc, f, mut block)
+        check_literal_prefix("static sensitive exact match", block, 0x10, i)?
+        if hpack.decode(mut dec, block, 0, list.len(block), 65536, mut got) != Ok(Whole)
+            || !same_fields(f, got)
+            || !hpack.sensitive(got, 0) {
+            return fail("static sensitive exact match", "round-trip mismatch")
+        }
+
+        // Name-only match -> literal without indexing (0x00) with first static index for name.
+        hpack.clear(mut f)
+        hpack.push(mut f, nm, non_static_val, false)
+        list.clear(mut block)
+        hpack.encode(mut enc, f, mut block)
+        check_literal_prefix("static name-only match", block, 0x00, static_first_index(i))?
+        if hpack.decode(mut dec, block, 0, list.len(block), 65536, mut got) != Ok(Whole)
+            || !same_fields(f, got) {
+            return fail("static name-only match", "round-trip mismatch")
+        }
+    }
+
+    // 2. Empty value on static names whose table entries all have non-empty values must be
+    // name-only matches (never false exact matches).
+    let non_empty_val_names: Inline[
+        (Bytes, u64),
+        5,
+    ] = [(b":method", 2), (b":path", 4), (b":scheme", 6), (b":status", 8), (b"accept-encoding", 16)]
+    for k in 0u64 .. 5 {
+        let (nm, want_idx) = non_empty_val_names[k]
+        hpack.clear(mut f)
+        hpack.push(mut f, nm, b"", false)
+        list.clear(mut block)
+        hpack.encode(mut enc, f, mut block)
+        check_literal_prefix("empty value on non-empty static entry", block, 0x00, want_idx)?
+    }
+
+    // 3. Misses across empty, short, gap, colliding, case-mismatched, near-miss, and >27 lengths.
+    check_miss(mut enc, mut dec, b"", b"v")?
+    check_miss(mut enc, mut dec, b"x", b"v")?
+    check_miss(mut enc, mut dec, b"te", b"trailers")?
+    check_miss(mut enc, mut dec, b"Age", b"0")?
+    check_miss(mut enc, mut dec, b"vi!", b"1.1")?
+    check_miss(mut enc, mut dec, b"Host", b"example.com")?
+    check_miss(mut enc, mut dec, b"hosu", b"example.com")?
+    check_miss(mut enc, mut dec, b":Method", b"GET")?
+    check_miss(mut enc, mut dec, b":methoe", b"GET")?
+    check_miss(mut enc, mut dec, b"Content-Type", b"text/plain")?
+    check_miss(mut enc, mut dec, b"Access-Control-Allow-Origin", b"*")?
+    check_miss(mut enc, mut dec, b"access-control-allow-origim", b"*")?
+    // Cover every length 1..=32 plus 64 with synthetic misses ("x" repeated).
+    let mut probe: Bytes = list.new()
+    for len in 1u64 .. 33 {
+        list.clear(mut probe)
+        list.fill(mut probe, len, b'x')
+        check_miss(mut enc, mut dec, probe, b"v")?
+    }
+    list.clear(mut probe)
+    list.fill(mut probe, 64, b'x')
+    check_miss(mut enc, mut dec, probe, b"v")?
+
+    // 4. Dynamic fallback parity when static name matches but value is dynamic:
+    // exact match uses dynamic index 62, while sensitive still prefers static name index 2.
+    let mut denc = hpack.encoder(4096)
+    hpack.clear(mut f)
+    hpack.push(mut f, b":method", b"DELETE", false)
+    list.clear(mut block)
+    hpack.encode(mut denc, f, mut block)
+    // Second encode of (:method, DELETE) hits dynamic index 62 (0x80 | 62 = 0xbe).
+    list.clear(mut block)
+    hpack.encode(mut denc, f, mut block)
+    if list.len(block) != 1 || block[0] != 0xbe {
+        return fail("dynamic exact match after static name match", "expected index 62")
+    }
+    // Sensitive (:method, DELETE) keeps static name index 2 (not dynamic 62).
+    hpack.clear(mut f)
+    hpack.push(mut f, b":method", b"DELETE", true)
+    list.clear(mut block)
+    hpack.encode(mut denc, f, mut block)
+    check_literal_prefix("sensitive prefers static name over dynamic", block, 0x10, 2)
+}
