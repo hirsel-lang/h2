@@ -1172,11 +1172,16 @@ fn on_command[S: shareable + send](
             return Ok(Stop(end))
         },
         ReadFailed(error) => return Error(net_error(error)),
-        Written(Ok(())) => {
+        Written(result) => {
             m.flight = false
-            engine.drained(mut m.c)
+            match result {
+                Ok(()) => engine.drained(mut m.c),
+                Error(error) => {
+                    list.clear(mut m.out)
+                    return Error(net_error(error))
+                },
+            }
         },
-        Written(Error(error)) => return Error(net_error(error)),
         Opening(take head, end_stream, until, take ack) => {
             if let Some(_) = m.closing {
                 reply(ack, Error(Closed))
@@ -2055,56 +2060,16 @@ fn serve_transport[S: shareable + send](
     drive(take start)
 }
 
-type Certificate: shareable + send {
-    names: List[String],
-    chain: List[Bytes]
-}
-
-type Identities: send {
-    certificates: Arc[List[Certificate]],
-    keys: List[Secret]
-}
-
-fn share_identities(ids: Identities) -> Identities {
-    let mut keys: List[Secret] = list.with_capacity(list.len(ids.keys))
-    for key in ids.keys {
-        list.push(mut keys, secret.share(key))
-    }
-    Identities(certificates: arc.share(ids.certificates), keys: take keys)
-}
-
-/// The identity whose names hold the client's server name, ASCII case-insensitively;
-/// otherwise the first.
-fn chosen(ids: Identities, name: String) -> u64 {
-    let wanted = string.as_bytes(name)
-    if list.len(wanted) > 0 {
-        for i in 0u64 .. list.len(ids.certificates) {
-            for candidate in ids.certificates[i].names {
-                if std.http1.equal_ascii(string.as_bytes(candidate), wanted) {
-                    return i
-                }
-            }
-        }
-    }
-    0
-}
-
-/// The TLS server handshake offering only h2. std.https.handshake offers http/1.1, so
-/// the handshake is made here, with the identity the client's server name selects. A
-/// client that does not select h2 is NoAlpn, before any HTTP/2 byte.
 fn accept_h2(
     take s: Socket,
-    ids: Identities,
+    server: std.https.Server,
     until: Until,
 ) -> Result[(ReadHalf, WriteHalf), Error] waits {
     let hello = match tls.hello(take s, until) {
         Ok(take h) => take h,
         Error(e) => return Error(net_error(e)),
     }
-    let index = chosen(ids, tls.server_name(hello))
-    let mut alpn: List[String] = list.new()
-    list.push(mut alpn, string.from("h2"))
-    match tls.accept(take hello, ids.certificates[index].chain, ids.keys[index], alpn, until) {
+    match std.https.accept(take hello, server, ["h2"], until) {
         Ok((take r, take w, Some(0))) => Ok((take r, take w)),
         Ok(_) => Error(NoAlpn),
         Error(e) => Error(net_error(e)),
@@ -2137,7 +2102,7 @@ fn accept_loop(take job: AcceptJob) waits {
 
 type ConnJob[S: shareable + send]: send {
     socket: Socket,
-    ids: Option[Identities],
+    server: Option[std.https.Server],
     tasks: Tasks,
     clock: Clock,
     o: Options,
@@ -2150,7 +2115,7 @@ type ConnJob[S: shareable + send]: send {
 fn serve_socket[S: shareable + send](take job: ConnJob[S]) -> Result[(), Error] waits {
     let ConnJob(
         socket: take s,
-        ids: take ids,
+        server: take server,
         tasks,
         clock,
         o: take o,
@@ -2159,7 +2124,7 @@ fn serve_socket[S: shareable + send](take job: ConnJob[S]) -> Result[(), Error] 
         index,
         tx: take tx,
     ) = take job
-    let result = match take ids {
+    let result = match take server {
         None => {
             let (take r, take w) = net.split(take s)
             serve_transport(tasks, clock, limits, false, take r, take w, take o, take serving, None)
@@ -2215,23 +2180,13 @@ pub fn serve[S: shareable + send](
     if count == 0 {
         return Ok(())
     }
-    let ids: Option[Identities] = if list.len(identities) == 0 {
+    let server = if list.len(identities) == 0 {
         None
     } else {
-        let mut certificates: List[Certificate] = list.with_capacity(list.len(identities))
-        let mut keys: List[Secret] = list.with_capacity(list.len(identities))
-        let mut pending = take identities
-        list.reverse(mut pending)
-        while let Some(take identity) = list.pop(mut pending) {
-            let std.https.Identity(
-                names: take names,
-                chain: take chain,
-                key: take key,
-            ) = take identity
-            list.push(mut certificates, Certificate(names: take names, chain: take chain))
-            list.push(mut keys, take key)
+        let Some(take held) = std.https.server(take identities) else {
+            return Error(Net(Tls(Certificate(Invalid))))
         }
-        Some(Identities(certificates: arc.new(take certificates), keys: take keys))
+        Some(take held)
     }
     let serving = Serving(state: arc.new(take state), run: handler)
     let (take tx, take rx): (Sender[Accepted], Receiver[Accepted]) = channel.new(o.inbox_cap)
@@ -2255,13 +2210,13 @@ pub fn serve[S: shareable + send](
                     let _ = take s
                     continue
                 }
-                let held = match ids {
-                    Some(i) => Some(share_identities(i)),
+                let held = match server {
+                    Some(s) => Some(std.https.share(s)),
                     None => None,
                 }
                 let job = ConnJob(
                     socket: take s,
-                    ids: take held,
+                    server: take held,
                     tasks,
                     clock,
                     o: clone(o),

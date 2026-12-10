@@ -67,6 +67,52 @@ start clear "$scratch/h2-serve" serve clear
 clear=$port
 start tls "$scratch/h2-serve" serve tls
 tls=$port
+python3 - "$tls" "$run/ca.pem" <<'PYTLS'
+import socket
+import ssl
+import sys
+
+port = int(sys.argv[1])
+context = ssl.create_default_context(cafile=sys.argv[2])
+context.set_alpn_protocols(["http/1.1", "h2"])
+
+def connect(name):
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    return context.wrap_socket(sock, server_hostname=name)
+
+# Authenticate the wildcard leaf and negotiate h2 even when offered second.
+with connect("a.example.test") as sock:
+    assert sock.selected_alpn_protocol() == "h2", sock.selected_alpn_protocol()
+    sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + bytes.fromhex("000000040000000000"))
+    with sock.makefile("rb") as wire:
+        header = wire.read(9)
+        assert len(header) == 9 and header[3:] == bytes.fromhex("040000000000"), header
+
+# Inspect the actual certificate for unmatched SNI; hostname validation alone
+# would reject these names even if the server incorrectly sent the wildcard.
+context.check_hostname = False
+for name in ("example.test", "a.b.example.test"):
+    with connect(name) as sock:
+        assert ("DNS", "localhost") in sock.getpeercert()["subjectAltName"], name
+
+context.check_hostname = True
+with connect("localhost") as sock:
+    assert sock.selected_alpn_protocol() == "h2"
+
+for offer in (["http/1.1"], []):
+    context.set_alpn_protocols(offer)
+    try:
+        sock = connect("localhost")
+    except ssl.SSLCertVerificationError:
+        raise
+    except ssl.SSLError:
+        # The same peer accepted h2 above. TLS may refuse this offer outright.
+        continue
+    with sock:
+        assert sock.selected_alpn_protocol() is None
+        # A handshake with no selection must close before the first h2 frame.
+        assert sock.recv(1) == b"", offer
+PYTLS
 check_spec -p "$clear"
 check_spec -p "$tls" -t -k
 check_load "http://127.0.0.1:$clear/"

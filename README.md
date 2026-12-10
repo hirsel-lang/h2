@@ -182,9 +182,9 @@ The engine ACKs inbound PINGs and reports `PeerPing`. Its existing frame and rea
 budgets also apply, regardless of the interval policy.
 
 TLS offers only ALPN `h2`. If the peer does not select it, the result is `NoAlpn`, before any
-preface byte. `serve` with identities picks one by the client's server name (the first is the
-default). With no identities it serves cleartext with prior knowledge. Both forms run
-`serve_connection`, which the simulation laws call directly.
+preface byte. `serve` with identities uses `std.https` to match the client's server name.
+Exact names take precedence over wildcards, which match one leftmost label. The first
+identity is the default. With no identities it serves cleartext with prior knowledge.
 
 ### Budgets
 
@@ -231,12 +231,13 @@ the authority card from `hirsel audit --json`. Every state-model export must rea
 binding row. The consumer serves through both `serve` and `serve_connection` with a state
 value whose clock and `Tasks` the handler uses to answer.
 
-`tools/interop` builds `examples/interop` and runs three checks:
+`tools/interop` builds `examples/interop` and runs these checks:
 
+- TLS certificate selection for single-label wildcards and ALPN selection or refusal.
 - h2spec at `af83a65f` in strict mode (all 147 cases) against `serve` over TLS and over
   cleartext.
 - h2load with 2000 requests, 10 connections and 10 streams each, over both transports.
 - The client against nghttpd, over cleartext and TLS.
 
-It needs `h2spec`, `nghttpd`, `h2load` and `openssl` (`H2SPEC` and `NGHTTP2_BIN` override the
+It needs Python 3, `h2spec`, `nghttpd`, `h2load` and `openssl` (`H2SPEC` and `NGHTTP2_BIN` override the
 paths). CI runs it after the package laws.

@@ -68,6 +68,12 @@ fn serve(
                 names(Address(V4(127, 0, 0, 1)), Dns("localhost")),
             )),
         )
+        let mut wildcard: List[std.x509_build.San] = list.new()
+        list.push(mut wildcard, Dns("*.example.test"))
+        list.push(
+            mut identities,
+            result.unwrap(std.https.issue(mut ca, r, "*.example.test", take wildcard)),
+        )
     }
     let (listener, addr) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 64))
     let mut listeners: List[Listener] = list.new()
