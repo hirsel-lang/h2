@@ -1,7 +1,7 @@
 # Notices
 
 - `laws/vectors.hirsel` transcribes the examples of RFC 7541 Appendix C, and
-  `hpack_tables.hirsel` the static table (Appendix A) and Huffman code (Appendix B).
+  `hpack_tables.hirsel` the static table (Appendix A).
   Copyright (c) IETF Trust and the persons identified as the document authors; used under
   the IETF Trust Legal Provisions as code components of the RFC.
 - `laws/h2spec_twin.hirsel` restates, case by case, the frames sent and the outcomes

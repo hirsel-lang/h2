@@ -119,7 +119,7 @@ pub opaque type Stream: send {
     tx: Sender[Inbox],
     rx: Receiver[Item],
     id: u32,
-    priority: absprio.Priority,
+    priority: http_wire.priority.Priority,
     until: Until,
     clock: Clock,
     alive: Sender[()]
@@ -154,7 +154,7 @@ type Inbox: send =
     | Consumed(u32, u64)
     | Cancelling(u32)
     | Deadline(u32, u64, Expiry, Done)
-    | Reprioritize(u32, absprio.Priority, Done)
+    | Reprioritize(u32, http_wire.priority.Priority, Done)
     | HandlerDone(u32)
     | Closing(Until, Done)
 
@@ -269,14 +269,14 @@ pub fn stream_id(s: Stream) -> u32 {
 }
 
 /// The stream's initial RFC 9218 priority (from the request's Priority header or
-/// PRIORITY_UPDATE, or absprio.default()).
-pub fn stream_priority(s: Stream) -> absprio.Priority {
+/// PRIORITY_UPDATE, or http_wire.priority.default()).
+pub fn stream_priority(s: Stream) -> http_wire.priority.Priority {
     s.priority
 }
 
 /// Updates the stream's RFC 9218 urgency and incremental flag for DATA scheduling. On a
 /// client stream, also emits a PRIORITY_UPDATE frame (0x10).
-pub fn set_priority(s: Stream, prio: absprio.Priority) -> Result[(), Error] waits {
+pub fn set_priority(s: Stream, prio: http_wire.priority.Priority) -> Result[(), Error] waits {
     let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
     submit(s.tx, Reprioritize(s.id, prio, take tx))?
     await_reply(rx, s.until)
@@ -555,7 +555,12 @@ fn deadline_of(until: Until) -> u64 {
     }
 }
 
-fn make_live(m: Machine, id: u32, priority: absprio.Priority, until: Until) -> (Live, Stream) {
+fn make_live(
+    m: Machine,
+    id: u32,
+    priority: http_wire.priority.Priority,
+    until: Until,
+) -> (Live, Stream) {
     let (take tx, take rx): (Sender[Item], Receiver[Item]) = channel.new(m.o.stream_cap)
     let (take alive_tx, take alive_rx): (Sender[()], Receiver[()]) = channel.new(1)
     let live = Live(

@@ -1343,26 +1343,32 @@ pub fn engine_anti_dos_reset_malformed_and_data_frame_budgets() -> Result[(), St
 @test
 pub fn absprio_rfc9218_parsing_and_scheduling_order() -> Result[(), String] {
     // RFC 9218 §4 & RFC 8941 dictionary parsing oracle.
-    if absprio.parse(b"") != absprio.Priority(urgency: 3, incremental: false) {
+    if http_wire.priority.parse(b"")
+        != http_wire.priority.Priority(urgency: 3, incremental: false) {
         return fail(string.from("absprio"), string.from("empty field not default"))
     }
-    if absprio.parse(b"u=0") != absprio.Priority(urgency: 0, incremental: false) {
+    if http_wire.priority.parse(b"u=0")
+        != http_wire.priority.Priority(urgency: 0, incremental: false) {
         return fail(string.from("absprio"), string.from("u=0"))
     }
-    if absprio.parse(b"u=7, i") != absprio.Priority(urgency: 7, incremental: true) {
+    if http_wire.priority.parse(b"u=7, i")
+        != http_wire.priority.Priority(urgency: 7, incremental: true) {
         return fail(string.from("absprio"), string.from("u=7, i"))
     }
-    if absprio.parse(b"i=?1, u=2;foo=bar, extra=\"a, b\", list=(1 2)")
-        != absprio.Priority(urgency: 2, incremental: true) {
+    if http_wire.priority.parse(b"i=?1, u=2;foo=bar, extra=\"a, b\", list=(1 2)")
+        != http_wire.priority.Priority(urgency: 2, incremental: true) {
         return fail(string.from("absprio"), string.from("complex valid dictionary"))
     }
-    if absprio.parse(b"u=1, u=5, i, i=?0") != absprio.Priority(urgency: 5, incremental: false) {
+    if http_wire.priority.parse(b"u=1, u=5, i, i=?0")
+        != http_wire.priority.Priority(urgency: 5, incremental: false) {
         return fail(string.from("absprio"), string.from("duplicate keys last-wins"))
     }
-    if absprio.parse(b"u=8, i=?1") != absprio.Priority(urgency: 3, incremental: true) {
+    if http_wire.priority.parse(b"u=8, i=?1")
+        != http_wire.priority.Priority(urgency: 3, incremental: true) {
         return fail(string.from("absprio"), string.from("out-of-range u=8 not ignored"))
     }
-    if absprio.parse(b"u=1, U=0") != absprio.Priority(urgency: 3, incremental: false) {
+    if http_wire.priority.parse(b"u=1, U=0")
+        != http_wire.priority.Priority(urgency: 3, incremental: false) {
         return fail(string.from("absprio"), string.from("syntax error did not ignore field"))
     }
     // Engine integration: Priority header, PRIORITY_UPDATE before and after HEADERS, and
@@ -1387,9 +1393,9 @@ pub fn absprio_rfc9218_parsing_and_scheduling_order() -> Result[(), String] {
     push(mut p, pu9)
     // Stream 11: caller override to u=1, i=false (higher ID than stream 5 at urgency 1).
     remote_headers(mut p, 11, common("GET"), true)
-    engine.set_priority(mut p.c, mut p.pool, 11, absprio.priority(1, false))
-    if engine.stream_priority(p.c, p.pool, 5) != absprio.priority(1, false)
-        || engine.stream_priority(p.c, p.pool, 9) != absprio.priority(0, false) {
+    engine.set_priority(mut p.c, mut p.pool, 11, http_wire.priority.priority(1, false))
+    if engine.stream_priority(p.c, p.pool, 5) != http_wire.priority.priority(1, false)
+        || engine.stream_priority(p.c, p.pool, 9) != http_wire.priority.priority(0, false) {
         return fail(string.from("absprio"), string.from("PRIORITY_UPDATE before/after HEADERS"))
     }
     // Schedule all six streams. Each stream has 2 chunks to send.
@@ -1776,8 +1782,8 @@ pub fn engine_worker_pool_reuses_slots_without_hot_allocations() -> Result[(), S
                 pool_receive(mut b, mut pool, mut scratch, mut out, heads[k])
                     == Ok(Head(stream: id, end_stream: true)),
             )
-            engine.set_priority(mut a, mut pool, id, absprio.priority(3, true))
-            engine.set_priority(mut b, mut pool, id, absprio.priority(3, true))
+            engine.set_priority(mut a, mut pool, id, http_wire.priority.priority(3, true))
+            engine.set_priority(mut b, mut pool, id, http_wire.priority.priority(3, true))
             engine.schedule_stream(mut a, mut pool, id)
             engine.schedule_stream(mut b, mut pool, id)
         }
@@ -1802,7 +1808,7 @@ pub fn engine_worker_pool_reuses_slots_without_hot_allocations() -> Result[(), S
             pool_receive(mut b, mut pool, mut scratch, mut out, heads[18])
                 == Ok(Head(stream: 37, end_stream: true)),
         )
-        assert(engine.stream_priority(b, pool, 37) == absprio.default())
+        assert(engine.stream_priority(b, pool, 37) == http_wire.priority.default())
         // Retire everything except b's reused slot. A stale scheduler link would dispatch
         // a departed stream using the successor's index.
         engine.discard_streams(mut a, mut pool)

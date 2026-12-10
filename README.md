@@ -4,10 +4,10 @@ HTTP/2 (RFC 9113) and HPACK (RFC 7541) for Hirsel `std@1`: a sans-IO engine that
 authority, and the `conn` drivers that run it over sockets.
 
 - `h2`: error codes, roles, settings, `DataFrameBudget`, and the `Limits` / `Tuning` a connection is built from.
-- `absprio`: pure RFC 9218 `Priority` header and `PRIORITY_UPDATE` parser/formatter plus an 8-urgency (`0..7`) scheduler with non-incremental ascending-ID and incremental round-robin queues.
+- `absprio`: RFC 9218 8-urgency (`0..7`) scheduler with non-incremental ascending-ID and incremental round-robin queues.
 - `frame`: the stateless codec, the 9-byte header and an encoder for each frame type including RFC 9218 `PRIORITY_UPDATE` (`0x10`).
 - `hpack`: `Fields`, the static table, a lazily allocated bounded dynamic table, one `Decoder` and one
-  `Encoder` over the package's `field_coding` module.
+  `Encoder` over `http_wire.field_coding`.
 - `engine`: the connection state machine for either role. It handles the preface, header-block
   reassembly, stream states, flow control in both directions, settings, PING, two-phase graceful GOAWAY,
   RFC 9218 priority scheduling, work-coupled stream credit (`release_stream`), anti-DoS budgets, and
@@ -61,6 +61,8 @@ Protocol floods and abuse end in `ENHANCE_YOUR_CALM` under caller-configurable `
 
 Not included, by design: h2c upgrade, server push, the RFC 7540 priority tree, extended CONNECT,
 padding on send, and integration with `std.http`'s router or `std.http_client`.
+
+RFC 9218 priority values and field parsing live in `http_wire.priority`.
 
 ## Capability row
 

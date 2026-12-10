@@ -33,10 +33,11 @@ conn_expected = {
 }
 
 with open(sys.argv[1], encoding="utf-8") as source:
-    package, = json.load(source)["result"]["packages"]
+    packages = json.load(source)["result"]["packages"]
 
-if package["id"] != "hirsel.ai/h2@4":
-    raise SystemExit(f"expected the packed h2 binding, got {package['id']}")
+package = next((row for row in packages if row["id"] == "hirsel.ai/h2@4"), None)
+if package is None:
+    raise SystemExit("expected the packed h2 binding in the audited closure")
 
 card = package["card"]
 reached = card["reached"]

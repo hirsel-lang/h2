@@ -29,7 +29,7 @@ pub type Event: key =
     | PeerPing
     | GoAway(last_stream: u32, code: h2.Code)
     | Unprocessed(stream: u32)
-    | PriorityUpdate(stream: u32, priority: absprio.Priority)
+    | PriorityUpdate(stream: u32, priority: http_wire.priority.Priority)
 
 pub type ConnError: key {
     code: h2.Code,
@@ -149,7 +149,7 @@ type Stream: key {
     recv_length: Option[u64],
     data_seen: bool,
     send_length: Option[u64],
-    priority: absprio.Priority,
+    priority: http_wire.priority.Priority,
     // RFC 9110 §6.4.1: the stream's response has no content (a HEAD request's), whatever
     // content-length it declares.
     no_content: bool,
@@ -320,7 +320,7 @@ pub opaque type Connection: send {
     work_head: u32,
     work_count: u64,
     scheduler: absprio.Scheduler,
-    pending_priorities: List[(u32, absprio.Priority)],
+    pending_priorities: List[(u32, http_wire.priority.Priority)],
     live: u64,
     peer_live: u64,
     local_live: u64,
@@ -412,7 +412,8 @@ pub fn active_reservation(l: h2.Limits) -> u64 {
         + hpack.table_charge(l.tuning.encoder_table_max)
         + shrink_overlap
         + option.unwrap(charge.seq(1, l.tuning.header_block_max))
-        + option.unwrap(charge.seq(bytes[(u32, absprio.Priority)], pending_priority_cap(l)))
+        + option
+            .unwrap(charge.seq(bytes[(u32, http_wire.priority.Priority)], pending_priority_cap(l)))
         + option.unwrap(charge.seq(1, l.tuning.goaway_debug_max))
         + option.unwrap(charge.seq(1, PRIORITY_UPDATE_PAYLOAD_MAX))
 }
@@ -431,7 +432,10 @@ pub fn retained_bytes(c: Connection) -> u64 {
     }
     if list.len(c.pending_priorities) > 0 {
         total += option
-            .unwrap(charge.seq(bytes[(u32, absprio.Priority)], list.capacity(c.pending_priorities)))
+            .unwrap(charge.seq(
+            bytes[(u32, http_wire.priority.Priority)],
+            list.capacity(c.pending_priorities),
+        ))
     }
     if list.len(c.debug) > 0 {
         total += option.unwrap(charge.seq(1, list.capacity(c.debug)))
@@ -681,7 +685,7 @@ fn insert(
     id: u32,
     st: StreamState,
     local: bool,
-    prio: absprio.Priority,
+    prio: http_wire.priority.Priority,
 ) -> u64 {
     let recv: i64 = if c.acked {
         int.narrow(c.l.tuning.initial_window_size)
@@ -777,7 +781,7 @@ pub fn live_work(c: Connection) -> u64 {
 }
 
 /// Stores a PRIORITY_UPDATE received for an idle stream (RFC 9218 §7.1).
-fn put_pending_priority(mut c: Connection, id: u32, prio: absprio.Priority) {
+fn put_pending_priority(mut c: Connection, id: u32, prio: http_wire.priority.Priority) {
     for i in 0u64 .. list.len(c.pending_priorities) {
         if c.pending_priorities[i].0 == id {
             c.pending_priorities[i] = (id, prio)
@@ -799,8 +803,8 @@ fn put_pending_priority(mut c: Connection, id: u32, prio: absprio.Priority) {
 }
 
 /// Pops any buffered PRIORITY_UPDATE for id and prunes obsolete lower idle ids.
-fn take_pending_priority(mut c: Connection, id: u32) -> Option[absprio.Priority] {
-    let mut found: Option[absprio.Priority] = None
+fn take_pending_priority(mut c: Connection, id: u32) -> Option[http_wire.priority.Priority] {
+    let mut found: Option[http_wire.priority.Priority] = None
     let mut i: u64 = 0
     while i < list.len(c.pending_priorities) {
         let (sid, prio) = c.pending_priorities[i]
@@ -821,12 +825,12 @@ fn take_pending_priority(mut c: Connection, id: u32) -> Option[absprio.Priority]
     found
 }
 
-/// Parses all Priority header fields in f onto absprio.default() (RFC 9218 §5).
-fn priority_from_fields(f: hpack.Fields) -> absprio.Priority {
-    let mut prio = absprio.default()
+/// Parses all Priority header fields in f onto http_wire.priority.default() (RFC 9218 §5).
+fn priority_from_fields(f: hpack.Fields) -> http_wire.priority.Priority {
+    let mut prio = http_wire.priority.default()
     for i in 0u64 .. hpack.count(f) {
         if is(hpack.name(f, i), "priority") {
-            prio = absprio.parse_onto(hpack.value(f, i), prio)
+            prio = http_wire.priority.parse_onto(hpack.value(f, i), prio)
         }
     }
     prio
@@ -1546,9 +1550,9 @@ fn finish_priority_update(
 ) -> Result[Event, ConnError] {
     let target = c.prio_stream
     let prio = if c.prio_overflow {
-        absprio.default()
+        http_wire.priority.default()
     } else {
-        absprio.parse(c.prio_buf)
+        http_wire.priority.parse(c.prio_buf)
     }
     c.prio_buf = list.new()
     c.prio_overflow = false
@@ -2646,13 +2650,13 @@ pub fn goaway(mut c: Connection, code: h2.Code, debug_text: Bytes, mut out: Byte
     c.goaway_sent = Some(last)
 }
 
-/// The current RFC 9218 priority of stream (or absprio.default() if not live).
-pub fn stream_priority(c: Connection, p: StreamPool, stream: u32) -> absprio.Priority {
+/// The current RFC 9218 priority of stream (or http_wire.priority.default() if not live).
+pub fn stream_priority(c: Connection, p: StreamPool, stream: u32) -> http_wire.priority.Priority {
     check_pool(c, p)
     if let Some(i) = find(c, p, stream) {
         return p.streams.rows[i].value.priority
     }
-    absprio.default()
+    http_wire.priority.default()
 }
 
 /// Sets stream's RFC 9218 urgency and incremental flag (for example from server-side
@@ -2661,10 +2665,10 @@ pub fn set_priority(
     mut c: Connection,
     mut p: StreamPool,
     stream: u32,
-    requested: absprio.Priority,
+    requested: http_wire.priority.Priority,
 ) {
     check_pool(c, p)
-    let prio = absprio.priority(requested.urgency, requested.incremental)
+    let prio = http_wire.priority.priority(requested.urgency, requested.incremental)
     if let Some(i) = find(c, p, stream) {
         p.streams.rows[i].value.priority = prio
         if p.streams.rows[i].value.scheduled {
@@ -2678,7 +2682,7 @@ pub fn send_priority_update(
     mut c: Connection,
     mut p: StreamPool,
     stream: u32,
-    requested: absprio.Priority,
+    requested: http_wire.priority.Priority,
     mut out: Bytes,
 ) -> Result[(), SendRefusal] {
     check_pool(c, p)
@@ -2689,7 +2693,7 @@ pub fn send_priority_update(
     if stream == 0 || stream % 2 == 0 {
         return Error(NotOpen(Closed))
     }
-    let prio = absprio.priority(requested.urgency, requested.incremental)
+    let prio = http_wire.priority.priority(requested.urgency, requested.incremental)
     if let Some(i) = find(c, p, stream) {
         p.streams.rows[i].value.priority = prio
         if p.streams.rows[i].value.scheduled {
@@ -2697,7 +2701,7 @@ pub fn send_priority_update(
         }
     }
     let mut val: Bytes = list.new()
-    absprio.format(prio, mut val)
+    http_wire.priority.format(prio, mut val)
     frame.write_priority_update(stream, val, mut out)
     Ok(())
 }

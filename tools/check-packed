@@ -4,7 +4,7 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 
-packed=$(hirsel pack "$root" --output "$scratch/h2.hpkg")
+packed=$(hirsel pack "$root" --frozen --output "$scratch/h2.hpkg")
 read -r _ _ digest <<< "$packed"
 if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
     printf '%s\n' "$packed" >&2
@@ -14,6 +14,6 @@ sed "s/@H2_ROOT@/$digest/" "$root/examples/consumer/hirsel.hcfg.in" > "$scratch/
 cp "$root/examples/consumer/main.hirsel" "$scratch/"
 hirsel lock "$scratch"
 hirsel run "$scratch" --locked --grant Tasks
-hirsel audit "$scratch" --json > "$scratch/audit.json"
+hirsel audit "$scratch" --locked --json > "$scratch/audit.json"
 cat "$scratch/audit.json"
 python3 "$root/tools/check-audit.py" "$scratch/audit.json"

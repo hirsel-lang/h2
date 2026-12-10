@@ -316,7 +316,7 @@ fn check_literal_prefix(
         return fail(label, "wrong literal representation prefix")
     }
     let mut at: u64 = 0
-    match field_coding.read_prefixed(block, mut at, list.len(block), 4) {
+    match http_wire.field_coding.read_prefixed(block, mut at, list.len(block), 4) {
         Ok(Some(got)) => if got == want_index {
             Ok(())
         } else {
