@@ -1,3 +1,5 @@
+//! Sans-IO HTTP/2 connection state machine for client and server roles.
+
 // The HTTP/2 connection state machine (RFC 9113, RFC 9218): preface, frame reassembly, the
 // CONTINUATION lockstep, streams, RFC 9218 priority scheduling, work-coupled stream credit,
 // flow control, SETTINGS, PING and two-phase GOAWAY. Bytes in, events and bytes out; no

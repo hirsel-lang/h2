@@ -1,3 +1,5 @@
+//! Stateless HTTP/2 frame codec for RFC 9113 and RFC 9218 PRIORITY_UPDATE frames.
+
 // RFC 9113 §4.1 and §6: the stateless frame codec. Validity that depends on connection
 // state (lengths, stream ids, padding) is checked by engine, so this module has no error
 // type. The encoders never emit padding, PRIORITY, PUSH_PROMISE or HEADERS priority fields.

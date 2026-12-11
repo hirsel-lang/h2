@@ -1,3 +1,5 @@
+//! HTTP/2 (RFC 9113) roles, error codes, SETTINGS parameters, and connection limits.
+
 // Root types of hirsel.ai/h2: roles, RFC 9113 §7 error codes, the peer's SETTINGS
 // (§6.5.2) and the engine's construction limits. Everything here is pure data.
 /// Which end of the connection an engine plays.

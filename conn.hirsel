@@ -1,3 +1,5 @@
+//! Concurrent HTTP/2 client and server connection drivers over byte streams.
+
 // The HTTP/2 drivers (H2-DESIGN §4.5): one connection is three tasks. The reader owns the
 // ReadHalf and sends raw chunks to the connection task; the connection task owns the
 // engine.Connection, feeds each chunk to engine.receive until NeedMore and forwards stream

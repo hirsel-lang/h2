@@ -1,3 +1,5 @@
+//! RFC 7541 HPACK header compression encoder, decoder, and bounded dynamic table.
+
 // RFC 7541 HPACK over field_coding's prefixed integers and Huffman coding. Both
 // dynamic tables are bounded rings, allocated lazily and reclaimed when their limits fall.
 // ---------------------------------------------------------------------------------------
