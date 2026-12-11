@@ -1618,12 +1618,20 @@ fn wind_down(mut m: Machine, take link: Link, inbox: Receiver[Inbox], error: Err
             let _ = list.pop(mut m.streams)
         }
     }
-    if let Some((_, take ack)) = replace(mut m.closing, None) {
-        reply(ack, Ok(()))
+    let grace = int.saturating_add(now(m), GRACE_NS)
+    let deadline = match replace(mut m.closing, None) {
+        Some((d, take ack)) => {
+            reply(ack, Ok(()))
+            std.order.min(grace, d)
+        },
+        None => grace,
     }
-    let deadline = int.saturating_add(now(m), GRACE_NS)
     let idle = settle_writer(mut m, link, inbox, deadline)
-    finish_link(take link, idle, m.secured, m.clock, deadline)
+    let finish_deadline = match error {
+        Timeout => now(m),
+        _ => deadline,
+    }
+    finish_link(take link, idle, m.secured, m.clock, finish_deadline)
     while let Some((_, take t)) = list.pop(mut m.handlers) {
         let _ = cancel_handler(take t)
     }
