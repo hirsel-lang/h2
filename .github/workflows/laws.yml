@@ -20,6 +20,9 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@eeeda9776ad1305c35e17d9a0a47b491930e57c1
     with:
+      paths: |
+        .
+        tools/audit
       allow: '{".":"Net,Clock,Tasks,Secret"}'
       checks: tools/check-packed
 

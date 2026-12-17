@@ -1,0 +1,396 @@
+// The h2 authority law against synthetic receipts. Each expected line is derived by hand
+// from tools/check-audit.py's table and H2-DESIGN §1, §4.5, never from policy's output.
+
+const NET_CLOCK_TASKS: String = "[\"Net\",\"Clock\",\"Tasks\"]"
+
+const ALL: String = "[\"Net\",\"Clock\",\"Tasks\",\"Secret\"]"
+
+fn reach(mut out: String, name: String, kinds: String) {
+    if string.byte_len(out) > 1 {
+        string.push(mut out, ",")
+    }
+    string.push(mut out, "\"")
+    string.push(mut out, name)
+    string.push(mut out, "\":{\"contained\":[],\"kinds\":")
+    string.push(mut out, kinds)
+    string.push(mut out, ",\"operations\":[],\"provided\":[],\"unresolved\":null,\"witness\":{}}")
+}
+
+/// The reached map of a law-abiding h2 card, transcribed from check-audit.py.
+fn reached() -> String {
+    let mut r = string.from("{")
+    reach(mut r, "h2/limits", "[]")
+    reach(mut r, "absprio/next", "[]")
+    reach(mut r, "frame/read_header", "[]")
+    reach(mut r, "hpack/push", "[]")
+    reach(mut r, "engine/receive", "[]")
+    reach(mut r, "conn/cancel", "[]")
+    reach(mut r, "conn/close", "[\"Tasks\"]")
+    reach(mut r, "conn/connect", NET_CLOCK_TASKS)
+    reach(mut r, "conn/connect_cleartext", NET_CLOCK_TASKS)
+    reach(mut r, "conn/finish", "[]")
+    reach(mut r, "conn/next", "[]")
+    reach(mut r, "conn/open", "[]")
+    reach(mut r, "conn/options", "[]")
+    reach(mut r, "conn/respond", "[]")
+    reach(mut r, "conn/serve", ALL)
+    reach(mut r, "conn/serve_connection", NET_CLOCK_TASKS)
+    reach(mut r, "conn/serve_connection_with_stop", NET_CLOCK_TASKS)
+    reach(mut r, "conn/set_deadline", "[]")
+    reach(mut r, "conn/set_priority", "[]")
+    reach(mut r, "conn/share", "[]")
+    reach(mut r, "conn/stream_deadline", "[]")
+    reach(mut r, "conn/stream_id", "[]")
+    reach(mut r, "conn/stream_priority", "[]")
+    reach(mut r, "conn/write", "[]")
+    string.push(mut r, "}")
+    take r
+}
+
+fn h2_row(
+    id: String,
+    reached: String,
+    carried: String,
+    verdict: String,
+    bindings: String,
+) -> String {
+    let mut s = string.from("{\"id\":\"")
+    string.push(mut s, id)
+    string.push(mut s, "\",\"version\":\"4.2.6\",\"root\":\"sha256:00\",\"card\":{\"reached\":")
+    string.push(mut s, reached)
+    string.push(mut s, ",\"carried\":")
+    string.push(mut s, carried)
+    string.push(mut s, ",\"verdict\":")
+    string.push(mut s, verdict)
+    string.push(mut s, ",\"witness\":{}},\"bindings\":")
+    string.push(mut s, bindings)
+    string.push(mut s, "}")
+    take s
+}
+
+const WIRE_ROW: String =
+    "{\"id\":\"hirsel.ai/http_wire@1\",\"card\":{\"reached\":{\"field_coding/huffman_decode\":{\"contained\":[],\"kinds\":[],\"operations\":[],\"provided\":[],\"unresolved\":null,\"witness\":{}}},\"carried\":{},\"verdict\":\"pure\",\"witness\":{}},\"bindings\":[{\"authority\":null,\"row\":\"hirsel.ai/h2@4: dependencies.http_wire\"}]}"
+
+const CARRIED: String = "{\"conn/cancel\":{\"returns\":[],\"takes\":[\"Clock\"]}}"
+
+fn binding(authority: String) -> String {
+    let mut s = string.from("[{\"authority\":")
+    string.push(mut s, authority)
+    string.push(mut s, ",\"row\":\"consumer: dependencies.h2\"}]")
+    take s
+}
+
+fn receipt_of(head: String, packages: String) -> String {
+    let mut s = string.from("{")
+    string.push(mut s, head)
+    string.push(
+        mut s,
+        ",\"outcome\":{\"kind\":\"Observed\",\"effect\":\"none\"},\"result\":{\"minimums\":[],\"packages\":[",
+    )
+    string.push(mut s, packages)
+    string.push(mut s, "]}}")
+    take s
+}
+
+const HEAD: String =
+    "\"v\":2,\"command\":\"audit\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\""
+
+fn packages_with(row: String) -> String {
+    let mut s = string.from(row)
+    string.push(mut s, ",")
+    string.push(mut s, WIRE_ROW)
+    take s
+}
+
+fn good_row() -> String {
+    h2_row("hirsel.ai/h2@4", reached(), CARRIED, ALL, binding(ALL))
+}
+
+/// Replaces the one occurrence of `from` in s; fails the law if there is not exactly one,
+/// so a fixture edit cannot silently stop perturbing anything.
+fn swap(s: String, from: String, to: String) -> String {
+    let Some(i) = string.find(s, 0, from) else {
+        fail("law fixture: the text to replace is absent")
+    }
+    let end = i + string.byte_len(from)
+    if let Some(_) = string.find(s, end, from) {
+        fail("law fixture: the text to replace occurs twice")
+    }
+    let mut out = string.from(string.slice(s, 0, i))
+    string.push(mut out, to)
+    string.push(mut out, string.slice(s, end, string.byte_len(s)))
+    take out
+}
+
+fn violations(input: String) -> Result[List[String], String] {
+    match receipt.read(input) {
+        Ok(r) => Ok(policy.check(r)),
+        Error(e) => {
+            let mut s = string.from("refused at ")
+            string.push(mut s, e.at)
+            string.push(mut s, ": ")
+            string.push(mut s, e.reason)
+            Error(take s)
+        },
+    }
+}
+
+fn expect(label: String, input: String, want: List[String]) -> Result[(), String] {
+    let got = violations(input)?
+    if got != want {
+        let mut s = string.from(label)
+        string.push(mut s, ": unexpected violations")
+        for g in got {
+            string.push(mut s, "\n  ")
+            string.push(mut s, g)
+        }
+        return Error(take s)
+    }
+    Ok(())
+}
+
+fn one(line: String) -> List[String] {
+    let mut l: List[String] = list.new()
+    list.push(mut l, string.from(line))
+    take l
+}
+
+fn refused(label: String, input: String, at: String) -> Result[(), String] {
+    match receipt.read(input) {
+        Ok(_) => {
+            let mut s = string.from(label)
+            string.push(mut s, ": a malformed receipt was read")
+            Error(take s)
+        },
+        Error(e) => if e.at == at {
+            Ok(())
+        } else {
+            let mut s = string.from(label)
+            string.push(mut s, ": refused at ")
+            string.push(mut s, e.at)
+            string.push(mut s, ", expected ")
+            string.push(mut s, at)
+            Error(take s)
+        },
+    }
+}
+
+@test
+pub fn a_law_abiding_receipt_passes() -> Result[(), String] {
+    expect("positive", receipt_of(HEAD, packages_with(good_row())), list.new())
+}
+
+@test
+pub fn a_closure_without_the_h2_row_fails() -> Result[(), String] {
+    let missing = "hirsel.ai/h2@4: expected the packed h2 binding in the audited closure"
+    // An empty closure is a successful audit of a project with only toolchain packages.
+    expect("empty closure", receipt_of(HEAD, ""), one(missing))?
+    expect("only http_wire", receipt_of(HEAD, WIRE_ROW), one(missing))?
+    let wrong = h2_row("hirsel.ai/h2@5", reached(), CARRIED, ALL, binding(ALL))
+    expect("wrong major", receipt_of(HEAD, packages_with(wrong)), one(missing))?
+    let mut twice = good_row()
+    string.push(mut twice, ",")
+    string.push(mut twice, good_row())
+    expect(
+        "two h2 rows",
+        receipt_of(HEAD, twice),
+        one("hirsel.ai/h2@4: more than one row for the packed h2 binding"),
+    )
+}
+
+@test
+pub fn an_empty_card_never_passes() -> Result[(), String] {
+    let row = h2_row("hirsel.ai/h2@4", "{}", "{}", ALL, binding(ALL))
+    let got = violations(receipt_of(HEAD, row))?
+    // The empty pure set, plus each of the 19 conn exports missing.
+    if list.len(got) != 20 {
+        return Error(string.from("empty card: expected 20 violations"))
+    }
+    let mut saw = false
+    for g in got {
+        if g == "hirsel.ai/h2@4: no state-model exports were reached" {
+            saw = true
+        }
+    }
+    if !saw {
+        return Error(string.from("empty card: the empty pure set went unreported"))
+    }
+    Ok(())
+}
+
+fn with_reached(from: String, to: String) -> String {
+    let row = h2_row("hirsel.ai/h2@4", swap(reached(), from, to), CARRIED, ALL, binding(ALL))
+    receipt_of(HEAD, packages_with(row))
+}
+
+@test
+pub fn changed_reachability_fails() -> Result[(), String] {
+    expect(
+        "close gains Net",
+        with_reached(
+            "\"conn/close\":{\"contained\":[],\"kinds\":[\"Tasks\"]",
+            "\"conn/close\":{\"contained\":[],\"kinds\":[\"Tasks\",\"Net\"]",
+        ),
+        one("conn/close: expected [Tasks], observed [Net, Tasks]"),
+    )?
+    expect(
+        "serve loses Secret",
+        with_reached(
+            "\"conn/serve\":{\"contained\":[],\"kinds\":[\"Net\",\"Clock\",\"Tasks\",\"Secret\"]",
+            "\"conn/serve\":{\"contained\":[],\"kinds\":[\"Net\",\"Clock\",\"Tasks\"]",
+        ),
+        one("conn/serve: expected [Clock, Net, Secret, Tasks], observed [Clock, Net, Tasks]"),
+    )?
+    expect(
+        "a state-model export reaches Tasks",
+        with_reached(
+            "\"engine/receive\":{\"contained\":[],\"kinds\":[]",
+            "\"engine/receive\":{\"contained\":[],\"kinds\":[\"Tasks\"]",
+        ),
+        one("engine/receive: expected [], observed [Tasks]"),
+    )?
+    expect(
+        "a conn export drops off the card",
+        with_reached("\"conn/write\"", "\"engine/write\""),
+        one("conn/write: a conn export missing from the card"),
+    )?
+    expect(
+        "a new conn export",
+        with_reached(
+            "\"conn/write\"",
+            "\"conn/write_all\":{\"contained\":[],\"kinds\":[],\"operations\":[],\"provided\":[],\"unresolved\":null,\"witness\":{}},\"conn/write\"",
+        ),
+        one("conn/write_all: an unexpected conn export"),
+    )?
+    // A module outside the state model and conn is never accepted, even reaching nothing.
+    let mut extra: List[String] = list.new()
+    list.push(mut extra, string.from("conn/write: a conn export missing from the card"))
+    list.push(mut extra, string.from("message/write: an unexpected conn export"))
+    expect("an unknown module", with_reached("\"conn/write\"", "\"message/write\""), extra)
+}
+
+@test
+pub fn extra_authority_fails() -> Result[(), String] {
+    let with_exec = "[\"Net\",\"Clock\",\"Tasks\",\"Secret\",\"Exec\"]"
+    let verdict = h2_row("hirsel.ai/h2@4", reached(), CARRIED, with_exec, binding(ALL))
+    expect(
+        "verdict gains Exec",
+        receipt_of(HEAD, packages_with(verdict)),
+        one(
+            "hirsel.ai/h2@4: package verdict: expected [Clock, Net, Secret, Tasks], observed [Clock, Net, Secret, Tasks, another kind]",
+        ),
+    )?
+    let pure = h2_row("hirsel.ai/h2@4", reached(), CARRIED, "\"pure\"", binding(ALL))
+    expect(
+        "verdict pure",
+        receipt_of(HEAD, packages_with(pure)),
+        one("hirsel.ai/h2@4: the package verdict is pure"),
+    )?
+    let bound = h2_row("hirsel.ai/h2@4", reached(), CARRIED, ALL, binding(with_exec))
+    expect(
+        "binding gains Exec",
+        receipt_of(HEAD, packages_with(bound)),
+        one(
+            "consumer: dependencies.h2: consumer authority differs from the verdict [Clock, Net, Secret, Tasks], observed [Clock, Net, Secret, Tasks, another kind]",
+        ),
+    )?
+    let unbound = h2_row("hirsel.ai/h2@4", reached(), CARRIED, ALL, binding("null"))
+    expect(
+        "binding grants nothing",
+        receipt_of(HEAD, packages_with(unbound)),
+        one("consumer: dependencies.h2: the consumer binding grants no authority"),
+    )?
+    let none = h2_row("hirsel.ai/h2@4", reached(), CARRIED, ALL, "[]")
+    expect(
+        "no binding",
+        receipt_of(HEAD, packages_with(none)),
+        one("hirsel.ai/h2@4: expected one consumer binding, observed 0"),
+    )?
+    expect(
+        "contained authority",
+        with_reached("\"conn/open\":{\"contained\":[]", "\"conn/open\":{\"contained\":[\"Net\"]"),
+        one("conn/open: unexpected contained or provided authority"),
+    )?
+    expect(
+        "provided authority",
+        with_reached(
+            "\"provided\":[],\"unresolved\":null,\"witness\":{}},\"absprio",
+            "\"provided\":[{}],\"unresolved\":null,\"witness\":{}},\"absprio",
+        ),
+        one("h2/limits: unexpected contained or provided authority"),
+    )?
+    expect(
+        "unresolved authority",
+        with_reached(
+            "\"unresolved\":null,\"witness\":{}},\"frame",
+            "\"unresolved\":\"dynamic\",\"witness\":{}},\"frame",
+        ),
+        one("absprio/next: unresolved authority"),
+    )?
+    let carried = h2_row(
+        "hirsel.ai/h2@4",
+        reached(),
+        "{\"hpack/push\":{\"returns\":[],\"takes\":[\"Tasks\"]}}",
+        ALL,
+        binding(ALL),
+    )
+    expect(
+        "a state-model export carries authority",
+        receipt_of(HEAD, packages_with(carried)),
+        one("hpack/push: a state-model export carries authority"),
+    )
+}
+
+@test
+pub fn a_malformed_receipt_is_refused() -> Result[(), String] {
+    let good = receipt_of(HEAD, packages_with(good_row()))
+    refused("not JSON", string.from("{\"v\":2,"), "")?
+    let mut trailing = clone(good)
+    string.push(mut trailing, " x")
+    refused("trailing bytes", trailing, "")?
+    refused("version 3", swap(good, "\"v\":2", "\"v\":3"), "/v")?
+    refused("version as text", swap(good, "\"v\":2", "\"v\":\"2\""), "/v")?
+    refused(
+        "another command",
+        swap(good, "\"command\":\"audit\"", "\"command\":\"check\""),
+        "/command",
+    )?
+    refused("a failed audit", swap(good, "\"exit\":0", "\"exit\":2"), "/exit")?
+    refused("no packages", swap(good, "\"packages\":[", "\"package\":["), "/result/packages")?
+    refused("packages at the top", swap(good, "\"result\":{", "\"results\":{"), "/result")?
+    refused("a duplicate key", swap(good, "\"v\":2", "\"v\":2,\"v\":2"), "")?
+    refused(
+        "a duplicate export",
+        swap(good, "\"h2/limits\"", "\"conn/serve\""),
+        "/result/packages/0/card/reached",
+    )?
+    refused(
+        "kinds as text",
+        swap(good, "\"kinds\":[\"Tasks\"]", "\"kinds\":\"Tasks\""),
+        "/result/packages/0/card/reached/conn/close/kinds",
+    )?
+    refused(
+        "a missing unresolved",
+        swap(good, "\"unresolved\":null,\"witness\":{}},\"frame", "\"witness\":{}},\"frame"),
+        "/result/packages/0/card/reached/absprio/next/unresolved",
+    )?
+    refused(
+        "a numeric verdict",
+        swap(good, "\"verdict\":[\"Net\",\"Clock\",\"Tasks\",\"Secret\"]", "\"verdict\":4"),
+        "/result/packages/0/card/verdict",
+    )?
+    refused(
+        "authority as text",
+        swap(
+            good,
+            "\"authority\":[\"Net\",\"Clock\",\"Tasks\",\"Secret\"]",
+            "\"authority\":\"Net\"",
+        ),
+        "/result/packages/0/bindings/authority",
+    )?
+    refused(
+        "a package without an id",
+        swap(good, "{\"id\":\"hirsel.ai/h2@4\",", "{"),
+        "/result/packages/0/id",
+    )
+}

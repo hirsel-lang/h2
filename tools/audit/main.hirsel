@@ -1,0 +1,55 @@
+//! Checks a `hirsel audit --json` receipt on stdin against the h2 authority law. Exit 0
+//! when the law holds, 1 with one line per violation, 2 when the receipt is unreadable.
+
+const CHUNK: u64 = 65536
+
+fn input(i: Stdin) -> Result[String, String] waits {
+    let mut all: Bytes = list.new()
+    let mut chunk: Bytes = list.with_capacity(CHUNK)
+    loop {
+        let Ok(n) = stdin.read(i, mut chunk, Never) else {
+            return Error(string.from("stdin: read failed"))
+        }
+        if n == 0 {
+            break
+        }
+        if n > receipt.LIMIT - list.len(all) {
+            return Error(string.from("stdin: the receipt exceeds the limit"))
+        }
+        list.append(mut all, chunk)
+        list.clear(mut chunk)
+    }
+    match string.from_utf8(take all) {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error(string.from("stdin: not UTF-8")),
+    }
+}
+
+pub fn main(i: Stdin, err: Stderr) -> Result[(), Exit] waits {
+    let text = match input(i) {
+        Ok(take s) => take s,
+        Error(e) => {
+            let _ = stderr.write_line(err, e)
+            return Error(Exit(status: 2))
+        },
+    }
+    let r = match receipt.read(text) {
+        Ok(take r) => take r,
+        Error(e) => {
+            let mut s = string.from("receipt")
+            string.push(mut s, e.at)
+            string.push(mut s, ": ")
+            string.push(mut s, e.reason)
+            let _ = stderr.write_line(err, s)
+            return Error(Exit(status: 2))
+        },
+    }
+    let violations = policy.check(r)
+    if list.is_empty(violations) {
+        return Ok(())
+    }
+    for v in violations {
+        let _ = stderr.write_line(err, v)
+    }
+    Error(Exit(status: 1))
+}

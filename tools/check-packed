@@ -17,3 +17,4 @@ hirsel run "$scratch" --locked --grant Tasks
 hirsel audit "$scratch" --locked --json > "$scratch/audit.json"
 cat "$scratch/audit.json"
 python3 "$root/tools/check-audit.py" "$scratch/audit.json"
+hirsel run "$root/tools/audit" --locked < "$scratch/audit.json"
