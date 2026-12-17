@@ -1,5 +1,5 @@
 // The h2 authority law against synthetic receipts. Each expected line is derived by hand
-// from tools/check-audit.py's table and H2-DESIGN §1, §4.5, never from policy's output.
+// from H2-DESIGN §1, §4.5 and the table the Python checker held, never from policy's output.
 
 const NET_CLOCK_TASKS: String = "[\"Net\",\"Clock\",\"Tasks\"]"
 
@@ -16,7 +16,7 @@ fn reach(mut out: String, name: String, kinds: String) {
     string.push(mut out, ",\"operations\":[],\"provided\":[],\"unresolved\":null,\"witness\":{}}")
 }
 
-/// The reached map of a law-abiding h2 card, transcribed from check-audit.py.
+/// The reached map of a law-abiding h2 card, transcribed by hand from the law.
 fn reached() -> String {
     let mut r = string.from("{")
     reach(mut r, "h2/limits", "[]")
