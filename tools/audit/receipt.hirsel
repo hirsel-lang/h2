@@ -71,7 +71,7 @@ fn unique(doc: std.json.Json, at: String) -> Result[(), Refusal] {
             for item in items {
                 let mut here = string.from(at)
                 string.push(mut here, "/")
-                string.push_u64(mut here, i)
+                string.push(mut here, "\(i)")
                 unique(item, here)?
                 i += 1
             }
@@ -231,8 +231,9 @@ fn package(doc: std.json.Json, at: String) -> Result[Package, Refusal] {
     ))
 }
 
-/// Reads one receipt. Refuses anything but a successful version-2 audit receipt whose
-/// `result.packages` is an array of well-formed package rows.
+/// Reads one receipt. Refuses anything but a successful version-2 audit receipt (`exit` 0,
+/// `exit_class` "ok", `error` null) whose `result.packages` is an array of well-formed
+/// package rows.
 pub fn read(input: String) -> Result[Receipt, Refusal] {
     region r {
         let Ok(doc) = std.json.parse(r, input) else {
@@ -248,6 +249,12 @@ pub fn read(input: String) -> Result[Receipt, Refusal] {
         if u64_field(doc, "", "exit")? != 0 {
             return refuse("/exit", "the audit did not succeed")
         }
+        if text_field(doc, "", "exit_class")? != "ok" {
+            return refuse("/exit_class", "the audit did not succeed")
+        }
+        let Some(Null) = field(doc, "error") else {
+            return refuse("/error", "missing, or an error in a successful receipt")
+        }
         let Some(result) = field(doc, "result") else {
             return missing("", "result")
         }
@@ -258,7 +265,7 @@ pub fn read(input: String) -> Result[Receipt, Refusal] {
         let mut i: u64 = 0
         for row in rows {
             let mut at = string.from("/result/packages/")
-            string.push_u64(mut at, i)
+            string.push(mut at, "\(i)")
             list.push(mut packages, package(row, at)?)
             i += 1
         }

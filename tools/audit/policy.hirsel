@@ -193,7 +193,7 @@ fn check_package(p: receipt.Package, mut out: List[String]) {
     }
     if list.len(p.bindings) != 1 {
         let mut s = string.from("expected one consumer binding, observed ")
-        string.push_u64(mut s, list.len(p.bindings))
+        string.push(mut s, "\(list.len(p.bindings))")
         line(mut out, PACKAGE, s)
         return
     }

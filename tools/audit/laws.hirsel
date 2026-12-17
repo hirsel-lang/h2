@@ -93,7 +93,7 @@ fn receipt_of(head: String, packages: String) -> String {
 }
 
 const HEAD: String =
-    "\"v\":2,\"command\":\"audit\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\""
+    "\"v\":2,\"command\":\"audit\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"error\":null"
 
 fn packages_with(row: String) -> String {
     let mut s = string.from(row)
@@ -356,6 +356,17 @@ pub fn a_malformed_receipt_is_refused() -> Result[(), String] {
         "/command",
     )?
     refused("a failed audit", swap(good, "\"exit\":0", "\"exit\":2"), "/exit")?
+    refused(
+        "a failed exit class",
+        swap(good, "\"exit_class\":\"ok\"", "\"exit_class\":\"refused\""),
+        "/exit_class",
+    )?
+    refused(
+        "an error in a successful envelope",
+        swap(good, "\"error\":null", "\"error\":{\"code\":\"registry_trust\"}"),
+        "/error",
+    )?
+    refused("no error field", swap(good, ",\"error\":null", ""), "/error")?
     refused("no packages", swap(good, "\"packages\":[", "\"package\":["), "/result/packages")?
     refused("packages at the top", swap(good, "\"result\":{", "\"results\":{"), "/result")?
     refused("a duplicate key", swap(good, "\"v\":2", "\"v\":2,\"v\":2"), "")?
