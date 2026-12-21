@@ -227,8 +227,8 @@ directly, give the calling task at least `task_bytes` of its own allowance.
     trailers-only or trailers, without its failure text, and its slot serves the next
     stream.
 
-`tools/check-packed` packs the package, binds it from `examples/consumer`, runs it and checks
-the authority card from `hirsel audit --json`. Every state-model export must reach nothing, each
+The `consumer` CI job packs the package, binds it from `examples/consumer`, runs it and checks
+the authority card from `hirsel audit --json` with `hirsel-lang/testing` `tools/consumer`. Every state-model export must reach nothing, each
 `conn` export must reach exactly the kinds listed above, and the verdict must equal the
 binding row. The consumer serves through both `serve` and `serve_connection` with a state
 value whose clock and `Tasks` the handler uses to answer.

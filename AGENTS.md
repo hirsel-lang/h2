@@ -2,7 +2,7 @@
 
 - Write "Hirsel" in prose. Commits use the maintainer's identity only and carry no AI
   attribution or trailers.
-- Check every change with `hirsel test . --test-timeout 300` and `tools/check-packed`. CI (`.github/workflows/laws.yml`) runs the same steps on the pinned
+- Check every change with `hirsel test . --test-timeout 300` and the packed consumer check in `examples/consumer`. CI (`.github/workflows/laws.yml`) runs the same steps on the pinned
   toolchain, checked against the release's SHA256SUMS.
 - The design is H2-DESIGN.md (one engine for both roles, one field-list representation, one
   refusal taxonomy). Do not add a step sum type, a frame-payload buffer, h2c, a priority
