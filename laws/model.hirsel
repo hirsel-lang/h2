@@ -237,7 +237,7 @@ fn show_act(a: Act, mut out: String) {
     }
     string.push(mut out, name)
     string.push(mut out, " ")
-    string.push_u64(mut out, int.widen(stream_id(k)))
+    std.string.push_uint(mut out, int.widen(stream_id(k)), 10, 0, '0')
     if end == Some(true) {
         string.push(mut out, " end")
     }
@@ -351,11 +351,11 @@ fn show_obs(o: Obs, mut out: String) {
         Ignored => string.push(mut out, "ignored"),
         StreamErr(c) => {
             string.push(mut out, "stream-error ")
-            string.push_u64(mut out, int.widen(c))
+            std.string.push_uint(mut out, int.widen(c), 10, 0, '0')
         },
         ConnErr(c) => {
             string.push(mut out, "conn-error ")
-            string.push_u64(mut out, int.widen(c))
+            std.string.push_uint(mut out, int.widen(c), 10, 0, '0')
         },
         Sent => string.push(mut out, "sent"),
         Refused => string.push(mut out, "refused"),

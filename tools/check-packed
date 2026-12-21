@@ -10,7 +10,7 @@ if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
     printf '%s\n' "$packed" >&2
     exit 1
 fi
-sed "s/@H2_ROOT@/$digest/" "$root/examples/consumer/hirsel.hcfg.in" > "$scratch/hirsel.hcfg"
+sed "s/@H2_ROOT@/$digest/" "$root/examples/consumer/hirsel.hdata.in" > "$scratch/hirsel.hdata"
 cp "$root/examples/consumer/main.hirsel" "$scratch/"
 hirsel lock "$scratch"
 hirsel run "$scratch" --locked --grant Tasks

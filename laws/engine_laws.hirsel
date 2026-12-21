@@ -167,24 +167,24 @@ fn draw_send_script(mut s: std.prop.Source) -> SendScript {
 
 fn show_send_script(sc: SendScript, mut out: String) {
     string.push(mut out, "iws ")
-    string.push_u64(mut out, int.widen(sc.iws))
+    std.string.push_uint(mut out, int.widen(sc.iws), 10, 0, '0')
     for op in sc.ops {
         match op {
             Send(i, n) => {
                 string.push(mut out, "; send ")
-                string.push_u64(mut out, i)
+                std.string.push_uint(mut out, i, 10, 0, '0')
                 string.push(mut out, " ")
-                string.push_u64(mut out, n)
+                std.string.push_uint(mut out, n, 10, 0, '0')
             },
             Update(t, inc) => {
                 string.push(mut out, "; window_update ")
-                string.push_u64(mut out, t)
+                std.string.push_uint(mut out, t, 10, 0, '0')
                 string.push(mut out, " ")
-                string.push_u64(mut out, int.widen(inc))
+                std.string.push_uint(mut out, int.widen(inc), 10, 0, '0')
             },
             Initial(v) => {
                 string.push(mut out, "; initial ")
-                string.push_u64(mut out, int.widen(v))
+                std.string.push_uint(mut out, int.widen(v), 10, 0, '0')
             },
         }
     }
@@ -1100,9 +1100,9 @@ fn draw_a4_script(mut s: std.prop.Source) -> A4Script {
 
 fn show_a4_script(sc: A4Script, mut out: String) {
     string.push(mut out, "cap ")
-    string.push_u64(mut out, sc.cap)
+    std.string.push_uint(mut out, sc.cap, 10, 0, '0')
     string.push(mut out, " ops ")
-    string.push_u64(mut out, list.len(sc.ops))
+    std.string.push_uint(mut out, list.len(sc.ops), 10, 0, '0')
 }
 
 fn check_a4_script(sc: A4Script) -> Result[(), String] {
@@ -1339,38 +1339,9 @@ pub fn engine_anti_dos_reset_malformed_and_data_frame_budgets() -> Result[(), St
 }
 
 // ---------------------------------------------------------------------------------------
-// A17: RFC 9218 Priority parsing, PRIORITY_UPDATE (0x10), and H2O high/low scheduler.
+// A17: RFC 9218 PRIORITY_UPDATE (0x10) and H2O high/low scheduler; http_wire owns parsing.
 @test
-pub fn absprio_rfc9218_parsing_and_scheduling_order() -> Result[(), String] {
-    // RFC 9218 §4 & RFC 8941 dictionary parsing oracle.
-    if http_wire.priority.parse(b"")
-        != http_wire.priority.Priority(urgency: 3, incremental: false) {
-        return fail(string.from("absprio"), string.from("empty field not default"))
-    }
-    if http_wire.priority.parse(b"u=0")
-        != http_wire.priority.Priority(urgency: 0, incremental: false) {
-        return fail(string.from("absprio"), string.from("u=0"))
-    }
-    if http_wire.priority.parse(b"u=7, i")
-        != http_wire.priority.Priority(urgency: 7, incremental: true) {
-        return fail(string.from("absprio"), string.from("u=7, i"))
-    }
-    if http_wire.priority.parse(b"i=?1, u=2;foo=bar, extra=\"a, b\", list=(1 2)")
-        != http_wire.priority.Priority(urgency: 2, incremental: true) {
-        return fail(string.from("absprio"), string.from("complex valid dictionary"))
-    }
-    if http_wire.priority.parse(b"u=1, u=5, i, i=?0")
-        != http_wire.priority.Priority(urgency: 5, incremental: false) {
-        return fail(string.from("absprio"), string.from("duplicate keys last-wins"))
-    }
-    if http_wire.priority.parse(b"u=8, i=?1")
-        != http_wire.priority.Priority(urgency: 3, incremental: true) {
-        return fail(string.from("absprio"), string.from("out-of-range u=8 not ignored"))
-    }
-    if http_wire.priority.parse(b"u=1, U=0")
-        != http_wire.priority.Priority(urgency: 3, incremental: false) {
-        return fail(string.from("absprio"), string.from("syntax error did not ignore field"))
-    }
+pub fn absprio_rfc9218_signals_and_scheduling_order() -> Result[(), String] {
     // Engine integration: Priority header, PRIORITY_UPDATE before and after HEADERS, and
     // caller set_priority on a mixed urgency set (RFC 9218 §7 oracle).
     let mut p = server(h2.limits(), 65535)

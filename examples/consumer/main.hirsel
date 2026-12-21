@@ -144,9 +144,9 @@ fn greet(app: App, take s: h2.conn.Stream) waits {
     let mut body = string.new()
     string.push(mut body, app.greeting)
     string.push_char(mut body, ' ')
-    string.push_u64(mut body, host.mono_ns(app.clock))
+    std.string.push_uint(mut body, host.mono_ns(app.clock), 10, 0, '0')
     string.push_char(mut body, ' ')
-    string.push_u64(mut body, n)
+    std.string.push_uint(mut body, n, 10, 0, '0')
     let mut head = result.unwrap(h2.hpack.fields(64, 1))
     field(mut head, ":status", "200")
     if let Ok(()) = h2.conn.respond(s, head, false) {

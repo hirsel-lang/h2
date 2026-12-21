@@ -1,0 +1,121 @@
+fn be(b: Bytes, at: u64, n: u64) -> u64 {
+    let mut v: u64 = 0
+    for k in 0u64 .. n {
+        v = v * 256 + int.widen(b[at + k])
+    }
+    v
+}
+
+fn put_be(mut out: Bytes, v: u64, n: u64) {
+    for k in 0u64 .. n {
+        list.push(mut out, int.narrow((v >> (8 * (n - 1 - k))) & 0xff))
+    }
+}
+
+/// The SHA-256 of f serialized as the generator serializes raw-data header lists.
+fn fields_digest(f: hpack.Fields, mut buf: Bytes) -> String {
+    list.clear(mut buf)
+    put_be(mut buf, hpack.count(f), 2)
+    for i in 0u64 .. hpack.count(f) {
+        let n = hpack.name(f, i)
+        let v = hpack.value(f, i)
+        put_be(mut buf, list.len(n), 2)
+        list.append(mut buf, n)
+        put_be(mut buf, list.len(v), 4)
+        list.append(mut buf, v)
+    }
+    std.digest.sha256_hex(buf)
+}
+
+/// Decodes each story of one encoder on a fresh decoder, block by block, against the
+/// raw-data header list digests; returns the number of blocks. header_table_size is the
+/// acknowledged SETTINGS_HEADER_TABLE_SIZE in force from that block on.
+fn decode_stories(
+    encoder: String,
+    rows: List[(String, u64, Bytes)],
+    expected: List[(String, List[String])],
+    mut bad: String,
+) -> u64 {
+    let mut blocks: u64 = 0
+    let mut out = result.unwrap(hpack.fields(65536, 256))
+    let mut buf: Bytes = list.new()
+    for (story, cases, wire) in rows {
+        let mut want: Option[u64] = None
+        for k in 0u64 .. list.len(expected) {
+            if expected[k].0 == story {
+                want = Some(k)
+            }
+        }
+        let Some(k) = want else {
+            string.push(mut bad, "\(encoder)/\(story):no-raw-data ")
+            continue
+        }
+        let mut d = hpack.decoder(65536)
+        let mut at: u64 = 0
+        for seq in 0u64 .. cases {
+            let size = be(wire, at, 4)
+            let len = be(wire, at + 4, 4)
+            at += 8
+            if size != 0xffffffff {
+                hpack.allow(mut d, size)
+            }
+            let ok = match hpack.decode(mut d, wire, at, at + len, 1 << 32, mut out) {
+                Ok(Whole) => fields_digest(out, mut buf) == expected[k].1[seq],
+                _ => false,
+            }
+            if !ok {
+                string.push(mut bad, "\(encoder)/\(story)#\(seq) ")
+            }
+            at += len
+            blocks += 1
+        }
+    }
+    blocks
+}
+
+/// RFC 7541: every block of the ported http2jp/hpack-test-case encoders' stories decodes,
+/// in order on one decoder per story, to the upstream raw-data header list.
+@test
+fn hpack_test_case_stories_decode_to_upstream_header_lists() -> Result[(), String] {
+    let expected = hpack_tc_headers.stories()
+    let mut blocks: u64 = 0
+    let mut bad = string.new()
+    blocks += decode_stories(
+        "haskell-http2-linear-huffman",
+        hpack_tc_haskell_http2_linear_huffman.stories(),
+        expected,
+        mut bad,
+    )
+    blocks += decode_stories(
+        "haskell-http2-static-huffman",
+        hpack_tc_haskell_http2_static_huffman.stories(),
+        expected,
+        mut bad,
+    )
+    blocks += decode_stories("nghttp2", hpack_tc_nghttp2.stories(), expected, mut bad)
+    blocks += decode_stories(
+        "nghttp2-16384-4096",
+        hpack_tc_nghttp2_16384_4096.stories(),
+        expected,
+        mut bad,
+    )
+    blocks += decode_stories(
+        "nghttp2-change-table-size",
+        hpack_tc_nghttp2_change_table_size.stories(),
+        expected,
+        mut bad,
+    )
+    blocks += decode_stories(
+        "swift-nio-hpack-plain-text",
+        hpack_tc_swift_nio_hpack_plain_text.stories(),
+        expected,
+        mut bad,
+    )
+    if !string.is_empty(bad) {
+        return Error(bad)
+    }
+    if blocks != 20070 {
+        return Error(string.from("the six ported encoders have 20070 blocks at 8a1406e"))
+    }
+    Ok(())
+}

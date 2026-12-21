@@ -23,7 +23,7 @@ if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
 fi
 mkdir "$scratch/consumer" "$scratch/run" "$scratch/run/docs"
 mv "$scratch/h2.hpkg" "$scratch/consumer/"
-sed "s/@H2_ROOT@/$digest/" "$root/examples/interop/hirsel.hcfg.in" > "$scratch/consumer/hirsel.hcfg"
+sed "s/@H2_ROOT@/$digest/" "$root/examples/interop/hirsel.hdata.in" > "$scratch/consumer/hirsel.hdata"
 cp "$root/examples/interop/main.hirsel" "$scratch/consumer/"
 hirsel lock "$scratch/consumer"
 run=$scratch/run

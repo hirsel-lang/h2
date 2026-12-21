@@ -67,7 +67,7 @@ pub fn feed(mut t: Twin, b: Bytes) {
             Error(e) => {
                 flush_run(mut t)
                 string.push(mut t.trace, "conn-error ")
-                string.push_u64(mut t.trace, int.widen(h2.code_wire(e.code)))
+                std.string.push_uint(mut t.trace, int.widen(h2.code_wire(e.code)), 10, 0, '0')
                 string.push(mut t.trace, "\n")
                 t.dead = true
                 return
@@ -99,11 +99,11 @@ fn flush_run(mut t: Twin) {
     }
     t.run = false
     string.push(mut t.trace, "data ")
-    string.push_u64(mut t.trace, int.widen(t.run_stream))
+    std.string.push_uint(mut t.trace, int.widen(t.run_stream), 10, 0, '0')
     string.push(mut t.trace, " ")
-    string.push_u64(mut t.trace, t.run_len)
+    std.string.push_uint(mut t.trace, t.run_len, 10, 0, '0')
     string.push(mut t.trace, " ")
-    string.push_u64(mut t.trace, t.run_hash)
+    std.string.push_uint(mut t.trace, t.run_hash, 10, 0, '0')
     string.push(mut t.trace, "\n")
     engine.consumed(mut t.c, mut t.pool, t.run_stream, t.run_len)
     let _ = engine.write_credit(mut t.c, mut t.pool, 1 << 20, mut t.out)
@@ -113,7 +113,7 @@ fn line(mut t: Twin, what: String, n: u64) {
     flush_run(mut t)
     string.push(mut t.trace, what)
     string.push(mut t.trace, " ")
-    string.push_u64(mut t.trace, n)
+    std.string.push_uint(mut t.trace, n, 10, 0, '0')
     string.push(mut t.trace, "\n")
 }
 
@@ -269,7 +269,7 @@ pub fn dummies(n: u64) -> String {
     let mut s = string.from("")
     for i in 0u64 .. n {
         string.push(mut s, "x-dummy")
-        string.push_u64(mut s, i)
+        std.string.push_uint(mut s, i, 10, 0, '0')
         string.push(mut s, ": ")
         for _ in 0u64 .. 4000 {
             string.push(mut s, "x")

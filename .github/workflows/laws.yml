@@ -18,12 +18,20 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@eeeda9776ad1305c35e17d9a0a47b491930e57c1
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
     with:
       paths: |
         .
         tools/audit
-      allow: '{".":"Net,Clock,Tasks,Secret"}'
+      tests: |
+        . --grant Tasks
+        tools/audit
+      package-store: vendor
+      required: |
+        hirsel.ai/h2@4/laws/hpack_test_case_stories_decode_to_upstream_header_lists
+        hirsel.ai/h2@4/laws/hpack_refuses_desyncing_blocks
+        hirsel.ai/h2@4/laws/absprio_rfc9218_signals_and_scheduling_order
+      floors: '{". --grant Tasks": 57, "tools/audit": 6}'
       checks: tools/check-packed
 
   interop:

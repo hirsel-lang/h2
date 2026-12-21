@@ -219,18 +219,18 @@ fn draw_script(mut s: std.prop.Source) -> Script {
 
 fn show_script(sc: Script, mut out: String) {
     string.push(mut out, "encoder ")
-    string.push_u64(mut out, sc.encoder_storage)
+    std.string.push_uint(mut out, sc.encoder_storage, 10, 0, '0')
     string.push(mut out, " decoder ")
-    string.push_u64(mut out, sc.decoder_storage)
+    std.string.push_uint(mut out, sc.decoder_storage, 10, 0, '0')
     for op in sc.ops {
         match op {
             Settings(n) => {
                 string.push(mut out, "; settings ")
-                string.push_u64(mut out, n)
+                std.string.push_uint(mut out, n, 10, 0, '0')
             },
             Block(fs) => {
                 string.push(mut out, "; block of ")
-                string.push_u64(mut out, list.len(fs))
+                std.string.push_uint(mut out, list.len(fs), 10, 0, '0')
             },
         }
     }
