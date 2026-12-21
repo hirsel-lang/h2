@@ -54,7 +54,7 @@ jobs:
         working-directory: examples/consumer
         run: |
           hirsel lock .
-          hirsel build . --frozen --grant Tasks -o check-consumer
+          hirsel test . --frozen --entry main --grant Tasks -o check-consumer
           ./check-consumer
           hirsel audit . --frozen --json > audit.json
       - name: Check the audit
