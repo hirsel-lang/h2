@@ -15,8 +15,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-packed=$(hirsel pack "$root" --output "$scratch/h2.hpkg")
-read -r _ _ digest <<< "$packed"
+packed=$(cd "$root" && hirsel pack . --frozen --package-store vendor -o .interop.hpkg)
+mv "$root/.interop.hpkg" "$scratch/h2.hpkg"
+read -r _ _ digest <<< "${packed%%$'\n'*}"
 if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
     printf '%s\n' "$packed" >&2
     exit 1
@@ -25,12 +26,13 @@ mkdir "$scratch/consumer" "$scratch/run" "$scratch/run/docs"
 mv "$scratch/h2.hpkg" "$scratch/consumer/"
 sed "s/@H2_ROOT@/$digest/" "$root/examples/interop/hirsel.hdata.in" > "$scratch/consumer/hirsel.hdata"
 cp "$root/examples/interop/main.hirsel" "$scratch/consumer/"
-hirsel lock "$scratch/consumer"
+(cd "$scratch/consumer" && hirsel lock .)
 run=$scratch/run
 local_net="Listen 127.0.0.1/32 1-65535;Connect 127.0.0.1/32 1-65535"
 build() { # build <output> [extra Net rules]
-    hirsel build "$scratch/consumer" --locked --grant "Net=$local_net$2" --grant Tasks \
-        --grant Clock --grant Random --grant Stdout --dir "$run" -o "$1"
+    (cd "$scratch/consumer" && hirsel build . --frozen --grant "Net=$local_net$2" --grant Tasks \
+        --grant Clock --grant Random --grant Stdout --dir "$run" -o out)
+    mv "$scratch/consumer/out" "$1"
 }
 build "$scratch/h2-serve" ""
 
