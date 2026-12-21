@@ -203,7 +203,7 @@ directly, give the calling task at least `task_bytes` of its own allowance.
 
 ## Laws
 
-`hirsel test . --locked --test-timeout 300` runs them all:
+`hirsel test . --all --locked --test-timeout 300` runs them all:
 
 - RFC 7541 Appendix C, transcribed.
 - HPACK refusals and the bomb bound.
