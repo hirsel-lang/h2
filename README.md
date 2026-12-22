@@ -227,6 +227,11 @@ tells the client that it can be sent again, and the connection goes on. `serve_c
 nothing to borrow from, so it advertises only the streams whose windows `task_bytes` holds;
 give it more `task_bytes` for more of them.
 
+By default `serve` advertises 26 streams and `serve_connection` 12. That suits a server with
+many connections. For one with few, busy connections, such as a proxy's or a backend's, set
+`task_bytes` to 8 MiB: `serve` then advertises about 110. Every connection reserves that much
+from the start, so lower `connections_max` to match.
+
 `serve` reserves `task_bytes + 4 * io_bytes` from its own allowance for each connection.
 It closes connections beyond `connections_max` on accept. When calling `serve_connection`
 directly, give the calling task at least `task_bytes` of its own allowance.
