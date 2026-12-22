@@ -529,6 +529,9 @@ const INIT_READ_BUF: u64 = 4096
 
 const DRAIN_MAX_BYTES: u64 = 2097152
 
+/// Commands handled between two looks at the clock and the writer.
+const TURN_COMMANDS: u64 = 32
+
 type Machine {
     role: h2.Role,
     o: Options,
@@ -556,7 +559,10 @@ type Machine {
     last_peer_ping: Option[u64],
     peer_ping_strikes: u64,
     closing: Option[(u64, Done)],
-    peer_goaway: Option[Error]
+    peer_goaway: Option[Error],
+    /// Streams given a piece since the last yield, and the latest of them.
+    fed: u64,
+    fed_last: u32
 }
 
 /// How a command leaves the loop: on, or ended with a result.
@@ -624,6 +630,11 @@ fn body_size(item: Item) -> u64 {
 /// Queues item on slot i's channel, holding it when the channel is full; held body bytes
 /// join the held body before them. False when the application dropped the stream.
 fn deliver(mut m: Machine, i: u64, take item: Item) -> bool {
+    let id = m.streams[i].id
+    if m.fed == 0 || m.fed_last != id {
+        m.fed += 1
+        m.fed_last = id
+    }
     let size = body_size(item)
     if deque.len(m.streams[i].held) == 0 {
         match channel.try_send(m.streams[i].tx, take item) {
@@ -1373,9 +1384,7 @@ fn client_keepalive(mut m: Machine, t: u64) -> Result[(), Error] {
 
 /// Timers: tick, the SETTINGS ACK deadline (RFC 9113 §6.5.3), keepalive, stream
 /// deadlines, and streams whose application side was dropped.
-fn on_time(mut m: Machine) -> Result[(), Error] waits {
-    let t = now(m)
-    expire_streams(mut m, t)
+fn on_time(mut m: Machine, t: u64) -> Result[(), Error] waits {
     if t >= m.tick_at {
         engine.tick(mut m.c)
         m.tick_at = int.saturating_add(t, TICK_NS)
@@ -1531,6 +1540,16 @@ fn next_wake(m: Machine) -> u64 {
     w
 }
 
+fn nothing(take _: ()) {}
+
+/// Lets every ready handler run before the output is written, so the answers to one read
+/// share a write. A woken task runs ahead of its siblings; a spawned one runs after them.
+fn give_way(mut m: Machine) waits {
+    if let Ok(take last) = task.try_spawn(m.tasks, bytes 0, (), nothing) {
+        let _ = task.join(take last)
+    }
+}
+
 /// Hands out to the writer when it is idle.
 fn flush(mut m: Machine, link: Link, until: Until) -> Result[(), Error] {
     if m.flight || list.len(m.out) == 0 {
@@ -1565,14 +1584,15 @@ fn run_machine[S: shareable + send](
     link: Link,
     inbox: Receiver[Inbox],
 ) -> Result[(), Error] waits {
+    let mut t = now(m)
     loop {
-        on_time(mut m)?
+        on_time(mut m, t)?
         // Encode application output only when this turn can hand it to the writer.
         // The deadline can discard anything still queued without rolling back HPACK.
         if !m.flight {
             pump(mut m)
         }
-        client_keepalive(mut m, now(m))?
+        client_keepalive(mut m, t)?
         sweep(mut m)
         flush(mut m, link, Never)?
         if settled(m) && !m.flight {
@@ -1584,16 +1604,31 @@ fn run_machine[S: shareable + send](
         } else {
             At(m.clock, wake)
         }
-        match channel.receive_until(inbox, until) {
-            Ok(take command) => {
-                expire_streams(mut m, now(m))
-                match on_command(mut m, serving, take command)? {
+        let mut received = channel.receive_until(inbox, until)
+        t = now(m)
+        m.fed = 0
+        expire_streams(mut m, t)
+        let mut left = TURN_COMMANDS
+        loop {
+            match take received {
+                Ok(take command) => match on_command(mut m, serving, take command)? {
                     Go => {},
                     Stop(take end) => return take end,
-                }
-            },
-            Error(Empty) => {},
-            Error(Closed) => return Error(Closed),
+                },
+                Error(Empty) if m.fed > 1 && !m.flight => {
+                    m.fed = 0
+                    give_way(mut m)
+                    t = now(m)
+                    expire_streams(mut m, t)
+                },
+                Error(Empty) => break,
+                Error(Closed) => return Error(Closed),
+            }
+            left -= 1
+            if left == 0 {
+                break
+            }
+            received = channel.try_receive(inbox)
         }
     }
 }
@@ -1816,6 +1851,8 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
         peer_ping_strikes: 0,
         closing: None,
         peer_goaway: None,
+        fed: 0,
+        fed_last: 0,
     )
     engine.start(mut m.c, mut m.out)
     if let Some(take ack) = take ready {
