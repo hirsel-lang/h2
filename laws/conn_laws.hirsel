@@ -3306,9 +3306,14 @@ fn handlers_wait_their_turn_for_room_and_a_silent_peer_loses_it(
     let mut a = room_peer(world.net, rooms.addr)?
     expect_order(mut a, 1, true, b"8", b'y', "one handler borrows everything")?
     let start = host.mono_ns(world.clock)
+    // Pause briefly in virtual time between orders so each handler enters widen before the
+    // next opens, fixing their turn order independently of handler scheduling.
     give_order(mut a, 3, true, b"d1")?
+    host.sleep_until(world.clock, host.mono_ns(world.clock) + 10000000)
     give_order(mut a, 5, true, b"5")?
+    host.sleep_until(world.clock, host.mono_ns(world.clock) + 10000000)
     give_order(mut a, 7, true, b"4")?
+    host.sleep_until(world.clock, host.mono_ns(world.clock) + 10000000)
     give_order(mut a, 9, true, b"3")?
     expect_answer(mut a, 3, b'!', "a deadline ends the wait")?
     if host.mono_ns(world.clock) - start > 2 * SECOND {
