@@ -2554,6 +2554,23 @@ fn forged_requests() -> List[Forged] {
         forged_with("other host", [(b"host", b"other.test")], false),
         forged_with("two hosts", [(b"host", b"example.test"), (b"host", b"example.test")], false),
         forged_with("transfer-encoding", [(b"transfer-encoding", b"chunked")], false),
+        forged_with("connection", [(b"connection", b"close")], false),
+        forged_with("keep-alive", [(b"keep-alive", b"timeout=5")], false),
+        forged_with("proxy-connection", [(b"proxy-connection", b"close")], false),
+        forged_with("upgrade", [(b"upgrade", b"h2c")], false),
+        forged_with("te beyond trailers", [(b"te", b"trailers, gzip")], false),
+        forged_with("te trailers", [(b"te", b"trailers")], true),
+        forged_with("uppercase last letter", [(b"x-abcdefghijklmnopqrstuvwxyZ", b"1")], false),
+        forged_with(
+            "names as long as the refused ones",
+            [
+                (b"expires", b"0"),
+                (b"user-agent", b"x"),
+                (b"x-forwarded-host", b"a.test"),
+                (b"if-modified-since", b"x"),
+            ],
+            true,
+        ),
         forged_with(
             "conflicting lengths",
             [(b"content-length", b"4"), (b"content-length", b"5")],
