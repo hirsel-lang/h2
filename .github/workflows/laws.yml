@@ -52,7 +52,9 @@ jobs:
         hirsel.ai/h2@4/conn/handlers_wait_their_turn_for_room_and_a_silent_peer_loses_it
         hirsel.ai/h2@4/conn/widened_room_is_back_when_the_handler_ends
         hirsel.ai/h2@4/conn/widened_room_is_capped_and_never_keeps_other_connections_out
-        hirsel.ai/h2@4/conn/a_peer_that_overruns_the_connection_window_gets_a_flow_control_error
+        hirsel.ai/h2@4/conn/a_peer_that_does_not_read_loses_lent_room_and_a_handler_at_work_keeps_it
+        hirsel.ai/h2@4/conn/every_advertised_stream_can_wait_for_room_and_a_small_request_does_not
+        hirsel.ai/h2@4/conn/idle_streams_keep_borrowed_room_until_another_connection_needs_it
         hirsel.ai/h2@4/conn/every_advertised_stream_can_upload_at_once_to_handlers_that_read_late
         hirsel.ai/h2@4/conn/room_lent_for_unread_bodies_is_back_when_the_streams_end
         hirsel.ai/h2@4/conn/uploads_a_small_server_cannot_hold_are_refused_unprocessed_and_the_rest_finish

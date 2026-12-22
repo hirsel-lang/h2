@@ -218,11 +218,14 @@ connection. The client disables push and advertises zero peer-initiated streams.
 
 A client may fill the window of every stream it has open before a handler reads, so the server
 counts that window against its budget when a request with a body arrives. `task_bytes` has room
-for about 12 such streams with the default options, and for the rest `serve` lends from its
-allowance and takes the room back once they have ended. When it cannot, that one request gets
-`REFUSED_STREAM`, which tells the client that it can be sent again, and the connection goes on.
-`serve_connection` has nothing to borrow from, so it advertises only the streams whose windows
-`task_bytes` holds; give it more `task_bytes` for more of them.
+for about 12 such streams with the default options, and for the rest `serve` lends up to an
+eighth of its allowance, or more while widened handlers leave it room, and takes the room back
+once they have ended. The connection window covers every advertised stream (and
+`connection_window`, if that is larger), so a handler that does not read holds up no other
+stream. When the server has nothing to lend, that one request gets `REFUSED_STREAM`, which
+tells the client that it can be sent again, and the connection goes on. `serve_connection` has
+nothing to borrow from, so it advertises only the streams whose windows `task_bytes` holds;
+give it more `task_bytes` for more of them.
 
 `serve` reserves `task_bytes + 4 * io_bytes` from its own allowance for each connection.
 It closes connections beyond `connections_max` on accept. When calling `serve_connection`
@@ -244,13 +247,24 @@ by itself when they do not fit. If there is no room, `next` returns `Stream(id, 
 those bytes are lost, and the handler can still answer.
 
 When other handlers of the connection hold the room, `widen` waits its turn, until the stream's
-deadline, and flow control holds the peer back meanwhile. A handler that already holds such room
-never waits, so ask for all of it at once. While others wait, a peer that has the room has to send
-64 KiB a second. Once it is 10 seconds behind, `next` returns `NoRoom` to its handler and the
-unused room goes to the next in line. `widen` returns `NoRoom` at once, and changes nothing, for
-more than a connection can ever hold, when other connections hold the server's room, and when the
-connection cannot carry one more that waits: with the default options at most 14 wait. Only the
-work that asked for more is refused, never a request that fits `handler_bytes`.
+deadline, and flow control holds the peer back meanwhile. As many can wait as the server
+advertises streams, and requests that fit `handler_bytes` go on beside them. A handler that
+already holds such room never waits, so ask for all of it at once. `widen` returns `NoRoom` at
+once, and changes nothing, for more than a connection can ever hold and when other connections
+hold the server's room.
+
+A peer cannot keep room that others want by standing still. While handlers wait for room, or
+for 15 seconds after the server had none left for a request, a peer has to send or read
+64 KiB a second on a stream that keeps such room. Once it is 10 seconds behind:
+
+- If it owes the request, `next` returns `NoRoom` to a widened handler, and its unused room goes
+  to the next in line. If the handler still holds room 10 seconds later, the stream is reset.
+- If it does not read the response, the stream is reset.
+- If only the stream's window takes room the server lent, the stream is reset, but no more of
+  them than the connection's own `task_bytes` cannot hold.
+
+The reset is `ENHANCE_YOUR_CALM`. Time that a handler spends at work never counts against its
+peer, and while nobody wants the room a stream can stay idle for as long as it likes.
 
 ## Laws
 

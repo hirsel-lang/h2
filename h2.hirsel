@@ -133,7 +133,7 @@ pub type Tuning: key {
     header_table_size: u64,
     /// Advertised SETTINGS_INITIAL_WINDOW_SIZE: each stream's receive window.
     initial_window_size: u64,
-    /// Our connection receive window.
+    /// Our connection receive window. conn raises a server's to cover every advertised stream.
     connection_window: u64,
     /// Advertised SETTINGS_MAX_FRAME_SIZE.
     max_frame_size: u64,

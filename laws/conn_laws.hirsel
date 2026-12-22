@@ -3022,8 +3022,8 @@ const MIB: u64 = 1048576
 const SECOND: u64 = 1000000000
 
 /// Reads one order per body byte: a digit widens by that many MiB, fills them, holds them
-/// and answers y, or n for NoRoom; d sets a deadline a second away; x fails; a dot ends the
-/// response. Trailers end it too, and the handler then goes on for three seconds and 10 ms
+/// and answers y, or n for NoRoom; d sets a deadline a second away; w writes 128 KiB of w; s
+/// works for 20 seconds and answers s; x fails; a dot ends the response. Trailers end it too, and the handler then goes on for three seconds and 10 ms
 /// for each stream id.
 fn room_handler(clock: Clock, take initial: Stream) waits {
     let mut s = take initial
@@ -3057,6 +3057,21 @@ fn room_handler(clock: Clock, take initial: Stream) waits {
             }
             if order == b'd' {
                 let _ = set_deadline(mut s, host.mono_ns(clock) + SECOND, Reset(Cancel))
+                continue
+            }
+            if order == b'w' {
+                let mut part: Bytes = list.new()
+                for _ in 0u64 .. 8192 {
+                    list.push(mut part, b'w')
+                }
+                for _ in 0u64 .. 16 {
+                    let _ = write(s, part, false)
+                }
+                continue
+            }
+            if order == b's' {
+                host.sleep_until(clock, host.mono_ns(clock) + 20 * SECOND)
+                let _ = write(s, b"s", false)
                 continue
             }
             let size: u64 = MIB * int.widen(order - b'0')
@@ -3317,6 +3332,150 @@ fn handlers_wait_their_turn_for_room_and_a_silent_peer_loses_it(
     }
     expect_answer(mut a, 9, b'y', "the last one, once the next is gone")?
     let _ = take a
+    stop_rooms(take rooms)
+    let _ = take world
+    Ok(())
+}
+
+// One handler has all the room, all others but one wait for it, and that one is answered
+// before any of them. Each in turn then gets the room, and nothing waits for a timer.
+@test
+fn every_advertised_stream_can_wait_for_room_and_a_small_request_does_not(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let world = law_world_with(tasks, room_config())
+    let rooms = start_rooms(world, tasks, 24 * MIB, room_handler)?
+    let mut a = room_peer(world.net, rooms.addr)?
+    let last = 2 * advertised_streams(mut a.read)? - 1
+    let begun = host.mono_ns(world.clock)
+    expect_order(mut a, 1, true, b"8", b'y', "one handler borrows everything")?
+    let mut id: u32 = 3
+    while id < last {
+        give_order(mut a, id, true, b"8")?
+        id += 2
+    }
+    give_order(mut a, last, true, b".")?
+    expect_answer(mut a, last, b'.', "a small request beside those that wait")?
+    id = 1
+    while id < last {
+        give_order(mut a, id, false, b".")?
+        let mut left: u64 = if id + 2 < last {
+            2
+        } else {
+            1
+        }
+        while left > 0 {
+            let (stream, answer) = next_answer(mut a)?
+            if (stream, answer) != (id, b'.') && (stream, answer) != (id + 2, b'y') {
+                return Error("answer \(answer) on stream \(stream) at the turn of \(id)")
+            }
+            left -= 1
+        }
+        id += 2
+    }
+    if host.mono_ns(world.clock) != begun {
+        return Error("a handler waited for a timer, not for its turn")
+    }
+    let _ = take a
+    stop_rooms(take rooms)
+    let _ = take world
+    Ok(())
+}
+
+// A peer that does not read its response loses the room others wait for after 10 seconds. A
+// handler that is at work for longer keeps it, though its peer has nothing to send meanwhile.
+@test
+fn a_peer_that_does_not_read_loses_lent_room_and_a_handler_at_work_keeps_it(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let world = law_world_with(tasks, room_config())
+    let rooms = start_rooms(world, tasks, 24 * MIB, room_handler)?
+    let mut a = room_peer(world.net, rooms.addr)?
+    // Its other streams may go on: the connection's window is open, only stream 1's is not.
+    let mut more: Bytes = list.new()
+    put_u32(mut more, 1048576)
+    if let Error(_) = put(mut a.write, raw_frame(8, 0, 0, more)) {
+        return Error("the client could not open its connection window")
+    }
+    expect_order(mut a, 1, true, b"8w", b'y', "the first handler borrows everything")?
+    let start = host.mono_ns(world.clock)
+    give_order(mut a, 3, true, b"8")?
+    let mut reset = false
+    loop {
+        match next_answer(mut a)? {
+            (1, b'w') => {},
+            (1, b'!') => {
+                reset = true
+            },
+            (3, b'y') => break,
+            (stream, answer) => return Error("answer \(answer) on stream \(stream)"),
+        }
+    }
+    let waited = host.mono_ns(world.clock) - start
+    if waited < 9 * SECOND || waited > 13 * SECOND {
+        return Error("a peer that does not read kept the others waiting for \(waited) ns")
+    }
+    if !reset {
+        expect_answer(mut a, 1, b'!', "the stream of the peer that does not read")?
+    }
+    give_order(mut a, 3, false, b"s")?
+    give_order(mut a, 5, true, b"8")?
+    expect_answer(mut a, 3, b's', "a handler at work for 20 seconds")?
+    expect_order(mut a, 3, false, b".", b'.', "its response")?
+    expect_answer(mut a, 5, b'y', "the next in line")?
+    let _ = take a
+    stop_rooms(take rooms)
+    let _ = take world
+    Ok(())
+}
+
+// The windows of a client's idle streams take room from the server. It stays theirs until
+// another connection is refused, and then those that the client's own connection can pay for
+// go on.
+@test
+fn idle_streams_keep_borrowed_room_until_another_connection_needs_it(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let world = law_world_with(tasks, room_config())
+    let rooms = start_rooms(world, tasks, 16 * MIB, room_handler)?
+    // Three connections cost less than 7 MiB. The windows of two clients' streams borrow 3 MiB
+    // more, which leaves less than the 8 that a third client asks for.
+    let mut a = room_peer(world.net, rooms.addr)?
+    let mut c = room_peer(world.net, rooms.addr)?
+    let count = advertised_streams(mut a.read)?
+    for i in 0u32 .. count - 1 {
+        give_order(mut a, 2 * i + 1, true, b"")?
+        give_order(mut c, 2 * i + 1, true, b"")?
+    }
+    host.sleep_until(world.clock, host.mono_ns(world.clock) + 30 * SECOND)
+    expect_order(mut a, 2 * count - 1, true, b".", b'.', "nobody else wants room")?
+    let mut b = room_peer(world.net, rooms.addr)?
+    expect_order(mut b, 1, true, b"8", b'n', "while the others' streams are open")?
+    host.sleep_until(world.clock, host.mono_ns(world.clock) + 13 * SECOND)
+    expect_order(mut b, 1, false, b"8", b'y', "13 seconds later")?
+    if let Error(_) = put(mut a.write, raw_frame(6, 0, 0, b"finished")) {
+        return Error("the idle client's connection ended")
+    }
+    let mut ended: u32 = 0
+    loop {
+        let Ok(take f) = read_frame(mut a.read) else {
+            return Error("the idle client's connection ended")
+        }
+        // The answered stream ended before its request did.
+        if f.kind == 3 && f.stream != 2 * count - 1 {
+            if get_u32(f.payload, 0) != 11 {
+                return Error("an idle stream was reset with \(get_u32(f.payload, 0))")
+            }
+            ended += 1
+        }
+        if f.kind == 6 {
+            break
+        }
+    }
+    if ended == 0 || ended + 8 > count {
+        return Error("\(ended) of \(count) idle streams were reset")
+    }
+    let _ = (take a, take b, take c)
     stop_rooms(take rooms)
     let _ = take world
     Ok(())
@@ -3598,47 +3757,6 @@ fn uploads_a_small_server_cannot_hold_are_refused_unprocessed_and_the_rest_finis
     let count: u64 = int.widen(advertised_streams(mut a.read)?)
     if upload_all(mut a, count, 60000)? == 0 {
         return Error("a server of 3 MiB accepted \(count) uploads it cannot hold")
-    }
-    let _ = take a
-    stop_rooms(take rooms)
-    let _ = take world
-    Ok(())
-}
-
-// RFC 9113 §6.9.1: a peer that sends more than the connection's window gets
-// FLOW_CONTROL_ERROR, however much of it is still unread.
-@test
-fn a_peer_that_overruns_the_connection_window_gets_a_flow_control_error(
-    tasks: Tasks,
-) -> Result[(), String] waits {
-    let world = law_world_with(tasks, room_config())
-    let rooms = start_rooms(world, tasks, 24 * MIB, late_handler)?
-    let mut a = room_peer(world.net, rooms.addr)?
-    let streams: u64 = int.widen(advertised_streams(mut a.read)?)
-    let mut open: List[Upload] = list.new()
-    let over = options().tuning.connection_window / 65535 + 1
-    if over > streams {
-        return Error("the advertised streams cannot fill the connection's window")
-    }
-    for i in 0u64 .. over {
-        let id: u32 = int.narrow(2 * i + 1)
-        if let Error(_) = put(mut a.write, raw_frame(1, 4, id, get_head())) {
-            return Error("the connection ended before the uploads")
-        }
-        list.push(mut open, Upload(id, sent: 0, window: 65535))
-    }
-    let mut unlimited = over * 65535
-    while let Ok(true) = send_some(mut a, mut open, mut unlimited, 65535) {}
-    loop {
-        let Ok(take f) = read_frame(mut a.read) else {
-            return Error("the connection ended without GOAWAY")
-        }
-        if f.kind == 7 {
-            if get_u32(f.payload, 4) == 3 {
-                break
-            }
-            return Error("GOAWAY with code \(get_u32(f.payload, 4))")
-        }
     }
     let _ = take a
     stop_rooms(take rooms)
