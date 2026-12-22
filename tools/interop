@@ -31,7 +31,7 @@ run=$scratch/run
 local_net="Listen 127.0.0.1/32 1-65535;Connect 127.0.0.1/32 1-65535"
 build() { # build <output> [extra Net rules]
     (cd "$scratch/consumer" && hirsel build . --frozen --grant "Net=$local_net$2" --grant Tasks --grant Cores=2 \
-        --grant Clock --grant Random --grant Stdout --dir "$run" -o out)
+        --grant Clock --grant Random --grant Stdout --grant Stderr --dir "$run" -o out)
     mv "$scratch/consumer/out" "$1"
 }
 build "$scratch/h2-serve" ""

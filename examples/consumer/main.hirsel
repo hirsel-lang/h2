@@ -197,6 +197,7 @@ fn make(take seed: Seed, _index: u64) -> Option[(h2.conn.Options, App)] waits {
 }
 
 fn run_server(take job: ServerJob) -> Result[(), h2.conn.Error] waits {
+    let (err, _) = provide.stderr(bytes 0, None)
     let ServerJob(listener: take l, tasks, clock, control: take control) = take job
     let limits = h2.conn.ServerLimits(
         units: 2,
@@ -210,6 +211,7 @@ fn run_server(take job: ServerJob) -> Result[(), h2.conn.Error] waits {
         [take l],
         clock,
         tasks,
+        err,
         list.new(),
         limits,
         take control,

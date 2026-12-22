@@ -20,12 +20,40 @@ pub type Control: send {
 pub fn serve_socket[S: shareable + send](
     tasks: Tasks,
     clock: Clock,
+    err: Stderr,
     take socket: Socket,
     take server: Option[std.https.Server],
     take o: Options,
     take state: Arc[S],
     handler: fn(S, take Stream) waits,
     take stop: Receiver[Until],
+) -> Result[(), Error] waits {
+    let (take reports, take _logger) = diagnostics(tasks, clock, err)?
+    socket_on(
+        tasks,
+        clock,
+        take reports,
+        take socket,
+        take server,
+        take o,
+        take state,
+        handler,
+        take stop,
+        None,
+    )
+}
+
+fn socket_on[S: shareable + send](
+    tasks: Tasks,
+    clock: Clock,
+    take reports: core.Client[FailureReport],
+    take socket: Socket,
+    take server: Option[std.https.Server],
+    take o: Options,
+    take state: Arc[S],
+    handler: fn(S, take Stream) waits,
+    take stop: Receiver[Until],
+    take lender: Option[Lender],
 ) -> Result[(), Error] waits {
     let limits = funded_limits(o, Server)
     let secured = option.is_some(server)
@@ -36,9 +64,15 @@ pub fn serve_socket[S: shareable + send](
             accept_h2(take socket, held, until)?
         },
     }
+    let lend_max = if option.is_some(lender) {
+        LENT_MAX
+    } else {
+        beyond(o)
+    }
     serve_transport(
         tasks,
         clock,
+        take reports,
         limits,
         secured,
         take r,
@@ -46,12 +80,30 @@ pub fn serve_socket[S: shareable + send](
         take o,
         Serving(state: take state, run: handler),
         Some(take stop),
+        take lender,
+        lend_max,
     )
 }
 
 type Material: cross = DnsName(String) | CertificateDer(Bytes) | PrivateKey(Secret[Bytes])
 
-type Work: cross = OpenSocket(Socket) | Reap(u64) | Drain(u64)
+type Work: cross =
+    OpenSocket(Socket)
+    | Reap(u64)
+    | Drain(u64)
+    | Borrow(u64, u64)
+    | Returned(u64, u64)
+
+fn adjust(l: Lender, take change: Work) -> Result[(), Error] waits {
+    if let Error(_) = conn.send(l.tx, take change) {
+        return Error(Closed)
+    }
+    match conn.receive(l.answers) {
+        Ok(None) => Ok(()),
+        Ok(Some(c)) => Error(NoRoom(c)),
+        Error(_) => Error(Closed),
+    }
+}
 
 type Notice: cross =
     Install(core.Client[Material])
@@ -72,6 +124,7 @@ type Launch[X: cross, S: shareable + send]: cross {
     room: u64,
     events: core.Client[Notice],
     life: core.Client[()],
+    reports: core.Client[FailureReport],
     seed: X,
     make: fn(take X, u64) -> Option[(Options, S)] waits,
     handler: fn(S, take Stream) waits,
@@ -136,8 +189,8 @@ fn generation(
     std.https.server(take identities)
 }
 
-// Each charged socket occupies at most one queue slot, either OpenSocket or Reap.
-// The extra slot is reserved for Drain, even when every child ends at once.
+// Even if a connection dies with one unanswered loan request, Reap must fit.
+// Reserve two slots per socket and one for Drain.
 resource type Completion: send {
     to: core.Client[Work],
     id: u64,
@@ -152,7 +205,9 @@ type SocketJob[S: shareable + send]: send {
     clock: Clock,
     o: Options,
     serving: Serving[S],
+    reports: core.Client[FailureReport],
     stop: Receiver[Until],
+    answers: core.Inbox[Option[Capacity]],
     done: Completion,
 }
 
@@ -164,11 +219,24 @@ fn run_socket[S: shareable + send](take job: SocketJob[S]) waits {
         clock,
         o: take o,
         serving: take serving,
+        reports: take reports,
         stop: take stop,
+        answers: take answers,
         done: take done,
     ) = take job
     let Serving(state: take state, run) = take serving
-    let _ = serve_socket(tasks, clock, take socket, take server, take o, take state, run, take stop)
+    let _ = socket_on(
+        tasks,
+        clock,
+        take reports,
+        take socket,
+        take server,
+        take o,
+        take state,
+        run,
+        take stop,
+        Some(Lender(tx: conn.client(done.to), answers: take answers, index: done.id)),
+    )
     drop(take done)
 }
 
@@ -176,6 +244,21 @@ type Active {
     id: u64,
     stop: Sender[Until],
     child: Task[()],
+    borrowed: u64,
+    replies: core.Client[Option[Capacity]],
+}
+
+fn borrow(mut c: Active, mut borrowed: u64, most: u64, n: u64) -> Option[Capacity] {
+    let left = most - borrowed
+    if n > left {
+        return Some(Capacity(requested: n, available: left))
+    }
+    if let Error(refused) = task.widen(mut c.child, bytes n) {
+        return Some(refused)
+    }
+    c.borrowed += n
+    borrowed += n
+    None
 }
 
 fn run_unit[X: cross, S: shareable + send](take launch: Launch[X, S]) -> bool waits {
@@ -188,6 +271,7 @@ fn run_unit[X: cross, S: shareable + send](take launch: Launch[X, S]) -> bool wa
         room,
         events: take events,
         life: take life,
+        reports: take reports,
         seed: take seed,
         make,
         handler,
@@ -213,12 +297,14 @@ fn run_unit[X: cross, S: shareable + send](take launch: Launch[X, S]) -> bool wa
     let opened: Result[
         (core.Client[Work], core.Inbox[Work]),
         Capacity,
-    ] = conn.new(limits.connections_per_unit + 1, bytes 0)
+    ] = conn.new(2 * limits.connections_per_unit + 1, bytes 0)
     let Ok((take to, take inbox)) = take opened else {
         return false
     }
     let serving = Serving(state: arc.new(take state), run: handler)
     let mut live: List[Active] = list.with_capacity(limits.connections_per_unit)
+    let lendable = limits.unit_bytes / LENT_SHARE
+    let mut borrowed = 0u64
     let mut next = 0u64
     let mut draining = false
     if budget >= limits.unit_bytes || !result.is_ok(conn.send(events, Online(conn.client(to)))) {
@@ -235,15 +321,32 @@ fn run_unit[X: cross, S: shareable + send](take launch: Launch[X, S]) -> bool wa
                     let _ = channel.try_send(c.stop, At(clock, at))
                 }
             },
+            Borrow(id, n) => for j in 0u64 .. list.len(live) {
+                if live[j].id == id {
+                    let refused = borrow(mut live[j], mut borrowed, lendable, n)
+                    let _ = conn.try_send(live[j].replies, refused)
+                    break
+                }
+            },
+            Returned(id, n) => for j in 0u64 .. list.len(live) {
+                if live[j].id == id {
+                    live[j].borrowed -= n
+                    borrowed -= n
+                    let _ = conn.try_send(live[j].replies, None)
+                    break
+                }
+            },
             Reap(id) => {
                 for j in 0u64 .. list.len(live) {
                     if live[j].id == id {
                         let Active(
                             id: _,
-                            stop: _,
+                            borrowed: held,
                             child: take child,
+                            ..,
                         ) = list.swap_remove(mut live, j)
                         let _ = task.join(take child)
+                        borrowed -= held
                         if !draining {
                             let _ = conn.send(events, Released(index))
                         }
@@ -260,6 +363,14 @@ fn run_unit[X: cross, S: shareable + send](take launch: Launch[X, S]) -> bool wa
                     None => None,
                 }
                 let (take stop, take rx): (Sender[Until], Receiver[Until]) = channel.new(1)
+                let pair: Result[
+                    (core.Client[Option[Capacity]], core.Inbox[Option[Capacity]]),
+                    Capacity,
+                ] = conn.new(1, bytes 0)
+                let Ok((take replies, take answers)) = take pair else {
+                    let _ = conn.send(events, Released(index))
+                    continue
+                }
                 let Ok(take done) = Completion(to: conn.client(to), id: next) else {
                     return false
                 }
@@ -270,13 +381,24 @@ fn run_unit[X: cross, S: shareable + send](take launch: Launch[X, S]) -> bool wa
                     clock,
                     o: clone(o),
                     serving: share_serving(serving),
+                    reports: conn.client(reports),
                     stop: take rx,
+                    answers: take answers,
                     done: take done,
                 )
                 match task.try_spawn(tasks, bytes budget, take job, run_socket) {
                     Ok(
                         take child,
-                    ) => list.push(mut live, Active(id: next, stop: take stop, child: take child)),
+                    ) => list.push(
+                        mut live,
+                        Active(
+                            id: next,
+                            stop: take stop,
+                            child: take child,
+                            borrowed: 0,
+                            replies: take replies,
+                        ),
+                    ),
                     Error((_, take rejected)) => {
                         let SocketJob(done: take token, ..) = take rejected
                         let Completion(to: _, id: _) = take token
@@ -452,6 +574,7 @@ pub fn serve[X: cross, S: shareable + send](
     take listeners: List[Listener],
     clock: Clock,
     tasks: Tasks,
+    err: Stderr,
     take identities: List[std.https.Identity],
     limits: ServerLimits,
     take control: Control,
@@ -471,6 +594,7 @@ pub fn serve[X: cross, S: shareable + send](
         return Error(Closed)
     }
     let Control(cores: take placement, ready: take ready, stop: take stop) = take control
+    let (take reports, take _logger) = diagnostics(tasks, clock, err)?
     let start_by = int.saturating_add(host.mono_ns(clock), limits.startup_ns)
     let mut parts = 0u64
     let mut room = 0u64
@@ -511,6 +635,7 @@ pub fn serve[X: cross, S: shareable + send](
             room,
             events: conn.client(tx),
             life: take life,
+            reports: conn.client(reports),
             seed: take seed,
             make,
             handler,
