@@ -48,6 +48,7 @@ jobs:
         hirsel.ai/h2@4/conn/reading_a_queued_head_unblocks_data_and_request_trailers
         hirsel.ai/h2@4/conn/rfc9218_priority_orders_data_on_the_wire
         hirsel.ai/h2@4/conn/two_phase_goaway_completes_accepted_streams_and_caps_ping_at_one_second
+        hirsel.ai/h2@4/conn/handlers_wait_their_turn_for_room_and_a_silent_peer_loses_it
         hirsel.ai/h2@4/conn/widened_room_is_back_when_the_handler_ends
         hirsel.ai/h2@4/conn/widened_room_is_capped_and_never_keeps_other_connections_out
         hirsel.ai/h2@4/laws/absprio_rfc9218_signals_and_scheduling_order

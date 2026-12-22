@@ -228,8 +228,16 @@ A handler that needs more than `handler_bytes` for one request calls `widen(s, n
 task that calls `serve`; under `serve_connection` it is what the calling task has beyond
 `task_bytes`. The handlers of one connection can hold 8 MiB of it at once, and all connections
 of one `serve` together half of its allowance, so widened handlers alone never keep a new
-connection out. When there is none to spare, `widen` returns `NoRoom` and changes nothing: only
-the work that asked for more is refused, never a request that fits `handler_bytes`.
+connection out.
+
+When other handlers of the connection hold the room, `widen` waits its turn, until the stream's
+deadline, and flow control holds the peer back meanwhile. A handler that already holds such room
+never waits, so ask for all of it at once. While others wait, a peer that has the room has to send
+64 KiB a second. Once it is 10 seconds behind, `next` returns `NoRoom` to its handler and the
+unused room goes to the next in line. `widen` returns `NoRoom` at once, and changes nothing, for
+more than a connection can ever hold, when other connections hold the server's room, and when the
+connection cannot carry one more that waits: with the default options at most 14 wait. Only the
+work that asked for more is refused, never a request that fits `handler_bytes`.
 
 ## Laws
 

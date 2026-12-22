@@ -3019,9 +3019,13 @@ fn one_way_black_hole_keepalive_and_abort_fail_fast_and_recover(
 // connection and half of the budget for all of them, and is back when the handler ends.
 const MIB: u64 = 1048576
 
+const SECOND: u64 = 1000000000
+
 /// Reads one order per body byte: a digit widens by that many MiB, fills them, holds them
-/// and answers y, or n for NoRoom; x fails; a dot ends the response.
-fn room_handler(_clock: Clock, take s: Stream) waits {
+/// and answers y, or n for NoRoom; d sets a deadline a second away; x fails; a dot ends the
+/// response.
+fn room_handler(clock: Clock, take initial: Stream) waits {
+    let mut s = take initial
     let Ok(Head(..)) = next(s) else {
         return
     }
@@ -3039,6 +3043,10 @@ fn room_handler(_clock: Clock, take s: Stream) waits {
             if order == b'.' {
                 let _ = write(s, b"", true)
                 return
+            }
+            if order == b'd' {
+                let _ = set_deadline(mut s, host.mono_ns(clock) + SECOND, Reset(Cancel))
+                continue
             }
             let size: u64 = MIB * int.widen(order - b'0')
             let mut answer: Bytes = list.new()
@@ -3093,9 +3101,13 @@ fn room_peer(n: Net, addr: Addr) -> Result[RoomPeer, String] waits {
     Ok(take p)
 }
 
-/// Sends orders on stream, after its request head if first; returns the response's next
-/// DATA byte, ! for a reset, or . for its end.
-fn order(mut p: RoomPeer, stream: u32, first: bool, orders: Bytes) -> Result[u8, String] waits {
+/// Sends orders on stream, after its request head if first.
+fn give_order(
+    mut p: RoomPeer,
+    stream: u32,
+    first: bool,
+    orders: Bytes,
+) -> Result[(), String] waits {
     let mut out: Bytes = list.new()
     if first {
         list.append(mut out, raw_frame(1, 4, stream, get_head()))
@@ -3104,27 +3116,49 @@ fn order(mut p: RoomPeer, stream: u32, first: bool, orders: Bytes) -> Result[u8,
     if let Error(_) = put(mut p.write, out) {
         return Error("the connection of stream \(stream) is gone")
     }
+    Ok(())
+}
+
+/// The next answer on any stream: a DATA byte, ! for a reset, or . for the response's end.
+fn next_answer(mut p: RoomPeer) -> Result[(u32, u8), String] waits {
     loop {
         let Ok(take f) = read_frame(mut p.read) else {
-            return Error("the connection ended before stream \(stream) answered")
+            return Error("the connection ended before an answer")
         }
         if f.kind == 7 {
-            return Error("GOAWAY before stream \(stream) answered")
-        }
-        if f.stream != stream {
-            continue
+            return Error("GOAWAY before an answer")
         }
         if f.kind == 3 {
-            return Ok(b'!')
+            return Ok((f.stream, b'!'))
         }
         if f.kind == 0 {
             if list.len(f.payload) != 0 {
-                return Ok(f.payload[0])
+                return Ok((f.stream, f.payload[0]))
             }
             if f.flags & 1 != 0 {
-                return Ok(b'.')
+                return Ok((f.stream, b'.'))
             }
         }
+    }
+}
+
+/// Sends orders as give_order does; returns that stream's next answer.
+fn order(mut p: RoomPeer, stream: u32, first: bool, orders: Bytes) -> Result[u8, String] waits {
+    give_order(mut p, stream, first, orders)?
+    loop {
+        let (id, answer) = next_answer(mut p)?
+        if id == stream {
+            return Ok(answer)
+        }
+    }
+}
+
+fn expect_answer(mut p: RoomPeer, stream: u32, want: u8, step: String) -> Result[(), String] waits {
+    let (id, got) = next_answer(mut p)?
+    if id == stream && got == want {
+        Ok(())
+    } else {
+        Error("\(step): answer \(got) on stream \(id), expected \(want) on \(stream)")
     }
 }
 
@@ -3180,7 +3214,7 @@ fn widened_room_is_capped_and_never_keeps_other_connections_out(
     let rooms = start_rooms(world, tasks, 24 * MIB)?
     let mut a = room_peer(world.net, rooms.addr)?
     expect_order(mut a, 1, true, b"8", b'y', "one connection borrows 8 MiB")?
-    expect_order(mut a, 3, true, b"1", b'n', "the same connection asks for more")?
+    expect_order(mut a, 3, true, b"9", b'n', "more than one connection ever borrows")?
     expect_order(mut a, 3, false, b".", b'.', "the refused handler answers")?
     let mut b = room_peer(world.net, rooms.addr)?
     expect_order(mut b, 1, true, b"5", b'n', "past half of the server's budget")?
@@ -3226,6 +3260,51 @@ fn widened_room_is_back_when_the_handler_ends(tasks: Tasks) -> Result[(), String
     Ok(())
 }
 
+// Handlers of one connection wait for each other's room in turn. A deadline ends the wait,
+// and a peer that sends nothing for the room it has keeps the others waiting 10 seconds.
+@test
+fn handlers_wait_their_turn_for_room_and_a_silent_peer_loses_it(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let world = law_world_with(tasks, room_config())
+    let rooms = start_rooms(world, tasks, 24 * MIB)?
+    let mut a = room_peer(world.net, rooms.addr)?
+    expect_order(mut a, 1, true, b"8", b'y', "one handler borrows everything")?
+    let start = host.mono_ns(world.clock)
+    give_order(mut a, 3, true, b"d1")?
+    give_order(mut a, 5, true, b"5")?
+    give_order(mut a, 7, true, b"4")?
+    give_order(mut a, 9, true, b"3")?
+    expect_answer(mut a, 3, b'!', "a deadline ends the wait")?
+    if host.mono_ns(world.clock) - start > 2 * SECOND {
+        return Error("the waiting handler outlived its deadline")
+    }
+    // The room goes on before the silent stream's reset is written, or after.
+    let one = next_answer(mut a)?
+    let other = next_answer(mut a)?
+    if !(one == (1, b'!') && other == (5, b'y') || one == (5, b'y') && other == (1, b'!')) {
+        return Error("the silent peer's room did not go to the first in line")
+    }
+    let waited = host.mono_ns(world.clock) - start
+    if waited < 9 * SECOND || waited > 12 * SECOND {
+        return Error("a silent peer kept the others waiting for \(waited) ns")
+    }
+    // 3 MiB are free. The next in line needs 4, so the last one waits behind it, and a
+    // handler that holds room is refused, because it may not wait.
+    give_order(mut a, 5, false, b"4")?
+    expect_answer(mut a, 5, b'n', "a handler that holds room")?
+    let mut code: Bytes = list.new()
+    put_u32(mut code, 8)
+    if let Error(_) = put(mut a.write, raw_frame(3, 0, 7, code)) {
+        return Error("the client could not reset the next in line")
+    }
+    expect_answer(mut a, 9, b'y', "the last one, once the next is gone")?
+    let _ = take a
+    stop_rooms(take rooms)
+    let _ = take world
+    Ok(())
+}
+
 // Without serve above it, a connection lends only what its caller holds beyond task_bytes:
 // every stream it has advertised still gets its handler.
 @test
@@ -3251,7 +3330,7 @@ fn a_connection_on_its_own_lends_only_what_its_caller_holds_beyond_task_bytes(
     let limit = advertised_streams(mut a.read)?
     expect_order(mut a, 1, true, b"3", b'y', "within the caller's room")?
     for i in 1u32 .. limit {
-        expect_order(mut a, 2 * i + 1, true, b"2", b'n', "advertised stream \(i)")?
+        expect_order(mut a, 2 * i + 1, true, b"5", b'n', "advertised stream \(i)")?
     }
     expect_order(mut a, 1, false, b".", b'.', "the widened handler returns")?
     expect_order(mut a, 3, false, b"3", b'y', "the room is back")?

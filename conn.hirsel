@@ -138,9 +138,17 @@ fn share_serving[S: shareable + send](s: Serving[S]) -> Serving[S] {
     Serving(state: arc.share(s.state), run: s.run)
 }
 
-type Item: send = Got(Piece) | Gone(Error)
+/// Hurry: others wait for the room this handler was lent, that many bytes of it.
+type Item: send = Got(Piece) | Gone(Error) | Hurry(u64)
 
 type Done = Sender[Result[(), Error]]
+
+/// What widen hears: that it has to wait, and in the end whether it got the room.
+type Answer: send = Wait | Told(Result[(), Error])
+
+/// What a waiting handler keeps of its budget. The rest pays for the body bytes that its
+/// peer sends meanwhile, which the connection task holds.
+const WAITING_BYTES: u64 = 8192
 
 /// The smallest part of a body write tries before it returns NoRoom.
 const PART_MIN: u64 = 1024
@@ -167,7 +175,9 @@ type Inbox: send =
     | Deadline(u32, u64, Expiry, Done)
     | Reprioritize(u32, http_wire.priority.Priority, Done)
     | HandlerDone(u32)
-    | Widening(u32, u64, Done)
+    | Widening(u32, u64, Sender[Answer])
+    /// A handler has returned that much of its budget to the connection task.
+    | GaveBack(u32, u64)
     | Closing(Until, Done)
 
 // ---------------------------------------------------------------------------------------
@@ -288,6 +298,11 @@ pub fn finish_with(
 /// The next piece of the stream's incoming message. A reset stream gives Stream(id, code),
 /// a stream above a GOAWAY's last stream GoAway(last, code), and a passed deadline Timeout.
 /// Body bytes are returned to the peer's flow-control window as they are read.
+///
+/// NoRoom is for a handler that has widened its budget, and does not end the stream: other
+/// handlers wait for that room, and the peer has fallen 10 seconds behind sending 64 KiB a
+/// second. The room the handler was not using has gone back. A handler that waits for the
+/// rest of something large should give up; one that waits for something new calls next again.
 pub fn next(s: Stream) -> Result[Piece, Error] waits {
     match channel.receive_until(s.rx, s.until) {
         Ok(Got(take piece)) => {
@@ -300,9 +315,22 @@ pub fn next(s: Stream) -> Result[Piece, Error] waits {
             Ok(take piece)
         },
         Ok(Gone(take error)) => Error(take error),
+        Ok(Hurry(lent)) => {
+            hand_back(s, std.order.min(lent, int.saturating_sub(unused(), WAITING_BYTES)))
+            Error(NoRoom(Capacity(requested: lent, available: 0)))
+        },
         Error(Empty) => Error(Timeout),
         Error(Closed) => Error(Closed),
     }
+}
+
+/// Returns n unused bytes of the handler's budget to the connection task.
+fn hand_back(s: Stream, n: u64) waits {
+    let given = match task.give_back(bytes n) {
+        Ok(()) => n,
+        Error(_) => 0,
+    }
+    let _ = submit(s.tx, GaveBack(s.id, given))
 }
 
 /// The deadline for calls on this stream, including a deadline tightened by its handler.
@@ -324,12 +352,27 @@ pub fn set_deadline(mut s: Stream, at_ns: u64, take expiry: Expiry) -> Result[()
 /// Adds n bytes to the budget of the server handler this stream was opened for, for a
 /// request or an answer that handler_bytes cannot hold. The room goes back when the handler
 /// ends. Under serve it comes from the server's own budget, under serve_connection from what
-/// the caller's budget has beyond task_bytes. NoRoom, which changes nothing, when that has
-/// none to spare or the connection's handlers would hold more than 8 MiB of it at once.
+/// the caller's budget has beyond task_bytes, and the handlers of one connection hold at most
+/// 8 MiB of it at once.
+///
+/// When other handlers of the connection hold the room, widen waits for it, in the order of
+/// the calls and until the stream's deadline. The peer can meanwhile send what its
+/// flow-control window lets it. A handler that has widened before and still holds that room
+/// never waits, so no two handlers wait for each other. NoRoom, which changes nothing, when
+/// the connection could never lend n bytes (available is then the most it lends), when other
+/// connections hold the server's room, when a handler that may not wait finds none, or when
+/// the connection's window and budget cannot carry one more that waits.
 pub fn widen(s: Stream, n: u64) -> Result[(), Error] waits {
-    let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
+    let (take tx, take rx): (Sender[Answer], Receiver[Answer]) = channel.new(2)
     submit(s.tx, Widening(s.id, n, take tx))?
-    await_reply(rx, s.until)
+    loop {
+        match channel.receive_until(rx, s.until) {
+            Ok(Wait) => hand_back(s, int.saturating_sub(unused(), WAITING_BYTES)),
+            Ok(Told(take result)) => return take result,
+            Error(Empty) => return Error(Timeout),
+            Error(Closed) => return Error(Closed),
+        }
+    }
 }
 
 /// The stream's id.
@@ -563,6 +606,8 @@ type Live {
     expiry: Option[Expiry],
     until: u64,
     alive: Receiver[()],
+    /// Body bytes since the last look at who keeps others waiting.
+    came: u64,
     /// The peer's side is over: no more pieces come.
     ended: bool
 }
@@ -578,6 +623,13 @@ const LENT_MAX: u64 = 8388608
 /// many, so that borrowed room alone never keeps a new connection out.
 const LENT_SHARE: u64 = 2
 
+/// What a peer has to send each second for a handler whose room others wait for, and how far
+/// it may fall behind: 10 seconds. A sender that stops is out after those, and the slowest
+/// one that is not needs 74 seconds for 4 MiB.
+const PACE: u64 = 65536
+
+const BEHIND_MAX: u64 = 10 * PACE
+
 /// Where a connection borrows room for its handlers: the server task that holds its handle.
 type Lender: send {
     tx: Sender[Accepted],
@@ -588,7 +640,18 @@ type Lender: send {
 type Handler {
     id: u32,
     work: Task[()],
-    lent: u64
+    lent: u64,
+    /// Bytes the peer is behind PACE while others wait, or NEVER once the handler was told.
+    behind: u64
+}
+
+/// A handler that waits for n bytes. spare is what it has returned of its own budget
+/// meanwhile, None until it has.
+type Ask {
+    id: u32,
+    n: u64,
+    spare: Option[u64],
+    tx: Sender[Answer]
 }
 
 /// Commands handled between two looks at the clock and the writer.
@@ -616,6 +679,7 @@ type Machine {
     lent: u64,
     idle: u64,
     lend_max: u64,
+    asks: List[Ask],
     tasks: Tasks,
     clock: Clock,
     tx: Sender[Inbox],
@@ -682,6 +746,7 @@ fn make_live(
         expiry: None,
         until: deadline_of(until),
         alive: take alive_rx,
+        came: 0,
         ended: false,
     )
     let s = Stream(
@@ -825,18 +890,17 @@ fn give_back(mut m: Machine) waits {
     m.lent -= n
 }
 
-/// Lends n bytes to stream id's handler.
-fn lend(mut m: Machine, id: u32, n: u64) -> Result[(), Error] waits {
-    give_back(mut m)
-    let mut at: Option[u64] = None
+fn handler_of(m: Machine, id: u32) -> Option[u64] {
     for j in 0u64 .. list.len(m.handlers) {
         if m.handlers[j].id == id {
-            at = Some(j)
+            return Some(j)
         }
     }
-    let Some(j) = at else {
-        return Error(Closed)
-    }
+    None
+}
+
+/// Lends n bytes to handler j.
+fn lend(mut m: Machine, j: u64, n: u64) -> Result[(), Error] waits {
     let left = m.lend_max - m.lent
     if n > left {
         return Error(NoRoom(Capacity(requested: n, available: left)))
@@ -854,7 +918,151 @@ fn lend(mut m: Machine, id: u32, n: u64) -> Result[(), Error] waits {
         return Error(NoRoom(refused))
     }
     m.handlers[j].lent += n
+    m.handlers[j].behind = 0
     Ok(())
+}
+
+fn tell(tx: Sender[Answer], take answer: Answer) {
+    let _ = channel.try_send(tx, take answer)
+}
+
+/// Lends n bytes to stream id's handler, now or in its turn. Only a handler that was lent
+/// nothing waits, and only for those that were.
+fn ask(mut m: Machine, id: u32, n: u64, take tx: Sender[Answer]) waits {
+    give_back(mut m)
+    let Some(j) = handler_of(m, id) else {
+        tell(tx, Told(Error(Closed)))
+        return
+    }
+    if n > m.lend_max {
+        tell(tx, Told(Error(NoRoom(Capacity(requested: n, available: m.lend_max)))))
+        return
+    }
+    let may_wait = m.handlers[j].lent == 0
+    if !may_wait || list.len(m.asks) == 0 {
+        let lent = lend(mut m, j, n)
+        let refused = match lent {
+            Error(NoRoom(_)) => true,
+            _ => false,
+        }
+        if !refused || !may_wait || m.lent == 0 {
+            tell(tx, Told(take lent))
+            return
+        }
+    }
+    tell(tx, Wait)
+    list.push(mut m.asks, Ask(id, n, spare: None, tx: take tx))
+}
+
+/// Whether the handlers that wait can go on doing so: their peers may fill every window they
+/// have, and that must leave two windows of the connection's for the rest, and the budget for
+/// every stream advertised and for the next handler that gets its spare back.
+fn can_wait(m: Machine) -> bool {
+    let window = m.o.tuning.initial_window_size
+    let windows = window * list.len(m.asks)
+    // What has arrived of those has already been taken from the budget.
+    let mut coming = windows
+    for k in 0u64 .. list.len(m.asks) {
+        if let Some(i) = find(m, m.asks[k].id) {
+            let here = m.streams[i].unread + m.streams[i].held_bytes
+            coming -= std.order.min(window, here)
+        }
+    }
+    let streams = (m.handler_slots + 1 - list.len(m.handlers)) * handler_charge(m.o)
+    // Without a server above it, this task also holds the room it has yet to lend.
+    let own = match m.lender {
+        Some(_) => unused(),
+        None => int.saturating_sub(unused(), m.lend_max - m.lent),
+    }
+    windows + 2 * window <= m.o.tuning.connection_window && coming + streams <= own
+}
+
+/// Stream id's handler has returned n bytes: because it waits, or of what it was lent.
+fn returned(mut m: Machine, id: u32, n: u64) {
+    for k in 0u64 .. list.len(m.asks) {
+        if m.asks[k].id == id {
+            m.asks[k].spare = Some(n)
+            if !can_wait(m) {
+                let Ask(n: wanted, tx: take tx, ..) = list.remove(mut m.asks, k)
+                if let Some(j) = handler_of(m, id) {
+                    let _ = task.widen(mut m.handlers[j].work, bytes n)
+                }
+                tell(tx, Told(Error(NoRoom(Capacity(requested: wanted, available: 0)))))
+            }
+            return
+        }
+    }
+    if let Some(j) = handler_of(m, id) {
+        let back = std.order.min(n, m.handlers[j].lent)
+        m.handlers[j].lent -= back
+        m.idle += back
+    }
+}
+
+/// Lends to the handlers that wait, in their order, as far as the room goes.
+fn serve_asks(mut m: Machine) waits {
+    while list.len(m.asks) > 0 {
+        let Some(j) = handler_of(m, m.asks[0].id) else {
+            let _ = list.remove(mut m.asks, 0)
+            continue
+        }
+        let Some(spare) = m.asks[0].spare else {
+            return
+        }
+        let n = m.asks[0].n
+        if n > m.lend_max - m.lent {
+            return
+        }
+        if spare > 0 {
+            // Short only while bytes sent to handlers that have their room are unread.
+            if let Error(_) = task.widen(mut m.handlers[j].work, bytes spare) {
+                return
+            }
+            m.asks[0].spare = Some(0)
+        }
+        let lent = lend(mut m, j, n)
+        if let Error(NoRoom(_)) = lent {
+            give_back(mut m)
+            if m.lent > 0 {
+                return
+            }
+        }
+        let Ask(tx: take tx, ..) = list.remove(mut m.asks, 0)
+        tell(tx, Told(take lent))
+    }
+}
+
+/// Once a second while handlers wait: tells those whose room they wait for, and whose peers
+/// have fallen too far behind.
+fn hurry(mut m: Machine) {
+    for j in 0u64 .. list.len(m.handlers) {
+        let lent = m.handlers[j].lent
+        if lent == 0 {
+            continue
+        }
+        let Some(i) = find(m, m.handlers[j].id) else {
+            continue
+        }
+        let reading = m.streams[i].unread > 0 || deque.len(m.streams[i].held) > 0
+        if m.streams[i].ended || reading {
+            continue
+        }
+        let came = m.streams[i].came
+        m.streams[i].came = 0
+        if m.handlers[j].behind == NEVER {
+            if came == 0 {
+                continue
+            }
+            m.handlers[j].behind = 0
+        }
+        let behind = int.saturating_sub(m.handlers[j].behind + PACE, came)
+        if behind < BEHIND_MAX {
+            m.handlers[j].behind = behind
+            continue
+        }
+        m.handlers[j].behind = NEVER
+        let _ = deliver(mut m, i, Hurry(lent))
+    }
 }
 
 /// A handler task that ended by failing, not by returning or being cancelled.
@@ -993,6 +1201,7 @@ fn on_event[S: shareable + send](
             }
             let mut data: Bytes = list.with_capacity(hi - lo)
             list.append(mut data, list.slice(chunk, lo, hi))
+            m.streams[i].came += hi - lo
             if !deliver(mut m, i, Got(Body(take data, end_stream))) {
                 if hi > lo {
                     engine.consumed(mut m.c, mut m.pool, stream, hi - lo)
@@ -1129,7 +1338,7 @@ fn accept_stream[S: shareable + send](
         tx: channel.sender(m.tx),
     )
     match task.try_spawn(m.tasks, bytes m.o.handler_bytes, take job, run_handler) {
-        Ok(take t) => list.push(mut m.handlers, Handler(id, work: take t, lent: 0)),
+        Ok(take t) => list.push(mut m.handlers, Handler(id, work: take t, lent: 0, behind: 0)),
         Error(_) => {
             let _ = engine.reset(mut m.c, mut m.pool, id, RefusedStream, mut m.out)
             let _ = engine.release_stream(mut m.c, mut m.pool, id)
@@ -1482,7 +1691,8 @@ fn on_command[S: shareable + send](
             }
             let _ = engine.release_stream(mut m.c, mut m.pool, id)
         },
-        Widening(id, n, take ack) => reply(ack, lend(mut m, id, n)),
+        Widening(id, n, take tx) => ask(mut m, id, n, take tx),
+        GaveBack(id, n) => returned(mut m, id, n),
         Closing(until, take ack) => {
             let d = deadline_of(until)
             if m.role == Server {
@@ -1559,6 +1769,9 @@ fn on_time(mut m: Machine, t: u64) -> Result[(), Error] waits {
         m.tick_at = int.saturating_add(t, TICK_NS)
         engine.rest(mut m.scratch)
         reap(mut m)
+        if list.len(m.asks) > 0 {
+            hurry(mut m)
+        }
     }
     if t >= m.drain_at {
         m.drain_at = NEVER
@@ -1773,6 +1986,7 @@ fn run_machine[S: shareable + send](
         client_keepalive(mut m, t)?
         sweep(mut m)
         give_back(mut m)
+        serve_asks(mut m)
         flush(mut m, link, Never)?
         if settled(m) && !m.flight {
             return Ok(())
@@ -1834,7 +2048,7 @@ fn refuse(take command: Inbox) {
         Writing(_, _, _, take ack) => reply(ack, Error(Closed)),
         Deadline(_, _, _, take ack) => reply(ack, Error(Closed)),
         Reprioritize(_, _, take ack) => reply(ack, Error(Closed)),
-        Widening(_, _, take ack) => reply(ack, Error(Closed)),
+        Widening(_, _, take tx) => tell(tx, Told(Error(Closed))),
         Closing(_, take ack) => reply(ack, Ok(())),
         _ => {},
     }
@@ -2048,6 +2262,7 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
         lent: 0,
         idle: 0,
         lend_max,
+        asks: list.new(),
         tasks,
         clock,
         tx: take tx,
@@ -2119,6 +2334,24 @@ fn funds_handlers(limits: h2.Limits, budget: u64, per_handler: u64) -> bool {
     own_bytes <= budget && count <= (budget - own_bytes) / per_handler
 }
 
+/// What one stream and its handler take from the connection's budget.
+fn handler_charge(o: Options) -> u64 {
+    let Some(task_bytes) = charge.task(bytes[()], o.handler_bytes) else {
+        core.fail("h2.conn: handler reservation overflows")
+    }
+    let Some(pieces) = charge.channel(bytes[Item], o.stream_cap) else {
+        core.fail("h2.conn: stream channel reservation overflows")
+    }
+    let alive = option.unwrap(charge.channel(bytes[()], 1))
+    let Some(stream_bytes) = int.checked_add(pieces, alive) else {
+        core.fail("h2.conn: stream channel reservation overflows")
+    }
+    let Some(per_handler) = int.checked_add(stream_bytes, task_bytes) else {
+        core.fail("h2.conn: handler and stream reservation overflows")
+    }
+    per_handler
+}
+
 fn funded_limits(o: Options, role: h2.Role) -> h2.Limits {
     let mut limits = h2.Limits(tuning: o.tuning, max_concurrent_streams: 0)
     if let Error(_) = h2.check_limits(limits) {
@@ -2133,19 +2366,7 @@ fn funded_limits(o: Options, role: h2.Role) -> h2.Limits {
     let Some(budget) = int.checked_sub(o.task_bytes, own_bytes) else {
         core.fail("h2.conn: Options.task_bytes cannot fund one handler")
     }
-    let Some(task_bytes) = charge.task(bytes[()], o.handler_bytes) else {
-        core.fail("h2.conn: handler reservation overflows")
-    }
-    let Some(pieces) = charge.channel(bytes[Item], o.stream_cap) else {
-        core.fail("h2.conn: stream channel reservation overflows")
-    }
-    let alive = option.unwrap(charge.channel(bytes[()], 1))
-    let Some(stream_bytes) = int.checked_add(pieces, alive) else {
-        core.fail("h2.conn: stream channel reservation overflows")
-    }
-    let Some(per_handler) = int.checked_add(stream_bytes, task_bytes) else {
-        core.fail("h2.conn: handler and stream reservation overflows")
-    }
+    let per_handler = handler_charge(o)
     let mut low: u64 = 0
     let mut high = h2.STORAGE_MAX + 1
     while high - low > 1 {
