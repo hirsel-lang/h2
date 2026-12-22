@@ -30,6 +30,7 @@ jobs:
         hirsel.ai/h2@4/conn/a_failed_handler_ends_its_stream_with_the_configured_response
         hirsel.ai/h2@4/conn/a_missed_settings_ack_closes_with_settings_timeout_at_ten_seconds
         hirsel.ai/h2@4/conn/a_peer_that_stops_reading_is_calmed_within_the_connection_budget
+        hirsel.ai/h2@4/conn/a_response_handed_over_at_once_resumes_after_its_window_opens
         hirsel.ai/h2@4/conn/a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound
         hirsel.ai/h2@4/conn/client_keepalive_runs_only_while_a_stream_is_active
         hirsel.ai/h2@4/conn/deadline_after_data_discards_queued_writes_and_sends_grpc_trailers

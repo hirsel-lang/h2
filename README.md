@@ -105,6 +105,9 @@ One connection is three tasks:
   is consumed and allocates nothing from `io_bytes`.
 - The writer writes one `out` buffer at a time and reports `Written`. When nothing is queued
   for it, the connection task calls `engine.drained`.
+- `respond`, `write` and `finish` each wait for the connection task and can each cost a write
+  to the transport. `finish_with(s, head, body, trailers)` hands over everything left of a
+  message at once, so a response that fits the windows and `out_max` leaves in one write.
 - The inbox (`inbox_cap`) and each stream channel (`stream_cap`) are bounded. A chunk that
   is not yet consumed stops the reader, and TCP pushes back on the peer. A stream's receive
   window is returned only when its consumer takes the bytes with `next`.

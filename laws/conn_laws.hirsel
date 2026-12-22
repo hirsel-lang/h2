@@ -837,8 +837,9 @@ fn grpc_deadline() -> Expiry {
 }
 
 // /started answers, sends the four bytes the peer's window allows and leaves a write
-// queued behind the window; its deadline comes from set_deadline. Any other path waits
-// on the clock without answering, under the configured deadline.
+// queued behind the window; its deadline comes from set_deadline. /in-once hands the same
+// response over in one call. Any other path waits on the clock without answering, under
+// the configured deadline.
 fn grpc_deadline_handler(clock: Clock, take initial: Stream) waits {
     if stream_id(initial) != 1 {
         blocked_handler(clock, take initial)
@@ -851,7 +852,8 @@ fn grpc_deadline_handler(clock: Clock, take initial: Stream) waits {
     let Some(path) = hpack.find(request, b":path") else {
         return
     }
-    if hpack.value(request, path) != b"/started" {
+    let in_once = hpack.value(request, path) == b"/in-once"
+    if !in_once && hpack.value(request, path) != b"/started" {
         host.sleep_until(clock, HANDLER_WAKE)
         return
     }
@@ -861,6 +863,12 @@ fn grpc_deadline_handler(clock: Clock, take initial: Stream) waits {
     let mut head = result.unwrap(hpack.fields(64, 2))
     hpack.push(mut head, b":status", b"200", false)
     hpack.push(mut head, b"content-type", b"application/grpc", false)
+    if in_once {
+        let mut trailers = result.unwrap(hpack.fields(64, 1))
+        hpack.push(mut trailers, b"grpc-status", b"0", false)
+        let _ = finish_with(s, Some(take head), b"sentqueued output", take trailers)
+        return
+    }
     if let Ok(()) = respond(s, head, false) {
         if let Ok(()) = write(s, b"sent", false) {
             let _ = write(s, b"queued output", true)
@@ -917,6 +925,7 @@ fn expect_grpc_deadline(
     tasks: Tasks,
     started: bool,
     half_closed: bool,
+    in_once: bool,
 ) -> Result[(), String] waits {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
@@ -947,7 +956,9 @@ fn expect_grpc_deadline(
     // SETTINGS_INITIAL_WINDOW_SIZE = 4, then ACK of the server's settings.
     list.append(mut start, raw_frame(4, 0, 0, b"\x00\x04\x00\x00\x00\x04"))
     list.append(mut start, raw_frame(4, 1, 0, b""))
-    let head = if started {
+    let head = if in_once {
+        b"\x83\x86\x04\x08/in-once\x01\x09localhost"
+    } else if started {
         b"\x83\x86\x04\x08/started\x01\x09localhost"
     } else {
         b"\x83\x86\x84\x01\x09localhost"
@@ -1010,16 +1021,92 @@ fn expect_grpc_deadline(
 
 @test
 fn deadline_before_head_sends_grpc_trailers_only(tasks: Tasks) -> Result[(), String] waits {
-    expect_grpc_deadline(tasks, false, false)?
-    expect_grpc_deadline(tasks, false, true)
+    expect_grpc_deadline(tasks, false, false, false)?
+    expect_grpc_deadline(tasks, false, true, false)
 }
 
 @test
 fn deadline_after_data_discards_queued_writes_and_sends_grpc_trailers(
     tasks: Tasks,
 ) -> Result[(), String] waits {
-    expect_grpc_deadline(tasks, true, true)?
-    expect_grpc_deadline(tasks, true, false)
+    expect_grpc_deadline(tasks, true, true, false)?
+    expect_grpc_deadline(tasks, true, false, false)?
+    expect_grpc_deadline(tasks, true, true, true)?
+    expect_grpc_deadline(tasks, true, false, true)
+}
+
+// RFC 9113 section 6.9.1: DATA past the 4-byte window waits for WINDOW_UPDATE, and section
+// 8.1 puts the trailers after the last DATA. The bytes and order are the call's arguments.
+@test
+fn a_response_handed_over_at_once_resumes_after_its_window_opens(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let world = law_world(tasks)
+    let (take listener, addr) = listen_law(world.net)?
+    let mut o = single_handler_options()
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeJob(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            o: take o,
+            handler: grpc_deadline_handler,
+        ),
+        serve_one,
+    )
+    let Ok(take socket) = host.connect(world.net, addr, Never) else {
+        return Error("the peer could not connect")
+    }
+    let (take r, take w) = net.split(take socket)
+    let mut reader = take r
+    let mut writer = take w
+    let mut start = client_preface()
+    list.append(mut start, raw_frame(4, 0, 0, b"\x00\x04\x00\x00\x00\x04"))
+    list.append(mut start, raw_frame(4, 1, 0, b""))
+    list.append(mut start, raw_frame(1, 5, 1, b"\x83\x86\x04\x08/in-once\x01\x09localhost"))
+    if let Error(_) = put(mut writer, start) {
+        return Error("the peer could not write its request")
+    }
+    let mut decoder = hpack.decoder(4096)
+    check_deadline_head(mut reader, mut decoder, true, false)?
+    let first = await_frame(mut reader, 0, 1)?
+    if first.flags & 1 != 0 || first.payload != b"sent" {
+        return Error("the first DATA is not the four bytes the window allows")
+    }
+    if let Error(_) = put(mut writer, raw_frame(8, 0, 1, b"\x00\x00\x00\x40")) {
+        return Error("the peer could not open the window")
+    }
+    let rest = await_frame(mut reader, 0, 1)?
+    if rest.flags & 1 != 0 || rest.payload != b"queued output" {
+        return Error("the rest of the body did not follow the window")
+    }
+    let last = await_frame(mut reader, 1, 1)?
+    let mut fields = result.unwrap(hpack.fields(256, 8))
+    if let Ok(
+        Whole,
+    ) = hpack.decode(
+        mut decoder,
+        last.payload,
+        0,
+        list.len(last.payload),
+        65536,
+        mut fields,
+    ) {} else {
+        return Error("the trailers failed HPACK decoding")
+    }
+    if last.flags != 5
+        || hpack.count(fields) != 1
+        || hpack.name(fields, 0) != b"grpc-status"
+        || hpack.value(fields, 0) != b"0" {
+        return Error("the stream did not end with the given trailers")
+    }
+    let _ = (take reader, take writer)
+    if let Ok(Ok(())) = task.join(take server) {} else {
+        return Error("the server did not close cleanly")
+    }
+    Ok(())
 }
 
 // A handler that fails (a Hirsel failure, not a returned value) ends its stream with

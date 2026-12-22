@@ -143,7 +143,13 @@ type Item: send = Got(Piece) | Gone(Error)
 type Done = Sender[Result[(), Error]]
 
 /// A queued write's HEADERS or the way its DATA ends.
-type Ending: send = Open | EndData | SendHead(hpack.Fields, bool) | SendTrailers(hpack.Fields)
+/// SendRest writes its head before the DATA and its trailers after it.
+type Ending: send =
+    Open
+    | EndData
+    | SendHead(hpack.Fields, bool)
+    | SendTrailers(hpack.Fields)
+    | SendRest(hpack.Fields, hpack.Fields)
 
 type Inbox: send =
     ReadReady
@@ -226,6 +232,25 @@ pub fn write(s: Stream, body: Bytes, end_stream: bool) -> Result[(), Error] wait
 pub fn finish(s: Stream, trailers: hpack.Fields) -> Result[(), Error] waits {
     let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
     submit(s.tx, Writing(s.id, list.new(), SendTrailers(clone(trailers)), take tx))?
+    await_reply(rx, s.until)
+}
+
+/// Writes everything left of a message: head when it has not gone out, body as DATA as
+/// flow control allows, then trailers, which end the stream. What fits leaves in one write
+/// to the transport, where respond, write and finish can take one each. Returns once the
+/// trailers are in the connection's output.
+pub fn finish_with(
+    s: Stream,
+    take head: Option[hpack.Fields],
+    take body: Bytes,
+    take trailers: hpack.Fields,
+) -> Result[(), Error] waits {
+    let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
+    let ending: Ending = match take head {
+        Some(take fields) => SendRest(take fields, take trailers),
+        None => SendTrailers(take trailers),
+    }
+    submit(s.tx, Writing(s.id, take body, take ending, take tx))?
     await_reply(rx, s.until)
 }
 
@@ -1015,11 +1040,22 @@ fn pump(mut m: Machine) {
             engine.unschedule_stream(mut m.c, mut m.pool, id)
             continue
         }
-        let Sending(body: take body, at, ending: take ending, done: take done) = take w
-        if let SendHead(head, ends) = ending {
+        let Sending(body: take body, at, ending: take queued, done: take done) = take w
+        if let SendHead(head, ends) = queued {
             engine.unschedule_stream(mut m.c, mut m.pool, id)
             send_head(mut m, id, head, ends, done)
             continue
+        }
+        let ending: Ending = match take queued {
+            SendRest(take head, take trailers) => {
+                if let Error(e) = put_head(mut m, id, head, false) {
+                    engine.unschedule_stream(mut m.c, mut m.pool, id)
+                    reply(done, Error(Refused(e)))
+                    continue
+                }
+                SendTrailers(take trailers)
+            },
+            take other => take other,
         }
         let end = list.len(body)
         let data_ends = match ending {
@@ -1104,12 +1140,20 @@ fn pump(mut m: Machine) {
     }
 }
 
+fn put_head(
+    mut m: Machine,
+    id: u32,
+    fields: hpack.Fields,
+    ends: bool,
+) -> Result[(), engine.SendRefusal] {
+    engine.send_headers(mut m.c, mut m.pool, id, fields, ends, mut m.scratch, mut m.out)?
+    m.peer_ping_strikes = 0
+    Ok(())
+}
+
 fn send_head(mut m: Machine, id: u32, fields: hpack.Fields, ends: bool, done: Done) {
-    match engine.send_headers(mut m.c, mut m.pool, id, fields, ends, mut m.scratch, mut m.out) {
-        Ok(()) => {
-            m.peer_ping_strikes = 0
-            reply(done, Ok(()))
-        },
+    match put_head(mut m, id, fields, ends) {
+        Ok(()) => reply(done, Ok(())),
         Error(e) => reply(done, Error(Refused(e))),
     }
 }
