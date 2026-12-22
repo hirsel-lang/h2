@@ -172,6 +172,25 @@ fn unbroken(v: Bytes) -> bool {
     !broken
 }
 
+/// Length of the authority without an empty port or the scheme's own (RFC 3986 §6.2.3).
+fn host_len(authority: Bytes, default: u16) -> u64 {
+    let n = list.len(authority)
+    if n > 0 && authority[n - 1] == b':' {
+        return n - 1
+    }
+    match std.http_connection_fields.authority_port(authority) {
+        Some((colon, port)) if port == default => colon,
+        _ => n,
+    }
+}
+
+fn same_host(a: Bytes, b: Bytes, default: u16) -> bool {
+    std.http1.equal_ascii(
+        list.slice(a, 0u64, host_len(a, default)),
+        list.slice(b, 0u64, host_len(b, default)),
+    )
+}
+
 /// RFC 9113 §8.3.1: at holds the field indexes of :method, :scheme, :path and :authority.
 fn check_request(
     f: hpack.Fields,
@@ -179,12 +198,17 @@ fn check_request(
     host: Option[u64],
 ) -> Result[(), Fault] {
     let mut http = true
+    let mut port: u16 = 443
     if let Some(i) = at[1] {
         let scheme = hpack.value(f, i)
         if !scheme_syntax(scheme) {
             return Error(BadValue)
         }
-        http = std.http1.equal_ascii(scheme, b"http") || std.http1.equal_ascii(scheme, b"https")
+        let plain = std.http1.equal_ascii(scheme, b"http")
+        http = plain || std.http1.equal_ascii(scheme, b"https")
+        if plain {
+            port = 80
+        }
     }
     if let Some(i) = at[2] {
         let path = hpack.value(f, i)
@@ -206,7 +230,9 @@ fn check_request(
             return Error(BadValue)
         }
         if let Some(h) = host {
-            if !std.http1.equal_ascii(authority, hpack.value(f, h)) {
+            let value = hpack.value(f, h)
+            if !std.http1.equal_ascii(authority, value)
+                && !(http && same_host(authority, value, port)) {
                 return Error(BadValue)
             }
         }
