@@ -625,7 +625,7 @@ fn use_advertised_streams(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), Strin
             return Error("the handler ended a stream before the limit was reached")
         }
     }
-    let expected = funded_limits(options(), Server).max_concurrent_streams
+    let expected = funded_limits(options(), Server, true).max_concurrent_streams
     let advertised_u64: u64 = int.widen(advertised)
     if advertised_u64 != expected {
         return Error("default SETTINGS_MAX_CONCURRENT_STREAMS did not match the budget")
@@ -741,7 +741,7 @@ fn a_burst_past_the_limit_is_refused_whatever_the_reader_budget(
     let mut o = options()
     o.task_bytes = o.task_bytes - 2 * (o.io_bytes - 4096)
     o.io_bytes = 4096
-    let expected = funded_limits(o, Server).max_concurrent_streams
+    let expected = funded_limits(o, Server, true).max_concurrent_streams
     let server = task.spawn(
         tasks,
         bytes o.task_bytes,
@@ -2143,7 +2143,7 @@ fn reset_flood(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
         return Error("the client could not write its preface")
     }
     let advertised = advertised_streams(mut r)?
-    let expected = funded_limits(options(), Server).max_concurrent_streams
+    let expected = funded_limits(options(), Server, true).max_concurrent_streams
     let advertised_u64: u64 = int.widen(advertised)
     if advertised_u64 != expected {
         return Error("default SETTINGS_MAX_CONCURRENT_STREAMS did not match the budget")
@@ -3023,7 +3023,8 @@ const SECOND: u64 = 1000000000
 
 /// Reads one order per body byte: a digit widens by that many MiB, fills them, holds them
 /// and answers y, or n for NoRoom; d sets a deadline a second away; x fails; a dot ends the
-/// response.
+/// response. Trailers end it too, and the handler then goes on for three seconds and 10 ms
+/// for each stream id.
 fn room_handler(clock: Clock, take initial: Stream) waits {
     let mut s = take initial
     let Ok(Head(..)) = next(s) else {
@@ -3035,7 +3036,17 @@ fn room_handler(clock: Clock, take initial: Stream) waits {
         return
     }
     let mut held: List[Bytes] = list.new()
-    while let Ok(Body(take orders, _)) = next(s) {
+    loop {
+        let orders = match next(s) {
+            Ok(Body(take orders, _)) => take orders,
+            Ok(Tail(_)) => {
+                let _ = write(s, b"", true)
+                let id: u64 = int.widen(stream_id(s))
+                host.sleep_until(clock, host.mono_ns(clock) + 3 * SECOND + id * 10000000)
+                return
+            },
+            _ => return,
+        }
         for order in orders {
             if order == b'x' {
                 core.fail("law")
@@ -3071,14 +3082,15 @@ fn room_handler(clock: Clock, take initial: Stream) waits {
 type RoomServer: send {
     listener: Listener,
     clock: Clock,
-    tasks: Tasks
+    tasks: Tasks,
+    handler: fn(Clock, take Stream) waits
 }
 
 fn serve_rooms(take job: RoomServer) -> Result[(), Error] waits {
-    let RoomServer(listener: take l, clock, tasks) = take job
+    let RoomServer(listener: take l, clock, tasks, handler) = take job
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take l)
-    serve(take listeners, clock, tasks, list.new(), options(), clock, room_handler)
+    serve(take listeners, clock, tasks, list.new(), options(), clock, handler)
 }
 
 type RoomPeer {
@@ -3183,12 +3195,17 @@ type Rooms {
     addr: Addr
 }
 
-fn start_rooms(world: LawWorld, tasks: Tasks, budget: u64) -> Result[Rooms, String] waits {
+fn start_rooms(
+    world: LawWorld,
+    tasks: Tasks,
+    budget: u64,
+    handler: fn(Clock, take Stream) waits,
+) -> Result[Rooms, String] waits {
     let (take listener, addr) = listen_law(world.net)?
     let server = task.spawn(
         tasks,
         bytes budget,
-        RoomServer(listener: take listener, clock: world.clock, tasks),
+        RoomServer(listener: take listener, clock: world.clock, tasks, handler),
         serve_rooms,
     )
     Ok(Rooms(server: take server, addr))
@@ -3211,7 +3228,7 @@ fn widened_room_is_capped_and_never_keeps_other_connections_out(
 ) -> Result[(), String] waits {
     let world = law_world_with(tasks, room_config())
     // Half of 24 MiB is lent at most, so 12 MiB pays for the connections.
-    let rooms = start_rooms(world, tasks, 24 * MIB)?
+    let rooms = start_rooms(world, tasks, 24 * MIB, room_handler)?
     let mut a = room_peer(world.net, rooms.addr)?
     expect_order(mut a, 1, true, b"8", b'y', "one connection borrows 8 MiB")?
     expect_order(mut a, 3, true, b"9", b'n', "more than one connection ever borrows")?
@@ -3231,7 +3248,7 @@ fn widened_room_is_capped_and_never_keeps_other_connections_out(
 @test
 fn widened_room_is_back_when_the_handler_ends(tasks: Tasks) -> Result[(), String] waits {
     let world = law_world_with(tasks, room_config())
-    let rooms = start_rooms(world, tasks, 16 * MIB)?
+    let rooms = start_rooms(world, tasks, 16 * MIB, room_handler)?
     let mut a = room_peer(world.net, rooms.addr)?
     let mut id: u32 = 1
     for i in 0u64 .. 6 {
@@ -3267,7 +3284,7 @@ fn handlers_wait_their_turn_for_room_and_a_silent_peer_loses_it(
     tasks: Tasks,
 ) -> Result[(), String] waits {
     let world = law_world_with(tasks, room_config())
-    let rooms = start_rooms(world, tasks, 24 * MIB)?
+    let rooms = start_rooms(world, tasks, 24 * MIB, room_handler)?
     let mut a = room_peer(world.net, rooms.addr)?
     expect_order(mut a, 1, true, b"8", b'y', "one handler borrows everything")?
     let start = host.mono_ns(world.clock)
@@ -3404,5 +3421,269 @@ fn a_quiet_connection_leaves_no_timer_and_still_answers(tasks: Tasks) -> Result[
     let _ = (take reader, take writer)
     let _ = task.join(take server)
     let _ = take link
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// Bodies nobody has read yet. RFC 9113 §6.9: a peer may send what both windows let it, on
+// every stream the server allows, whatever the handlers do meanwhile.
+/// Reads nothing for a second, then holds the whole request at once and answers its length,
+/// or 0 if a byte was wrong.
+fn late_handler(clock: Clock, take s: Stream) waits {
+    let Ok(Head(..)) = next(s) else {
+        return
+    }
+    host.sleep_until(clock, host.mono_ns(clock) + SECOND)
+    let mut held: List[Bytes] = list.new()
+    let mut size: u64 = 0
+    let mut whole = true
+    while let Ok(Body(take data, end)) = next(s) {
+        for k in 0u64 .. list.len(data) {
+            whole = whole && data[k] == page_byte(size + k)
+        }
+        size += list.len(data)
+        list.push(mut held, take data)
+        if end {
+            break
+        }
+    }
+    let mut answer: Bytes = list.new()
+    let told: u32 = if whole {
+        int.narrow(size)
+    } else {
+        0
+    }
+    put_u32(mut answer, told)
+    let mut head = result.unwrap(hpack.fields(256, 4))
+    hpack.push(mut head, b":status", b"200", false)
+    if let Ok(()) = respond(s, head, false) {
+        let _ = write(s, answer, true)
+    }
+}
+
+type Upload {
+    id: u32,
+    sent: u64,
+    window: u64
+}
+
+/// Sends the next frame of the first upload that both windows let go on.
+fn send_some(
+    mut p: RoomPeer,
+    mut open: List[Upload],
+    mut window: u64,
+    size: u64,
+) -> Result[bool, String] waits {
+    for i in 0u64 .. list.len(open) {
+        let left = std.order.min(size - open[i].sent, std.order.min(open[i].window, window))
+        let n = std.order.min(left, 16384)
+        if n == 0 {
+            continue
+        }
+        let mut data: Bytes = list.with_capacity(n)
+        for k in 0u64 .. n {
+            list.push(mut data, page_byte(open[i].sent + k))
+        }
+        open[i].sent += n
+        open[i].window -= n
+        window -= n
+        let last: u8 = if open[i].sent == size {
+            1
+        } else {
+            0
+        }
+        if let Error(_) = put(mut p.write, raw_frame(0, last, open[i].id, data)) {
+            return Error("the connection ended during the uploads")
+        }
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+/// Uploads count bodies of size bytes at once and checks every answer. One refused as
+/// unprocessed is sent again when another has finished. Returns how many were refused.
+fn upload_all(mut p: RoomPeer, count: u64, size: u64) -> Result[u64, String] waits {
+    let mut open: List[Upload] = list.new()
+    let mut window: u64 = 65535
+    let mut id: u32 = 1
+    let mut start = count
+    let mut parked: u64 = 0
+    let mut refused: u64 = 0
+    let mut finished: u64 = 0
+    while finished < count {
+        while start > 0 {
+            if let Error(_) = put(mut p.write, raw_frame(1, 4, id, get_head())) {
+                return Error("the connection ended before the uploads")
+            }
+            list.push(mut open, Upload(id, sent: 0, window: 65535))
+            id += 2
+            start -= 1
+        }
+        if send_some(mut p, mut open, mut window, size)? {
+            continue
+        }
+        let Ok(take f) = read_frame(mut p.read) else {
+            return Error("the connection ended after \(finished) uploads")
+        }
+        if f.kind == 7 {
+            return Error("GOAWAY after \(finished) uploads")
+        }
+        if f.kind == 8 && f.stream == 0 {
+            window += int.widen(get_u32(f.payload, 0))
+            continue
+        }
+        let mut i: u64 = 0
+        while i < list.len(open) && open[i].id != f.stream {
+            i += 1
+        }
+        if i == list.len(open) {
+            continue
+        }
+        if f.kind == 8 {
+            open[i].window += int.widen(get_u32(f.payload, 0))
+        }
+        if f.kind == 3 {
+            if get_u32(f.payload, 0) != 7 {
+                return Error("an upload was reset, and not as unprocessed")
+            }
+            let _ = list.remove(mut open, i)
+            refused += 1
+            parked += 1
+            if list.len(open) == 0 {
+                return Error("nothing was accepted")
+            }
+        }
+        if f.kind == 0 {
+            let whole: u64 = int.widen(get_u32(f.payload, 0))
+            if whole != size {
+                return Error("a handler read \(whole) bytes of \(size)")
+            }
+            let _ = list.remove(mut open, i)
+            finished += 1
+            if parked > 0 {
+                parked -= 1
+                start = 1
+            }
+        }
+    }
+    Ok(refused)
+}
+
+@test
+fn every_advertised_stream_can_upload_at_once_to_handlers_that_read_late(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let world = law_world_with(tasks, room_config())
+    let rooms = start_rooms(world, tasks, 24 * MIB, late_handler)?
+    let mut a = room_peer(world.net, rooms.addr)?
+    let count: u64 = int.widen(advertised_streams(mut a.read)?)
+    let refused = upload_all(mut a, count, 60000)?
+    if refused != 0 {
+        return Error("\(refused) uploads were refused beside a budget that holds them all")
+    }
+    let _ = take a
+    stop_rooms(take rooms)
+    let _ = take world
+    Ok(())
+}
+
+// RFC 9113 §8.7: REFUSED_STREAM says a request was not processed and can be sent again.
+@test
+fn uploads_a_small_server_cannot_hold_are_refused_unprocessed_and_the_rest_finish(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let world = law_world_with(tasks, room_config())
+    let rooms = start_rooms(world, tasks, 3 * MIB, late_handler)?
+    let mut a = room_peer(world.net, rooms.addr)?
+    let count: u64 = int.widen(advertised_streams(mut a.read)?)
+    if upload_all(mut a, count, 60000)? == 0 {
+        return Error("a server of 3 MiB accepted \(count) uploads it cannot hold")
+    }
+    let _ = take a
+    stop_rooms(take rooms)
+    let _ = take world
+    Ok(())
+}
+
+// RFC 9113 §6.9.1: a peer that sends more than the connection's window gets
+// FLOW_CONTROL_ERROR, however much of it is still unread.
+@test
+fn a_peer_that_overruns_the_connection_window_gets_a_flow_control_error(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let world = law_world_with(tasks, room_config())
+    let rooms = start_rooms(world, tasks, 24 * MIB, late_handler)?
+    let mut a = room_peer(world.net, rooms.addr)?
+    let streams: u64 = int.widen(advertised_streams(mut a.read)?)
+    let mut open: List[Upload] = list.new()
+    let over = options().tuning.connection_window / 65535 + 1
+    if over > streams {
+        return Error("the advertised streams cannot fill the connection's window")
+    }
+    for i in 0u64 .. over {
+        let id: u32 = int.narrow(2 * i + 1)
+        if let Error(_) = put(mut a.write, raw_frame(1, 4, id, get_head())) {
+            return Error("the connection ended before the uploads")
+        }
+        list.push(mut open, Upload(id, sent: 0, window: 65535))
+    }
+    let mut unlimited = over * 65535
+    while let Ok(true) = send_some(mut a, mut open, mut unlimited, 65535) {}
+    loop {
+        let Ok(take f) = read_frame(mut a.read) else {
+            return Error("the connection ended without GOAWAY")
+        }
+        if f.kind == 7 {
+            if get_u32(f.payload, 4) == 3 {
+                break
+            }
+            return Error("GOAWAY with code \(get_u32(f.payload, 4))")
+        }
+    }
+    let _ = take a
+    stop_rooms(take rooms)
+    let _ = take world
+    Ok(())
+}
+
+// A client can open every stream and send nothing more. The room the server lends for their
+// windows is another connection's again once they have ended, though this one has gone quiet.
+@test
+fn room_lent_for_unread_bodies_is_back_when_the_streams_end(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let world = law_world_with(tasks, room_config())
+    let rooms = start_rooms(world, tasks, 16 * MIB, room_handler)?
+    let mut a = room_peer(world.net, rooms.addr)?
+    let count: u64 = int.widen(advertised_streams(mut a.read)?)
+    let mut heads: Bytes = list.new()
+    let mut ends: Bytes = list.new()
+    // More than task_bytes holds beside the handlers, also once the first of them has ended.
+    // GET / with x: 6000 bytes, a literal of a new name (RFC 7541 §6.2.2, §5.1).
+    let mut head = get_head()
+    list.append(mut head, b"\x00\x01x\x7f\xf1\x2d")
+    for _ in 0u64 .. 6000 {
+        list.push(mut head, b'a')
+    }
+    for i in 0u64 .. count {
+        let id: u32 = int.narrow(2 * i + 1)
+        list.append(mut heads, raw_frame(1, 4, id, head))
+        list.append(mut ends, raw_frame(1, 5, id, grpc_trailers()))
+    }
+    if let Error(_) = put(mut a.write, heads) {
+        return Error("the connection ended before the last request")
+    }
+    let last: u32 = int.narrow(2 * count - 1)
+    let _ = await_frame(mut a.read, 1, last)?
+    let mut b = room_peer(world.net, rooms.addr)?
+    expect_order(mut b, 1, true, b"8", b'n', "while the other connection's streams are open")?
+    if let Error(_) = put(mut a.write, ends) {
+        return Error("the connection ended before the requests did")
+    }
+    host.sleep_until(world.clock, host.mono_ns(world.clock) + 6 * SECOND)
+    expect_order(mut b, 1, false, b"8", b'y', "after the other connection's streams ended")?
+    let _ = (take a, take b)
+    stop_rooms(take rooms)
+    let _ = take world
     Ok(())
 }

@@ -116,7 +116,9 @@ One connection is three tasks:
   message at once, so a response that fits the windows and `out_max` leaves in one write.
 - The inbox (`inbox_cap`) and each stream channel (`stream_cap`) are bounded. A chunk that
   is not yet consumed stops the reader, and TCP pushes back on the peer. A stream's receive
-  window is returned only when its consumer takes the bytes with `next`.
+  window is returned only when its consumer takes the bytes with `next`, which copies them
+  into the consumer's budget, so the connection never pays for more than its window. A server
+  handler gets the last piece of a request as it came.
 - Output waiting for the writer is bounded by `out_max`. Past it, the connection task writes
   no more DATA. Frames the engine makes in reply, such as PING and SETTINGS ACKs, count
   against `Limits.reaction_max` until the writer drains them. A peer that never reads
@@ -214,6 +216,14 @@ The server refuses excess streams with `REFUSED_STREAM` (RFC 9113 §5.1.2). If t
 funds zero handlers, `serve` and `serve_connection` fail the task before driving a
 connection. The client disables push and advertises zero peer-initiated streams.
 
+A client may fill the window of every stream it has open before a handler reads, so the server
+counts that window against its budget when a request with a body arrives. `task_bytes` has room
+for about 12 such streams with the default options, and for the rest `serve` lends from its
+allowance and takes the room back once they have ended. When it cannot, that one request gets
+`REFUSED_STREAM`, which tells the client that it can be sent again, and the connection goes on.
+`serve_connection` has nothing to borrow from, so it advertises only the streams whose windows
+`task_bytes` holds; give it more `task_bytes` for more of them.
+
 `serve` reserves `task_bytes + 4 * io_bytes` from its own allowance for each connection.
 It closes connections beyond `connections_max` on accept. When calling `serve_connection`
 directly, give the calling task at least `task_bytes` of its own allowance.
@@ -229,7 +239,9 @@ A handler that needs more than `handler_bytes` for one request calls `widen(s, n
 task that calls `serve`; under `serve_connection` it is what the calling task has beyond
 `task_bytes`. The handlers of one connection can hold 8 MiB of it at once, and all connections
 of one `serve` together half of its allowance, so widened handlers alone never keep a new
-connection out.
+connection out. Body bytes from `next` count against the handler's budget, and `next` widens it
+by itself when they do not fit. If there is no room, `next` returns `Stream(id, EnhanceYourCalm)`;
+those bytes are lost, and the handler can still answer.
 
 When other handlers of the connection hold the room, `widen` waits its turn, until the stream's
 deadline, and flow control holds the peer back meanwhile. A handler that already holds such room
