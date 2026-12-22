@@ -990,18 +990,30 @@ fn recv_target(c: Connection) -> u64 {
     }
 }
 
-/// Returns n bytes of connection credit; a WINDOW_UPDATE once half the window is owed.
-fn credit_conn(mut c: Connection, n: u64, reaction: bool, mut out: Bytes) -> Result[(), ConnError] {
+/// Bytes held unread by some streams never come back on their own, so waiting for a fixed
+/// share of the window can leave the peer without credit. Owing no less than the peer has
+/// left returns credit at half of whatever is not held.
+fn conn_credit_due(c: Connection) -> bool {
+    let left: u64 = int.narrow(c.conn_recv)
+    c.conn_unacked > 0 && c.conn_unacked >= order.min(c.l.tuning.connection_window / 2, left)
+}
+
+fn write_conn_credit(mut c: Connection, mut out: Bytes) {
+    frame.write_window_update(0, int.narrow(c.conn_unacked), mut out)
+    let k: i64 = int.narrow(c.conn_unacked)
+    c.conn_recv += k
+    c.conn_unacked = 0
+}
+
+/// Returns n bytes the engine discarded: at once when half the window is owed, otherwise
+/// with the next write_credit.
+fn credit_conn(mut c: Connection, n: u64, mut out: Bytes) -> Result[(), ConnError] {
     c.conn_unacked += n
     if c.conn_unacked > 0 && c.conn_unacked >= c.l.tuning.connection_window / 2 {
-        frame.write_window_update(0, int.narrow(c.conn_unacked), mut out)
-        let k: i64 = int.narrow(c.conn_unacked)
-        c.conn_recv += k
-        c.conn_unacked = 0
-        if reaction {
-            react(mut c, mut out)?
-        }
+        write_conn_credit(mut c, mut out)
+        react(mut c, mut out)?
     }
+    c.credit_pending = c.credit_pending || conn_credit_due(c)
     Ok(())
 }
 
@@ -1640,13 +1652,14 @@ fn charge_data_frame(
         return Ok(())
     }
     let threshold = c.l.tuning.data_frame_overhead_threshold
-    if data < threshold {
+    // A frame that spends the last connection credit was as large as we allowed.
+    if data < threshold && c.conn_recv > 0 {
         let cost = threshold - data
         if cost > c.data_budget {
             return Error(conn_error(mut c, DataFrameFlood, mut out))
         }
         c.data_budget -= cost
-    } else {
+    } else if data >= threshold {
         let gain = data - threshold
         let next = int.saturating_add(c.data_budget, gain)
         c.data_budget = if next > c.data_budget_max {
@@ -1680,6 +1693,7 @@ fn data_header(
     if c.conn_recv < 0 {
         return Error(conn_error(mut c, ReceiveWindow, mut out))
     }
+    c.credit_pending = c.credit_pending || conn_credit_due(c)
     let id = h.stream
     let Some(i) = find(c, p, id) else {
         if c.role == Server && !peer_initiated(c, id) {
@@ -1688,7 +1702,7 @@ fn data_header(
         if idle(c, id) {
             return Error(conn_error(mut c, IdleStream(frame.DATA), mut out))
         }
-        credit_conn(mut c, length, true, mut out)?
+        credit_conn(mut c, length, mut out)?
         skip(mut c, data + pad_after)
         if remembered(c, id) {
             return Ok(Some(stream_error(mut c, mut p, id, Closed, mut out)?))
@@ -1698,24 +1712,24 @@ fn data_header(
     }
     let s = p.streams.rows[i].value
     if s.state == HalfClosedRemote {
-        credit_conn(mut c, length, true, mut out)?
+        credit_conn(mut c, length, mut out)?
         skip(mut c, data + pad_after)
         return Ok(Some(stream_error(mut c, mut p, id, HalfClosed, mut out)?))
     }
     p.streams.rows[i].value.recv_window -= charge
     if p.streams.rows[i].value.recv_window < 0 {
-        credit_conn(mut c, length, true, mut out)?
+        credit_conn(mut c, length, mut out)?
         skip(mut c, data + pad_after)
         return Ok(Some(stream_error(mut c, mut p, id, ReceiveWindow, mut out)?))
     }
     if s.recv_phase != BodyNext {
-        credit_conn(mut c, length, true, mut out)?
+        credit_conn(mut c, length, mut out)?
         skip(mut c, data + pad_after)
         return Ok(Some(stream_error(mut c, mut p, id, Malformed(DataBeforeHead), mut out)?))
     }
     if let Some(left) = s.recv_length {
         if data > left {
-            credit_conn(mut c, length, true, mut out)?
+            credit_conn(mut c, length, mut out)?
             skip(mut c, data + pad_after)
             return Ok(Some(
                 stream_error(mut c, mut p, id, Malformed(ContentLengthMismatch), mut out)?,
@@ -1725,7 +1739,7 @@ fn data_header(
     }
     p.streams.rows[i].value.data_seen = p.streams.rows[i].value.data_seen || data > 0
     if padding > 0 {
-        credit_conn(mut c, padding, true, mut out)?
+        credit_conn(mut c, padding, mut out)?
         credit_stream(mut c, mut p, i, padding, true, mut out)?
     }
     charge_data_frame(mut c, data, end_stream, mut out)?
@@ -1753,14 +1767,14 @@ fn data_chunk(
 ) -> Result[Event, ConnError] {
     let n = hi - lo
     let Some(i) = find(c, p, id) else {
-        credit_conn(mut c, n, true, mut out)?
+        credit_conn(mut c, n, mut out)?
         return Ok(Ignored)
     }
     let ev: Event = Data(stream: id, lo, hi, end_stream)
     if end_stream {
         let ended = peer_ended(mut c, mut p, id, ev, mut out)?
         if let StreamError(..) = ended {
-            credit_conn(mut c, n, true, mut out)?
+            credit_conn(mut c, n, mut out)?
             return Ok(ended)
         }
         // The wire stream may already have returned its slot.
@@ -2601,11 +2615,11 @@ pub fn write_credit(mut c: Connection, mut p: StreamPool, budget: u64, mut out: 
             frames_left -= 1
         }
     }
-    if c.conn_unacked > 0 && c.conn_unacked >= c.l.tuning.connection_window / 2 {
+    if conn_credit_due(c) {
         if frames_left == 0 {
             return true
         }
-        let _ = credit_conn(mut c, 0, false, mut out)
+        write_conn_credit(mut c, mut out)
     }
     c.credit_pending = false
     false

@@ -2131,3 +2131,115 @@ pub fn engine_head_state_tracks_partial_headers_and_continuations() -> Result[()
     }
     Ok(())
 }
+
+/// RFC 9113 §5.2: whatever the window and however many streams sit unread, a peer whose
+/// other bytes are consumed keeps connection credit. After each write_credit it can send at
+/// least half of what is not held unread, and never more than all of it.
+@test
+pub fn engine_unread_streams_leave_connection_credit_for_the_rest() -> Result[(), String] {
+    for window in [262144u64, h2.tuning().connection_window, 65536u64] {
+        for held_streams in 0u64 .. (window - 1) / 65535 + 1 {
+            unread_streams_row(window, held_streams)?
+        }
+    }
+    Ok(())
+}
+
+fn unread_streams_row(window: u64, held_streams: u64) -> Result[(), String] {
+    let name = "window \(window), \(held_streams) streams unread"
+    let mut l = h2.limits()
+    l.tuning.initial_window_size = 65535
+    l.tuning.connection_window = window
+    let mut p = server(l, 65535)
+    let reader: u32 = int.narrow(held_streams * 2 + 1)
+    for i in 0u64 .. held_streams + 1 {
+        remote_headers(mut p, int.narrow(i * 2 + 1), common("POST"), false)
+    }
+    let mut conn_room = window
+    let mut room: u64 = 65535
+    let mut held: u64 = 0
+    // Owed before the others fill up, and due only because they do.
+    let early = order.min((window - held_streams * 65535) / 3, 20000u64)
+    if early > 0 {
+        let mut left = early
+        while left > 0 {
+            let n = order.min(left, 16384u64)
+            remote_data(mut p, reader, xs(n), false)
+            left -= n
+        }
+        engine.consumed(mut p.c, mut p.pool, reader, early)
+        conn_room -= early
+        room -= early
+    }
+    let mut from = list.len(p.out)
+    let _ = engine.write_credit(mut p.c, mut p.pool, 1 << 20, mut p.out)
+    conn_room += credited(p.out, from, 0)
+    room += credited(p.out, from, reader)
+    for i in 0u64 .. held_streams {
+        let mut left: u64 = 65535
+        while left > 0 {
+            let n = order.min(order.min(left, 16384u64), conn_room)
+            if n == 0 {
+                return fail(clone(name), string.from("no credit while filling"))
+            }
+            from = list.len(p.out)
+            remote_data(mut p, int.narrow(i * 2 + 1), xs(n), false)
+            let _ = engine.write_credit(mut p.c, mut p.pool, 1 << 20, mut p.out)
+            conn_room = conn_room - n + credited(p.out, from, 0)
+            left -= n
+            held += n
+            if conn_room > window - held || 2 * conn_room < window - held {
+                return fail(clone(name), "\(conn_room) credit with \(held) held")
+            }
+        }
+    }
+    let goal = if window - held < 1024 {
+        8192u64
+    } else {
+        2 * window
+    }
+    let mut sent: u64 = 0
+    let mut updates: u64 = 0
+    while sent < goal {
+        let n = order.min(order.min(room, conn_room), 16384u64)
+        if n == 0 {
+            return fail(clone(name), "reader stopped after \(sent)")
+        }
+        from = list.len(p.out)
+        remote_data(mut p, reader, xs(n), false)
+        engine.consumed(mut p.c, mut p.pool, reader, n)
+        let _ = engine.write_credit(mut p.c, mut p.pool, 1 << 20, mut p.out)
+        if let Some(_) = p.err {
+            return fail(clone(name), "a peer within its credit failed after \(sent)")
+        }
+        let back = credited(p.out, from, 0)
+        if back > 0 {
+            updates += 1
+        }
+        room = room - n + credited(p.out, from, reader)
+        conn_room = conn_room - n + back
+        sent += n
+        if conn_room > window - held || 2 * conn_room < window - held {
+            return fail(clone(name), "\(conn_room) credit with \(held) held")
+        }
+    }
+    // Each update returns at least half of what is not held.
+    if updates * (window - held) > 2 * (goal + 16384 + early) {
+        return fail(clone(name), "\(updates) updates for \(sent) bytes")
+    }
+    // A reset stream's unread bytes come back once its owner drops them.
+    if held_streams > 0 {
+        from = list.len(p.out)
+        let mut code: Bytes = list.new()
+        list.fill(mut code, 4, 0)
+        push_frame(mut p, frame.RST_STREAM, 0, 1, code)
+        engine.consumed(mut p.c, mut p.pool, 1, 65535)
+        let _ = engine.write_credit(mut p.c, mut p.pool, 1 << 20, mut p.out)
+        held -= 65535
+        conn_room += credited(p.out, from, 0)
+        if conn_room > window - held || 2 * conn_room < window - held {
+            return fail(clone(name), "\(conn_room) credit after a reset left \(held) held")
+        }
+    }
+    Ok(())
+}
