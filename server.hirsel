@@ -189,13 +189,16 @@ fn generation(
     std.https.server(take identities)
 }
 
-// Even if a connection dies with one unanswered loan request, Reap must fit.
-// Reserve two slots per socket and one for Drain.
-resource type Completion: send {
-    to: core.Client[Work],
-    id: u64,
-} drop(c) {
-    let _ = conn.try_send(c.to, Reap(c.id))
+type Watch[T: cross]: send {
+    life: core.Inbox[()],
+    events: core.Client[T],
+    notice: T,
+}
+
+fn watch_end[T: cross](take watch: Watch[T]) waits {
+    let Watch(life: take life, events: take events, notice: take notice) = take watch
+    let _ = conn.receive(life)
+    let _ = conn.send(events, take notice)
 }
 
 type SocketJob[S: shareable + send]: send {
@@ -207,8 +210,8 @@ type SocketJob[S: shareable + send]: send {
     serving: Serving[S],
     reports: core.Client[FailureReport],
     stop: Receiver[Until],
-    answers: core.Inbox[Option[Capacity]],
-    done: Completion,
+    lender: Lender,
+    life: core.Client[()],
 }
 
 fn run_socket[S: shareable + send](take job: SocketJob[S]) waits {
@@ -221,8 +224,8 @@ fn run_socket[S: shareable + send](take job: SocketJob[S]) waits {
         serving: take serving,
         reports: take reports,
         stop: take stop,
-        answers: take answers,
-        done: take done,
+        lender: take lender,
+        life: take life,
     ) = take job
     let Serving(state: take state, run) = take serving
     let _ = socket_on(
@@ -235,15 +238,16 @@ fn run_socket[S: shareable + send](take job: SocketJob[S]) waits {
         take state,
         run,
         take stop,
-        Some(Lender(tx: conn.client(done.to), answers: take answers, index: done.id)),
+        Some(take lender),
     )
-    drop(take done)
+    drop(take life)
 }
 
 type Active {
     id: u64,
     stop: Sender[Until],
     child: Task[()],
+    watcher: Task[()],
     borrowed: u64,
     replies: core.Client[Option[Capacity]],
 }
@@ -262,6 +266,14 @@ fn borrow(mut c: Active, mut borrowed: u64, most: u64, n: u64) -> Option[Capacit
 }
 
 fn run_unit[X: cross, S: shareable + send](take launch: Launch[X, S]) -> bool waits {
+    let run: fn(take SocketJob[S]) waits = run_socket
+    manage_unit(take launch, run)
+}
+
+fn manage_unit[X: cross, S: shareable + send](
+    take launch: Launch[X, S],
+    run: fn(take SocketJob[S]) waits,
+) -> bool waits {
     let Launch(
         index,
         tasks,
@@ -343,9 +355,11 @@ fn run_unit[X: cross, S: shareable + send](take launch: Launch[X, S]) -> bool wa
                             id: _,
                             borrowed: held,
                             child: take child,
+                            watcher: take watcher,
                             ..,
                         ) = list.swap_remove(mut live, j)
                         let _ = task.join(take child)
+                        let _ = task.join(take watcher)
                         borrowed -= held
                         if !draining {
                             let _ = conn.send(events, Released(index))
@@ -371,9 +385,16 @@ fn run_unit[X: cross, S: shareable + send](take launch: Launch[X, S]) -> bool wa
                     let _ = conn.send(events, Released(index))
                     continue
                 }
-                let Ok(take done) = Completion(to: conn.client(to), id: next) else {
-                    return false
+                let life_pair: Result[
+                    (core.Client[()], core.Inbox[()]),
+                    Capacity,
+                ] = conn.new(1, bytes 0)
+                let Ok((take life, take ended)) = take life_pair else {
+                    let _ = conn.send(events, Released(index))
+                    continue
                 }
+                let id = next
+                next += 1
                 let job = SocketJob(
                     socket: take socket,
                     server: take held,
@@ -383,45 +404,36 @@ fn run_unit[X: cross, S: shareable + send](take launch: Launch[X, S]) -> bool wa
                     serving: share_serving(serving),
                     reports: conn.client(reports),
                     stop: take rx,
-                    answers: take answers,
-                    done: take done,
+                    lender: Lender(tx: conn.client(to), answers: take answers, index: id),
+                    life: take life,
                 )
-                match task.try_spawn(tasks, bytes budget, take job, run_socket) {
-                    Ok(
-                        take child,
-                    ) => list.push(
-                        mut live,
-                        Active(
-                            id: next,
-                            stop: take stop,
-                            child: take child,
-                            borrowed: 0,
-                            replies: take replies,
-                        ),
-                    ),
-                    Error((_, take rejected)) => {
-                        let SocketJob(done: take token, ..) = take rejected
-                        let Completion(to: _, id: _) = take token
-                        let _ = conn.send(events, Released(index))
-                    },
+                let Ok(take child) = task.try_spawn(tasks, bytes budget, take job, run) else {
+                    let _ = conn.send(events, Released(index))
+                    continue
                 }
-                next += 1
+                // Closing the last client is mechanical even when the socket task traps.
+                let watch = Watch(life: take ended, events: conn.client(to), notice: Reap(id))
+                let Ok(take watcher) = task.try_spawn(tasks, bytes 0, take watch, watch_end) else {
+                    let _ = std.task.cancel_join(take child)
+                    let _ = conn.send(events, Released(index))
+                    continue
+                }
+                list.push(
+                    mut live,
+                    Active(
+                        id,
+                        stop: take stop,
+                        child: take child,
+                        watcher: take watcher,
+                        borrowed: 0,
+                        replies: take replies,
+                    ),
+                )
             },
         }
     }
     drop(take life)
     true
-}
-
-type Watch: send {
-    index: u64,
-    life: core.Inbox[()],
-    events: core.Client[Notice],
-}
-
-fn watch_unit(take watch: Watch) waits {
-    let _ = conn.receive(watch.life)
-    let _ = conn.send(watch.events, Exited(watch.index))
 }
 
 type AcceptJob: send {
@@ -621,8 +633,8 @@ pub fn serve[X: cross, S: shareable + send](
         let index = list.len(units)
         let life_pair: Result[(core.Client[()], core.Inbox[()]), Capacity] = conn.new(1, bytes 0)
         let (take life, take ended) = take life_pair ?=> |e| NoRoom(e)
-        let watch = Watch(index, life: take ended, events: conn.client(tx))
-        let Ok(take watcher) = task.try_spawn(tasks, bytes 8192, take watch, watch_unit) else {
+        let watch = Watch(life: take ended, events: conn.client(tx), notice: Exited(index))
+        let Ok(take watcher) = task.try_spawn(tasks, bytes 8192, take watch, watch_end) else {
             return Error(Closed)
         }
         list.push(mut watchers, take watcher)

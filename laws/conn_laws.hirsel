@@ -3598,6 +3598,180 @@ fn group_drain_sends_both_goaways_and_joins_a_stuck_connection(
     Ok(())
 }
 
+fn trap_after_loan(take job: SocketJob[Clock]) waits {
+    if job.lender.index >= 3 {
+        run_socket(take job)
+        return
+    }
+    result.unwrap(adjust(job.lender, Borrow(job.lender.index, 8 * MIB)))
+    let SocketJob(socket: take socket, life: take life, ..) = take job
+    let (take _r, take w) = net.split(take socket)
+    let mut writer = take w
+    result.unwrap(put(mut writer, b"lent"))
+    core.fail("connection ended holding the whole loan")
+}
+
+fn trapping_unit(take launch: Launch[Clock, Clock]) -> bool waits {
+    manage_unit(take launch, trap_after_loan)
+}
+
+fn receive_large_call(_clock: Clock, take stream: Stream) waits {
+    let Ok(Head(_, false)) = next(stream) else {
+        return
+    }
+    result.unwrap(widen(stream, 8 * MIB))
+    let mut record: Bytes = list.with_capacity(4 * MIB + 5)
+    while let Ok(Body(take data, end)) = next(stream) {
+        list.append(mut record, data)
+        if end {
+            break
+        }
+    }
+    assert(list.len(record) == 4 * MIB + 5)
+    assert(list.slice(record, 0, 5) == b"\x00\x00\x40\x00\x00")
+    let message: Bytes = clone(list.slice(record, 5, list.len(record)))
+    assert(message[4 * MIB - 1] == b'z')
+    let mut head = result.unwrap(hpack.fields(256, 2))
+    hpack.push(mut head, b":status", b"200", false)
+    hpack.push(mut head, b"content-type", b"application/grpc", false)
+    let mut tail = result.unwrap(hpack.fields(128, 1))
+    hpack.push(mut tail, b"grpc-status", b"0", false)
+    result.unwrap(finish_with(stream, Some(take head), b"\x00\x00\x00\x00\x00", take tail))
+}
+
+fn large_call(
+    tasks: Tasks,
+    clock: Clock,
+    take r: ReadHalf,
+    take w: WriteHalf,
+) -> Result[(), String] waits {
+    let until = At(clock, 5000000000)
+    let (
+        take owner,
+        take client,
+    ) = result.unwrap(client_on(tasks, clock, false, take r, take w, options(), until))
+    let mut head = result.unwrap(hpack.fields(512, 6))
+    hpack.push(mut head, b":method", b"POST", false)
+    hpack.push(mut head, b":scheme", b"http", false)
+    hpack.push(mut head, b":path", b"/law.Large/Decoded", false)
+    hpack.push(mut head, b":authority", b"localhost", false)
+    hpack.push(mut head, b"content-type", b"application/grpc", false)
+    hpack.push(mut head, b"te", b"trailers", false)
+    let stream = result.unwrap(open(client, head, false, until))
+    let mut record: Bytes = list.with_capacity(4 * MIB + 5)
+    list.append(mut record, b"\x00\x00\x40\x00\x00")
+    list.fill(mut record, 4 * MIB, b'z')
+    result.unwrap(write(stream, record, true))
+    let Ok(Head(_, false)) = next(stream) else {
+        return Error("the replacement connection could not receive 4 MiB")
+    }
+    let mut reply: Bytes = list.new()
+    while let Ok(take piece) = next(stream) {
+        match take piece {
+            Body(take data, false) => list.append(mut reply, data),
+            Tail(take tail) => {
+                if reply == b"\x00\x00\x00\x00\x00"
+                    && hpack.count(tail) == 1
+                    && hpack.name(tail, 0) == b"grpc-status"
+                    && hpack.value(tail, 0) == b"0" {
+                    let _ = close(take owner, until)
+                    return Ok(())
+                }
+                break
+            },
+            _ => break,
+        }
+    }
+    Error("the 4 MiB call did not return an empty message and OK trailers")
+}
+
+@test
+fn trapped_connections_release_their_slots_and_loans_in_each_unit(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let world = law_world_with(
+        tasks,
+        std.sim.net.Config(queue_bytes: 65536, fragment_bytes: 1460, latency_ns: 0),
+    )
+    let (take l, addr) = listen_law(world.net)?
+    let mut listener = take l
+    let mut limits = group_limits()
+    limits.unit_bytes = 16 * MIB
+    let (
+        take events,
+        take rx,
+    ): (core.Client[Notice], core.Inbox[Notice]) = result.unwrap(conn.new(4, bytes 0))
+    let (
+        take life,
+        take _ended,
+    ): (core.Client[()], core.Inbox[()]) = result.unwrap(conn.new(1, bytes 0))
+    let (take reports, take _logger) = result.unwrap(diagnostics(tasks, world.clock, quiet()))
+    let mut members: List[Member] = list.new()
+    let mut units: List[Task[bool]] = list.new()
+    for index in 0u64 .. limits.units {
+        let launch = Launch(
+            index,
+            tasks,
+            clock: world.clock,
+            limits,
+            parts: 0,
+            room: 0,
+            events: conn.client(events),
+            life: conn.client(life),
+            reports: conn.client(reports),
+            seed: world.clock,
+            make: room_factory,
+            handler: receive_large_call,
+        )
+        let unit = result
+            .unwrap(task.spawn_unit(tasks, bytes limits.unit_bytes, take launch, trapping_unit))
+        list.push(mut units, take unit)
+        list.push(mut members, result.unwrap(start_member(rx, list.new(), world.clock, 5000000000)))
+    }
+    let mut cursor = 0u64
+    for round in 0u64 .. 4 {
+        for index in 0u64 .. limits.units {
+            let client = result.unwrap(host.connect(world.net, addr, Never))
+            let (take accepted, _) = result.unwrap(host.accept(mut listener, Never))
+            if !dispatch(mut members, mut cursor, limits, take accepted) {
+                return Error("the unit stopped accepting sockets")
+            }
+            let Ok(Dequeued(i)) = conn.receive_until(rx, At(world.clock, 5000000000)) else {
+                return Error("the next socket was not accepted")
+            }
+            if i != index {
+                return Error("the next unit lost its slot")
+            }
+            members[i].queued -= 1
+            let (take read, take write) = net.split(take client)
+            if round < 3 {
+                let mut reader = take read
+                if result.unwrap(read_exact(mut reader, 4)) != b"lent" {
+                    return Error("the connection did not receive the loan")
+                }
+            } else {
+                large_call(tasks, world.clock, take read, take write)?
+            }
+            let Ok(Released(j)) = conn.receive_until(rx, At(world.clock, 5000000000)) else {
+                return Error("the unit did not release its slot")
+            }
+            if j != i {
+                return Error("another unit released the slot")
+            }
+            members[j].outstanding -= 1
+        }
+    }
+    for member in members {
+        result.unwrap(conn.send(member.to, Drain(5000000000)))
+    }
+    while let Some(take unit) = list.pop(mut units) {
+        if !result.unwrap(task.join(take unit)) {
+            return Error("the unit failed during drain")
+        }
+    }
+    Ok(())
+}
+
 @test
 fn losing_a_busy_unit_wakes_the_supervisor_and_reclaims_the_socket(
     tasks: Tasks,
@@ -3616,8 +3790,8 @@ fn losing_a_busy_unit_wakes_the_supervisor_and_reclaims_the_socket(
     let watcher = task.spawn(
         tasks,
         bytes 8192,
-        Watch(index: 0, life: take ended, events: conn.client(events)),
-        watch_unit,
+        Watch(life: take ended, events: conn.client(events), notice: Exited(0)),
+        watch_end,
     )
     let (take reports, take _logger) = result.unwrap(diagnostics(tasks, world.clock, quiet()))
     let launch: Launch[
