@@ -142,6 +142,9 @@ type Item: send = Got(Piece) | Gone(Error)
 
 type Done = Sender[Result[(), Error]]
 
+/// The smallest part of a body write tries before it returns NoRoom.
+const PART_MIN: u64 = 1024
+
 /// A queued write's HEADERS or the way its DATA ends.
 /// SendRest writes its head before the DATA and its trailers after it.
 type Ending: send =
@@ -216,16 +219,43 @@ pub fn respond(s: Stream, head: hpack.Fields, end_stream: bool) -> Result[(), Er
 }
 
 /// Writes body as DATA as flow control allows; returns once every byte is in the
-/// connection's output.
+/// connection's output. The copy comes from the calling task's budget. A body too large
+/// for what is left of it goes out in parts, each copied after the one before has left,
+/// so body can be larger than Options.handler_bytes. NoRoom means that not even a small
+/// part fit; the parts before it may have gone out.
 pub fn write(s: Stream, body: Bytes, end_stream: bool) -> Result[(), Error] waits {
-    let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
-    let ending: Ending = if end_stream {
-        EndData
-    } else {
-        Open
+    let end = list.len(body)
+    let mut most = end
+    let mut at: u64 = 0
+    loop {
+        // Before the part, which may take all that is left of the budget.
+        let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
+        let mut part: Bytes = list.new()
+        loop {
+            match list.try_reserve(mut part, std.order.min(most, end - at)) {
+                Ok(()) => break,
+                Error(refused) => {
+                    if most <= PART_MIN {
+                        return Error(NoRoom(refused))
+                    }
+                    most /= 2
+                },
+            }
+        }
+        let to = at + std.order.min(most, end - at)
+        list.append(mut part, list.slice(body, at, to))
+        let ending: Ending = if end_stream && to == end {
+            EndData
+        } else {
+            Open
+        }
+        submit(s.tx, Writing(s.id, take part, take ending, take tx))?
+        await_reply(rx, s.until)?
+        if to == end {
+            return Ok(())
+        }
+        at = to
     }
-    submit(s.tx, Writing(s.id, clone(body), take ending, take tx))?
-    await_reply(rx, s.until)
 }
 
 /// Ends the stream with trailers.

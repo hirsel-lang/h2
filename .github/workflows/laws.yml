@@ -33,6 +33,7 @@ jobs:
         hirsel.ai/h2@4/conn/a_read_with_more_requests_than_one_turn_keeps_every_stream_in_order
         hirsel.ai/h2@4/conn/a_response_handed_over_at_once_resumes_after_its_window_opens
         hirsel.ai/h2@4/conn/a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound
+        hirsel.ai/h2@4/conn/a_shared_body_larger_than_the_handler_budget_arrives_whole
         hirsel.ai/h2@4/conn/client_keepalive_runs_only_while_a_stream_is_active
         hirsel.ai/h2@4/conn/deadline_after_data_discards_queued_writes_and_sends_grpc_trailers
         hirsel.ai/h2@4/conn/deadline_before_head_sends_grpc_trailers_only

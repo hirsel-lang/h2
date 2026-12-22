@@ -217,6 +217,12 @@ connection. The client disables push and advertises zero peer-initiated streams.
 It closes connections beyond `connections_max` on accept. When calling `serve_connection`
 directly, give the calling task at least `task_bytes` of its own allowance.
 
+`handler_bytes` bounds what a handler holds, not the size of its reply. `write` copies the
+body into the handler's allowance; when the whole copy does not fit, it sends the body in
+smaller parts, each copied after the one before has left. Other streams can send
+between the parts. Keep a large body in the shared state, or build and write it piece by
+piece. If not even 1 KiB fits, `write` returns `NoRoom` with the bytes asked for and left.
+
 ## Laws
 
 `hirsel test . --all --locked --test-timeout 300` runs them all:
@@ -239,6 +245,8 @@ directly, give the calling task at least `task_bytes` of its own allowance.
   - A missed SETTINGS ACK closes the connection with `SETTINGS_TIMEOUT` at exactly 10 s.
   - A peer that stops reading while a handler writes 8 MiB is calmed inside the
     connection's budget.
+  - A shared body up to sixteen times `handler_bytes` arrives whole through the default
+    options, and resumes each time the peer reopens its windows.
   - A server-side cancel racing the client's in-flight DATA and trailers leaves the
     connection serving its next stream.
   - A handler that fails gets the configured `on_handler_failure` response at once, as

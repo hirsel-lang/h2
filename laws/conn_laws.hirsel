@@ -341,6 +341,154 @@ fn a_peer_that_stops_reading_is_calmed_within_the_connection_budget(
 }
 
 // ---------------------------------------------------------------------------------------
+// A handler's budget bounds the handler, not the reply: a body shared by every handler
+// arrives whole through the default options however much larger than handler_bytes it is.
+// The peer opens the default 65,535-byte windows (RFC 9113 §6.9.2) again only once they
+// are used up, so a body beyond them has to resume. END_STREAM comes once, at the end.
+type Page: shareable + send {
+    body: Bytes
+}
+
+type PageServer: send {
+    listener: Listener,
+    clock: Clock,
+    tasks: Tasks,
+    page: Page
+}
+
+fn page_byte(i: u64) -> u8 {
+    int.truncate(i * 2654435761 / 65536)
+}
+
+fn page_handler(page: Page, take s: Stream) waits {
+    let Ok(Head(..)) = next(s) else {
+        return
+    }
+    let mut head = result.unwrap(hpack.fields(256, 4))
+    hpack.push(mut head, b":status", b"200", false)
+    if let Error(_) = respond(s, head, false) {
+        return
+    }
+    let _ = write(s, page.body, true)
+}
+
+fn serve_page(take job: PageServer) -> Result[(), Error] waits {
+    let PageServer(listener: take l, clock, tasks, page: take page) = take job
+    let mut listener = take l
+    let (take r, take w) = match accept_one(mut listener) {
+        Ok(take halves) => take halves,
+        Error(e) => return Error(Net(e)),
+    }
+    serve_connection(tasks, clock, take r, take w, options(), take page, page_handler)
+}
+
+fn read_page(mut r: ReadHalf, mut w: WriteHalf, size: u64) -> Result[(), String] waits {
+    let mut got: u64 = 0
+    let mut window: u64 = 65535
+    loop {
+        let Ok(take f) = read_frame(mut r) else {
+            return Error("the connection ended at byte \(got) of \(size)")
+        }
+        if f.stream != 1 || f.kind == 1 {
+            continue
+        }
+        if f.kind != 0 {
+            return Error("frame kind \(f.kind) ended the reply at byte \(got) of \(size)")
+        }
+        let n = list.len(f.payload)
+        if n > window || got + n > size {
+            return Error("DATA ran past the window or the body at byte \(got) of \(size)")
+        }
+        for i in 0u64 .. n {
+            if f.payload[i] != page_byte(got + i) {
+                return Error("byte \(got + i) of \(size) is wrong")
+            }
+        }
+        got += n
+        window -= n
+        if f.flags & 1 != 0 {
+            return if got == size {
+                Ok(())
+            } else {
+                Error("END_STREAM came at byte \(got) of \(size)")
+            }
+        }
+        if window == 0 {
+            let mut update: Bytes = list.new()
+            put_u32(mut update, 65535)
+            let mut both = raw_frame(8, 0, 0, update)
+            list.append(mut both, raw_frame(8, 0, 1, update))
+            if let Error(_) = put(mut w, both) {
+                return Error("the peer could not open its windows")
+            }
+            window = 65535
+        }
+    }
+}
+
+@test
+fn a_shared_body_larger_than_the_handler_budget_arrives_whole(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    for size in [
+        0u64,
+        1u64,
+        16384u64,
+        16385u64,
+        32768u64,
+        // Around the most a handler can copy at once.
+        64800u64,
+        64900u64,
+        65000u64,
+        65040u64,
+        65535u64,
+        100000u64,
+        1048576u64,
+    ] {
+        let world = law_world_with(
+            tasks,
+            std.sim.net.Config(queue_bytes: 16384, fragment_bytes: 2048, latency_ns: 0),
+        )
+        let (take listener, addr) = listen_law(world.net)?
+        let mut body: Bytes = list.with_capacity(size)
+        for i in 0u64 .. size {
+            list.push(mut body, page_byte(i))
+        }
+        let server = task.spawn(
+            tasks,
+            bytes options().task_bytes + size,
+            PageServer(
+                listener: take listener,
+                clock: world.clock,
+                tasks,
+                page: Page(body: take body),
+            ),
+            serve_page,
+        )
+        let Ok(take socket) = host.connect(world.net, addr, Never) else {
+            return Error("the peer could not connect")
+        }
+        let (take r, take w) = net.split(take socket)
+        let mut reader = take r
+        let mut writer = take w
+        let mut start = client_preface()
+        list.append(mut start, raw_frame(4, 0, 0, b""))
+        list.append(mut start, raw_frame(4, 1, 0, b""))
+        list.append(mut start, raw_frame(1, 5, 1, get_head()))
+        if let Error(_) = put(mut writer, start) {
+            return Error("the peer could not write its request")
+        }
+        read_page(mut reader, mut writer, size)?
+        let _ = (take reader, take writer)
+        if let Ok(Ok(())) = task.join(take server) {} else {
+            return Error("the server did not close cleanly after \(size) bytes")
+        }
+        let _ = take world
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
 // D6 (RFC 9113 §5.1, "closed"): the server resets a stream with CANCEL while the client's
 // DATA and trailers for it are already on the way. They get minimal processing; the
 // connection lives and answers the next request.
