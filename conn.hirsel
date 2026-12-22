@@ -1899,8 +1899,18 @@ fn reap(mut m: Machine) waits {
     }
 }
 
+/// The tick has nothing left to do. A connection without streams then sleeps until its peer
+/// or its application acts, and the overdue tick runs after that turn.
+fn quiet(m: Machine) -> bool {
+    list.len(m.streams) == 0 && list.len(m.asks) == 0 && engine.at_rest(m.c, m.scratch)
+}
+
 fn next_wake(m: Machine) -> u64 {
-    let mut w = m.tick_at
+    let mut w = if quiet(m) {
+        NEVER
+    } else {
+        m.tick_at
+    }
     if m.settings_at < w {
         w = m.settings_at
     }

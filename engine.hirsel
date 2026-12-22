@@ -3054,6 +3054,18 @@ pub fn tick(mut c: Connection) {
     c.late_frames /= 2
 }
 
+/// Neither tick(c) nor rest(s) would change anything until the connection does more work.
+pkg fn at_rest(c: Connection, s: Scratch) -> bool {
+    c.nuisance == 0
+        && c.data_budget == c.data_budget_max
+        && c.empty_data_frames == 0
+        && c.late_bytes == 0
+        && c.late_frames == 0
+        && hpack.count(s.fields) == 0
+        && list.capacity(s.decode_scratch) == 0
+        && list.capacity(s.send_block) == 0
+}
+
 pub fn state(c: Connection, p: StreamPool, stream: u32) -> StreamState {
     check_pool(c, p)
     if let Some(i) = find(c, p, stream) {

@@ -127,7 +127,8 @@ One connection is three tasks:
   sends `GOAWAY(NO_ERROR)`, lets live streams finish until its deadline, closes the
   transport, and joins the task.
 
-The connection task uses one clock for its timers. It ticks the engine every second and
+The connection task uses one clock for its timers. It ticks the engine every second while
+the connection has streams or a counter to reset, so a quiet connection does not wake. It
 reports `SETTINGS_TIMEOUT` if the peer has not acknowledged its SETTINGS within 10 seconds.
 
 ### Deadlines and cancellation

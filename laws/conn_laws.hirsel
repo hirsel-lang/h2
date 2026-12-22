@@ -3341,3 +3341,68 @@ fn a_connection_on_its_own_lends_only_what_its_caller_holds_beyond_task_bytes(
     let _ = take world
     Ok(())
 }
+
+/// Steps the clock until no timer is left, or until limit steps have passed.
+fn law_clock_stops(take job: (std.sim.world.World, u64)) -> bool waits {
+    let (take initial, limit) = take job
+    let mut world = take initial
+    for _ in 0u64 .. limit {
+        if !std.sim.world.step(mut world) {
+            return true
+        }
+    }
+    false
+}
+
+/// bug: each connection woke once a second for its whole life, so a server spent more on
+/// its quiet connections than on the busy one. A minute is far beyond the ten seconds of
+/// the SETTINGS timer (RFC 9113 §6.5.3), the last thing a quiet connection waits for.
+@test
+fn a_quiet_connection_leaves_no_timer_and_still_answers(tasks: Tasks) -> Result[(), String] waits {
+    let (take initial, clock) = std.sim.world.new(7, 0, 0)
+    let mut world = take initial
+    let plan = std.sim.world.detach(mut world)
+    let (n, take port) = provide.net(bytes 4096)
+    let config = std.sim.net.Config(queue_bytes: 16, fragment_bytes: 3, latency_ns: 0)
+    let link = task.spawn(
+        tasks,
+        bytes 4194304,
+        LawLink(port: take port, tasks, net: n, clock, plan: take plan, config),
+        law_network,
+    )
+    let (take listener, addr) = listen_law(n)?
+    let o = single_handler_options()
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeJob(listener: take listener, clock, tasks, o: take o, handler: blocked_handler),
+        serve_one,
+    )
+    let Ok(take socket) = host.connect(n, addr, Never) else {
+        return Error("the peer could not connect")
+    }
+    let (take r, take w) = net.split(take socket)
+    let mut reader = take r
+    let mut writer = take w
+    let mut start = client_preface()
+    list.append(mut start, raw_frame(4, 0, 0, b""))
+    list.append(mut start, raw_frame(4, 1, 0, b""))
+    list.append(mut start, raw_frame(6, 0, 0, b"pingping"))
+    list.append(mut start, raw_frame(1, 5, 3, get_head()))
+    if let Error(_) = put(mut writer, start) {
+        return Error("the peer could not write its first request")
+    }
+    let _ = await_frame(mut reader, 1, 3)?
+    let ticker = task.spawn(tasks, bytes 65536, (take world, 60), law_clock_stops)
+    let Ok(true) = task.join(take ticker) else {
+        return Error("a connection with nothing to do still sets timers")
+    }
+    if let Error(_) = put(mut writer, raw_frame(1, 5, 5, get_head())) {
+        return Error("the peer could not write its second request")
+    }
+    let _ = await_frame(mut reader, 1, 5)?
+    let _ = (take reader, take writer)
+    let _ = task.join(take server)
+    let _ = take link
+    Ok(())
+}
