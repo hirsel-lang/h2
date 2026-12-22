@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/h2",
-    version: "4.8.1",
+    version: "4.8.2",
     min_hirsel: "0.5.0",
     description: Some(
         "HTTP/2 framing, HPACK, a connection engine, and client and server drivers for Hirsel",
@@ -24,10 +24,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/http_wire",
                 major: 1,
-                root: "sha256:d877cc6d28d5ff9a5715cb1ba8ef803334b4f2afca1b0a1d0c6c326b06ddbce6",
+                root: "sha256:95a688f90f5b225d5086a00cf740968afa26386321888f49c242c610d8ef0ede",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/http_wire",
-                    rev: "6de0766f2c664a7b16edd832ff044c0f53087df3",
+                    rev: "a33afb43b0a44de1dd9fb693baa1aaf5275ca7a0",
                     reference: None,
                     dir: None,
                 ),
