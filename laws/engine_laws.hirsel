@@ -459,6 +459,206 @@ pub fn engine_receive_credit_is_exact() -> Result[(), String] {
     Ok(())
 }
 
+type CreditOp: key =
+    Open
+    | Arrive(u64, u64, bool)
+    | Take(u64, u64)
+    | Cancel(u64)
+    | PeerReset(u64)
+    | Release(u64)
+
+type CreditScript {
+    window: u64,
+    ops: List[CreditOp]
+}
+
+/// One upload as its sender and its reader see it.
+type Upload {
+    id: u32,
+    room: u64,
+    held: u64,
+    phase: UploadPhase,
+    released: bool
+}
+
+type UploadPhase: key = Sending | Cancelled | Over
+
+fn draw_credit_script(mut s: std.prop.Source) -> CreditScript {
+    let windows: Inline[u64, 3] = [65535, 98304, 262144]
+    let window = windows[std.prop.below(mut s, 3)]
+    let mut ops: List[CreditOp] = list.new()
+    for _ in 0u64 .. 8 + std.prop.below(mut s, 72) {
+        let pick = std.prop.below(mut s, 8)
+        list.push(
+            mut ops,
+            match std.prop.below(mut s, 16) {
+                0 | 1 => Open,
+                2 ..= 8 => Arrive(pick, 1 + std.prop.below(mut s, 16384), false),
+                9 => Arrive(pick, 1 + std.prop.below(mut s, 16384), true),
+                10 ..= 12 => Take(pick, 1 + std.prop.below(mut s, 40000)),
+                13 => Cancel(pick),
+                14 => PeerReset(pick),
+                _ => Release(pick),
+            },
+        )
+    }
+    CreditScript(window, ops: take ops)
+}
+
+fn show_credit_script(sc: CreditScript, mut out: String) {
+    string.push(mut out, "window \(sc.window)")
+    for op in sc.ops {
+        string.push(
+            mut out,
+            match op {
+                Open => "; open",
+                Arrive(k, n, end) => "; arrive \(k) \(n) \(end)",
+                Take(k, n) => "; take \(k) \(n)",
+                Cancel(k) => "; cancel \(k)",
+                PeerReset(k) => "; peer reset \(k)",
+                Release(k) => "; release \(k)",
+            },
+        )
+    }
+}
+
+/// The shadow: every byte of a window is credit the sender has, a byte a reader holds, or
+/// owed. Readers may outlive their stream, and a cancelled stream's sender keeps sending
+/// until it hears.
+fn receive_windows(sc: CreditScript) -> Result[(), String] {
+    let mut l = h2.limits()
+    l.max_concurrent_streams = 2
+    l.tuning.initial_window_size = 65535
+    l.tuning.connection_window = sc.window
+    let mut p = server(l, 65535)
+    let mut conn_room = 65535 + credited(p.out, 0, 0)
+    let mut ups: List[Upload] = list.new()
+    for step in 0u64 .. list.len(sc.ops) + 1 {
+        let from = list.len(p.out)
+        let n_ups = list.len(ups)
+        let op = if step < list.len(sc.ops) {
+            sc.ops[step]
+        } else {
+            Open
+        }
+        if step == list.len(sc.ops) {
+            for i in 0u64 .. n_ups {
+                engine.consumed(mut p.c, mut p.pool, ups[i].id, ups[i].held)
+                ups[i].held = 0
+            }
+        } else if op == Open {
+            if engine.live_work(p.c) < 2 {
+                let id: u32 = int.narrow(n_ups * 2 + 1)
+                remote_headers(mut p, id, common("POST"), false)
+                list.push(
+                    mut ups,
+                    Upload(id: id, room: 65535, held: 0, phase: Sending, released: false),
+                )
+            }
+        } else if n_ups > 0 {
+            match op {
+                Open => {},
+                Arrive(pick, want, end) => {
+                    let i = n_ups - 1 - pick % order.min(n_ups, 4u64)
+                    let n = order.min(want, order.min(ups[i].room, conn_room))
+                    if n > 0 && ups[i].phase != Over {
+                        remote_data(mut p, ups[i].id, xs(n), end)
+                        ups[i].room -= n
+                        conn_room -= n
+                        if ups[i].phase == Sending {
+                            ups[i].held += n
+                        }
+                        if end {
+                            ups[i].phase = Over
+                        }
+                    }
+                },
+                Take(pick, want) => {
+                    let i = n_ups - 1 - pick % n_ups
+                    let n = order.min(want, ups[i].held)
+                    engine.consumed(mut p.c, mut p.pool, ups[i].id, n)
+                    ups[i].held -= n
+                },
+                Cancel(pick) => {
+                    let i = n_ups - 1 - pick % order.min(n_ups, 2u64)
+                    if ups[i].phase == Sending {
+                        let _ = engine.reset(mut p.c, mut p.pool, ups[i].id, Cancel, mut p.out)
+                        ups[i].phase = Cancelled
+                    }
+                },
+                PeerReset(pick) => {
+                    let i = n_ups - 1 - pick % order.min(n_ups, 2u64)
+                    if ups[i].phase == Sending {
+                        let mut b: Bytes = list.new()
+                        frame.write_rst_stream(ups[i].id, 0x8, mut b)
+                        push(mut p, b)
+                        ups[i].phase = Over
+                    }
+                },
+                Release(pick) => {
+                    let i = n_ups - 1 - pick % order.min(n_ups, 4u64)
+                    if ups[i].phase != Sending && !ups[i].released {
+                        if engine.state(p.c, p.pool, ups[i].id) != Closed {
+                            let _ = engine.send_headers(
+                                mut p.c,
+                                mut p.pool,
+                                ups[i].id,
+                                text_fields(b":status: 200\n"),
+                                true,
+                                mut p.scratch,
+                                mut p.out,
+                            )
+                        }
+                        let _ = engine.release_stream(mut p.c, mut p.pool, ups[i].id)
+                        ups[i].released = true
+                    }
+                },
+            }
+        }
+        let _ = engine.write_credit(mut p.c, mut p.pool, 1 << 20, mut p.out)
+        engine.drained(mut p.c)
+        if let Some(_) = p.err {
+            return Error("step \(step): a sender within its credit failed the connection")
+        }
+        conn_room += credited(p.out, from, 0)
+        let mut held = 0u64
+        for i in 0u64 .. list.len(ups) {
+            let back = credited(p.out, from, ups[i].id)
+            held += ups[i].held
+            if ups[i].phase != Sending {
+                if back > 0 {
+                    return Error("step \(step): credit for a stream that is over")
+                }
+                continue
+            }
+            ups[i].room += back
+            let kept = ups[i].room + ups[i].held
+            if kept > 65535 || 2 * (65535 - kept) > 65535 {
+                return Error("step \(step): \(ups[i].room) stream credit, \(ups[i].held) held")
+            }
+        }
+        if conn_room + held > sc.window || 2 * conn_room < sc.window - held {
+            return Error("step \(step): \(conn_room) connection credit, \(held) held")
+        }
+    }
+    Ok(())
+}
+
+@test
+pub fn engine_receive_windows_match_the_shadow() -> Result[(), String] {
+    let mut c = std.prop.config()
+    c.cases = 300
+    c.case_bytes = 16777216
+    match std.prop.check(
+        c,
+        std.prop.make(draw_credit_script, show_credit_script),
+        receive_windows,
+    ) {
+        Ok(()) => Ok(()),
+        Error(()) => Error(string.from("receive-window shadow falsified")),
+    }
+}
+
 @test
 pub fn engine_connection_overrun_is_flow_control() -> Result[(), String] {
     let mut l = h2.limits()

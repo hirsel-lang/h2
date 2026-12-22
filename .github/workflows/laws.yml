@@ -71,6 +71,7 @@ jobs:
         hirsel.ai/h2@4/laws/engine_storms_without_tick_are_calm
         hirsel.ai/h2@4/laws/engine_two_phase_goaway_completes_accepted_and_rejects_above
         hirsel.ai/h2@4/laws/engine_unread_streams_leave_connection_credit_for_the_rest
+        hirsel.ai/h2@4/laws/engine_receive_windows_match_the_shadow
         hirsel.ai/h2@4/laws/engine_worker_pool_reuses_slots_without_hot_allocations
         hirsel.ai/h2@4/laws/frame_encoders_match_rfc9113_layouts
         hirsel.ai/h2@4/laws/frame_header_drops_the_reserved_bit
