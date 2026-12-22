@@ -348,6 +348,8 @@ pub opaque type Connection: send {
     goaway_code: u32,
     debug: Bytes,
     nuisance: u64,
+    /// DATA went out since the peer's last PING.
+    data_since_ping: bool,
     reactions: u64,
     pending_resets: u64,
     local_error_resets: u64,
@@ -560,6 +562,7 @@ fn build(role: h2.Role, l: h2.Limits, pool: Unique) -> Result[Connection, Capaci
         goaway_code: 0,
         debug: list.new(),
         nuisance: 0,
+        data_since_ping: false,
         reactions: 0,
         pending_resets: 0,
         local_error_resets: 0,
@@ -1583,7 +1586,11 @@ fn on_fixed(
         }
         frame.write_ping(true, ping_data, mut out)
         react(mut c, mut out)?
-        nuisance(mut c, mut out)?
+        // Bandwidth estimators (grpc-go) answer each round trip's DATA with one PING, so only a
+        // PING that follows no DATA of ours is a nuisance.
+        if !replace(mut c.data_since_ping, false) {
+            nuisance(mut c, mut out)?
+        }
         return Ok(Some(PeerPing))
     }
     if k == frame.GOAWAY {
@@ -2562,6 +2569,7 @@ pub fn send_data(
     }
     let k: i64 = int.narrow(n_take)
     c.conn_send -= k
+    c.data_since_ping = c.data_since_ping || n_take > 0
     p.streams.rows[i].value.send_window -= k
     if ends {
         local_ended(mut c, mut p, i)

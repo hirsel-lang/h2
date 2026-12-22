@@ -690,6 +690,39 @@ pub fn engine_storms_without_tick_are_calm() -> Result[(), String] {
     if let Some(_) = q.err {
         return fail(string.from("storm"), string.from("ticked PINGs ended the connection"))
     }
+    // grpc-go's bandwidth estimator sends one PING for each round trip that brought it DATA,
+    // thousands a second on a fast link. Those are free; the storm after them is not.
+    let mut g = server(l, 65535)
+    remote_headers(mut g, 1, common("GET"), true)
+    let status = text_fields(b":status: 200\n")
+    result
+        .unwrap(engine.send_headers(
+        mut g.c,
+        mut g.pool,
+        1,
+        status,
+        false,
+        mut g.scratch,
+        mut g.out,
+    ))
+    for _ in 0u64 .. 2 * l.tuning.nuisance_max {
+        let _ = engine.send_data(mut g.c, mut g.pool, 1, b"x", 0, 1, false, 65536, mut g.out)
+        ping_raw(mut g)
+        engine.drained(mut g.c)
+    }
+    if let Some(_) = g.err {
+        return fail(string.from("storm"), string.from("PINGs answering DATA ended the connection"))
+    }
+    for _ in 0u64 .. l.tuning.nuisance_max {
+        if let Some(_) = g.err {
+            return fail(string.from("storm"), string.from("an idle PING was charged twice"))
+        }
+        ping_raw(mut g)
+        engine.drained(mut g.c)
+    }
+    if !calm(g) {
+        return fail(string.from("storm"), string.from("idle PINGs after DATA were free"))
+    }
     Ok(())
 }
 

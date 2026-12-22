@@ -63,6 +63,8 @@ Protocol floods and abuse end in `ENHANCE_YOUR_CALM` under caller-configurable `
 (`pending_reset_max`, `local_error_reset_max`, `max_malformed_streams`,
 `data_frame_budget`, `data_frame_overhead_threshold`, `empty_data_max`, `nuisance_max`,
 `reaction_max`, `continuation_max`).
+A PING is charged to `nuisance_max` only when no DATA of ours went out since the last one:
+grpc-go's bandwidth estimator answers each round trip's DATA with a PING.
 
 Not included, by design: h2c upgrade, server push, the RFC 7540 priority tree, extended CONNECT,
 padding on send, and integration with `std.http`'s router or `std.http_client`.
