@@ -103,7 +103,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: hirsel-lang/testing
-          ref: ac5ef1965d3ce9cbe3a03bdf9249df145c3d3008
+          ref: 6036946a50dacd697f0c4b50e5a22ffd0a62a762
           path: ci-testing
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f
