@@ -253,18 +253,37 @@ already holds such room never waits, so ask for all of it at once. `widen` retur
 once, and changes nothing, for more than a connection can ever hold and when other connections
 hold the server's room.
 
-A peer cannot keep room that others want by standing still. While handlers wait for room, or
-for 15 seconds after the server had none left for a request, a peer has to send or read
-64 KiB a second on a stream that keeps such room. Once it is 10 seconds behind:
+All together, `serve` lends at most five eighths of its allowance: half to handlers, and the
+eighth for windows. Leave the rest for the connections themselves.
+
+A peer cannot keep room that others want by standing still or by trickling. While handlers wait
+for room, or for 30 seconds after the server had none left for a request, a peer has to send or
+read on each stream that keeps such room as many bytes as it keeps in half an hour:
+
+| Room a stream keeps | Bytes a second |
+|---|---|
+| 64 KiB | 37 |
+| 4 MiB | 2,330 |
+| 8 MiB, the most of one connection | 4,660 |
+
+So a phone that gets 8 KiB a second through, with round trips of half a second, keeps its
+upload or download on a full server. Streams of a connection share its link, so bytes of the
+others count for a stream too, up to three times its own and 1 MiB more. Once a peer is 20
+seconds behind, which one that stands still is after 20 seconds:
 
 - If it owes the request, `next` returns `NoRoom` to a widened handler, and its unused room goes
-  to the next in line. If the handler still holds room 10 seconds later, the stream is reset.
+  to the next in line. If the handler still holds room 20 seconds later, the stream is reset.
 - If it does not read the response, the stream is reset.
 - If only the stream's window takes room the server lent, the stream is reset, but no more of
   them than the connection's own `task_bytes` cannot hold.
 
 The reset is `ENHANCE_YOUR_CALM`. Time that a handler spends at work never counts against its
 peer, and while nobody wants the room a stream can stay idle for as long as it likes.
+
+A peer that sends just enough can therefore keep 8 MiB from others for half an hour, or for up
+to two when other streams of its connection send most of the bytes, and for longer if its
+handler reads on without end. A connection's own line comes before other connections. Bound
+these with `handler_timeout_ns`: the deadline of a stream ends its handler and its waiting.
 
 ## Laws
 

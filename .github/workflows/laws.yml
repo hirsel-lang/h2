@@ -57,6 +57,7 @@ jobs:
         hirsel.ai/h2@4/conn/idle_streams_keep_borrowed_room_until_another_connection_needs_it
         hirsel.ai/h2@4/conn/every_advertised_stream_can_upload_at_once_to_handlers_that_read_late
         hirsel.ai/h2@4/conn/room_lent_for_unread_bodies_is_back_when_the_streams_end
+        hirsel.ai/h2@4/conn/slow_clients_keep_room_on_a_full_server_and_still_or_trickling_ones_lose_it
         hirsel.ai/h2@4/conn/uploads_a_small_server_cannot_hold_are_refused_unprocessed_and_the_rest_finish
         hirsel.ai/h2@4/laws/absprio_rfc9218_signals_and_scheduling_order
         hirsel.ai/h2@4/laws/engine_a4_work_coupled_credit_caps_live_work

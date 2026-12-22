@@ -310,10 +310,11 @@ pub fn finish_with(
 /// lost, and next gives Stream(id, EnhanceYourCalm). The stream can still be answered.
 ///
 /// NoRoom is for a handler that has widened its budget, and does not end the stream: others
-/// wait for that room, and the peer has fallen 10 seconds behind sending 64 KiB a second. The
-/// room the handler was not using has gone back. A handler that waits for the rest of
-/// something large should give up; one that waits for something new calls next again. If it
-/// still holds room and the peer falls behind once more, the stream is reset.
+/// wait for that room, and the peer has fallen 20 seconds behind sending as many bytes as the
+/// handler holds in half an hour. The room the handler was not using has gone back. A handler
+/// that waits for the rest of something large should give up; one that waits for something new
+/// calls next again. If it still holds room and the peer falls behind once more, the stream is
+/// reset.
 pub fn next(s: Stream) -> Result[Piece, Error] waits {
     loop {
         match channel.receive_until(s.rx, s.until) {
@@ -415,9 +416,9 @@ pub fn set_deadline(mut s: Stream, at_ns: u64, take expiry: Expiry) -> Result[()
 /// the connection could never lend n bytes (available is then the most it lends), when other
 /// connections hold the server's room, or when a handler that may not wait finds none.
 ///
-/// While others wait for the room, a stream whose peer falls 10 seconds behind reading 64 KiB
-/// a second of the response is reset with ENHANCE_YOUR_CALM; next says what happens to one
-/// whose peer does not send.
+/// While others wait for the room, a stream whose peer falls 20 seconds behind reading as many
+/// bytes as the handler holds in half an hour is reset with ENHANCE_YOUR_CALM; next says what
+/// happens to one whose peer does not send.
 pub fn widen(s: Stream, n: u64) -> Result[(), Error] waits {
     let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
     submit(s.tx, Widening(s.id, n, take tx))?
@@ -655,10 +656,13 @@ type Live {
     expiry: Option[Expiry],
     until: u64,
     alive: Receiver[()],
-    /// Body bytes either way since the last look at who keeps others waiting, how far that
-    /// leaves the peer behind PACE, whether a Probe is out, and whether Hurry has been.
+    /// Body bytes either way since the last tick, those that count for the peer since it was
+    /// last charged, how many of other streams still may, and how many ms it is behind.
     moved: u64,
+    paid: u64,
+    beside: u64,
     behind: u64,
+    /// Whether a Probe is out, and whether Hurry has been.
     probed: bool,
     hurried: bool,
     /// The peer's side is over: no more pieces come.
@@ -684,15 +688,23 @@ const LENT_SHARE: u64 = 2
 /// streams would keep a handler from the whole of the handlers' part.
 const WINDOW_SHARE: u64 = 8
 
-/// What a peer has to send, or read of a response, each second on a stream whose room others
-/// wait for, and how far it may fall behind: 10 seconds. A sender that stops is out after
-/// those, and the slowest one that is not needs 74 seconds for 4 MiB.
-const PACE: u64 = 65536
+/// While others wait for room, a peer has to move as many bytes as it keeps in half an hour.
+/// A connection's handlers hold at most LENT_MAX, so 4.7 KiB a second is enough for all of it.
+const TURNOVER_MS: u64 = 1800000
 
-const BEHIND_MAX: u64 = 10 * PACE
+/// How far behind that a peer may fall. TCP needs 15 seconds for four lost retransmissions on
+/// a link with a round trip of half a second.
+const BEHIND_MS: u64 = 20000
+
+/// Streams share the link, so bytes of the others count for a stream: this many times its own,
+/// and at first, or saved up, as many as BESIDE_MAX. Without a bound, one peer behind a proxy
+/// could stand still for as long as the others move.
+const BESIDE: u64 = 3
+
+const BESIDE_MAX: u64 = 1048576
 
 /// How long a connection looks for such streams after the server had to refuse a request.
-const PRESSED_NS: u64 = 15000000000
+const PRESSED_NS: u64 = 30000000000
 
 /// Held body bytes are kept in buffers of at least this size.
 const HELD_PART: u64 = 4096
@@ -827,6 +839,8 @@ fn make_live(
         until: deadline_of(until),
         alive: take alive_rx,
         moved: 0,
+        paid: 0,
+        beside: BESIDE_MAX,
         behind: 0,
         probed: false,
         hurried: false,
@@ -1131,8 +1145,7 @@ fn lend(mut m: Machine, j: u64, n: u64) -> Result[(), Error] waits {
     }
     m.handlers[j].lent += n
     if let Some(i) = find(m, m.handlers[j].id) {
-        m.streams[i].moved = 0
-        m.streams[i].behind = 0
+        forgive(mut m.streams[i])
         m.streams[i].hurried = false
     }
     Ok(())
@@ -1197,15 +1210,19 @@ fn serve_asks(mut m: Machine) waits {
     }
 }
 
-/// Whether stream i keeps room that others want: what its handler was lent or, while the
-/// server has none left, a part of what the connection borrowed.
-fn keeps(m: Machine, i: u64, t: u64) -> bool {
+/// How much room that others want stream i keeps: what its handler was lent or, while the
+/// server has none left, its window if that is a part of what the connection borrowed.
+fn keeps(m: Machine, i: u64, t: u64) -> u64 {
     if let Some(j) = handler_of(m, m.streams[i].id) {
         if m.handlers[j].lent > 0 {
-            return true
+            return m.handlers[j].lent
         }
     }
-    t < m.pressed_until && m.used > m.room - m.borrowed
+    if t < m.pressed_until && m.used > m.room - m.borrowed {
+        m.body_share
+    } else {
+        0
+    }
 }
 
 /// Only the peer can go on with the request of s.
@@ -1217,17 +1234,34 @@ fn wants_data(s: Live) -> bool {
     !s.ended && !writes && s.unread == 0 && deque.len(s.held) == 0
 }
 
-/// Counts the bytes that moved against PACE if the peer was due; true once it is too far
-/// behind.
-fn late(mut s: Live, due: bool) -> bool {
-    let owed = if due {
-        PACE
-    } else {
-        0
-    }
-    s.behind = int.saturating_sub(s.behind + owed, s.moved)
+/// Starts the count of s anew.
+fn forgive(mut s: Live) {
     s.moved = 0
-    s.behind >= BEHIND_MAX
+    s.paid = 0
+    s.beside = BESIDE_MAX
+    s.behind = 0
+}
+
+/// Counts what moved in the last tick, on s and on all streams together.
+fn count_moved(mut s: Live, all: u64) {
+    let own = s.moved
+    let others = std.order.min(all - own, s.beside)
+    s.beside = std.order.min(BESIDE_MAX, s.beside - others + BESIDE * own)
+    s.paid += own + others
+    s.moved = 0
+}
+
+/// Charges the peer of s a second for the room it keeps, less what it paid; true once it is
+/// too far behind.
+fn late(mut s: Live, room: u64) -> bool {
+    let paid = s.paid
+    s.paid = 0
+    if room == 0 {
+        s.behind = 0
+        return false
+    }
+    s.behind = int.saturating_sub(s.behind + 1000, int.saturating_mul(paid, TURNOVER_MS) / room)
+    s.behind >= BEHIND_MS
 }
 
 /// Ends slot i, whose peer keeps room that others want by standing still.
@@ -1242,37 +1276,39 @@ fn calm(mut m: Machine, i: u64) waits {
 /// handler, or the handler is at work, only the handler can say.
 fn hurry(mut m: Machine, t: u64) waits {
     let wanted = list.len(m.asks) > 0 || t < m.pressed_until
-    let mut moved: u64 = 0
+    let mut all: u64 = 0
     for s in m.streams {
-        moved += s.moved
+        all += s.moved
     }
     let mut i: u64 = 0
     while i < list.len(m.streams) {
         if !wanted {
-            m.streams[i].moved = 0
-            m.streams[i].behind = 0
+            forgive(mut m.streams[i])
             i += 1
             continue
         }
+        count_moved(mut m.streams[i], all)
         if m.streams[i].probed {
             i += 1
             continue
         }
-        if wants_data(m.streams[i]) && keeps(m, i, t) {
+        let room = keeps(m, i, t)
+        if wants_data(m.streams[i]) && room > 0 {
             if let Ok(()) = channel.try_send(m.streams[i].tx, Probe) {
                 m.streams[i].probed = true
             }
             i += 1
             continue
         }
-        // While its window is open the peer reads other streams first, unless it reads none.
-        let unread = match m.streams[i].sending {
-            Some(_) => moved < PACE || engine.send_room(m.c, m.pool, m.streams[i].id) == 0,
-            None => false,
-        }
-        if late(mut m.streams[i], unread) && unread && keeps(m, i, t) {
-            calm(mut m, i)
-            continue
+        if let Some(_) = m.streams[i].sending {
+            // Behind an open window the response waits for others that go first.
+            if engine.send_room(m.c, m.pool, m.streams[i].id) > 0 {
+                m.streams[i].paid = std.order.max(m.streams[i].paid, all)
+            }
+            if late(mut m.streams[i], room) {
+                calm(mut m, i)
+                continue
+            }
         }
         i += 1
     }
@@ -1285,7 +1321,8 @@ fn waiting(mut m: Machine, id: u32) waits {
     }
     m.streams[i].probed = false
     let t = now(m)
-    if !wants_data(m.streams[i]) || !late(mut m.streams[i], true) || !keeps(m, i, t) {
+    let room = keeps(m, i, t)
+    if !wants_data(m.streams[i]) || !late(mut m.streams[i], room) {
         return
     }
     let lent = match handler_of(m, id) {

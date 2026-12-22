@@ -3023,7 +3023,7 @@ const SECOND: u64 = 1000000000
 
 /// Reads one order per body byte: a digit widens by that many MiB, fills them, holds them
 /// and answers y, or n for NoRoom; d sets a deadline a second away; w writes 128 KiB of w; s
-/// works for 20 seconds and answers s; x fails; a dot ends the response. Trailers end it too, and the handler then goes on for three seconds and 10 ms
+/// works for 20 seconds and answers s; - is only read; x fails; a dot ends the response. Trailers end it too, and the handler then goes on for three seconds and 10 ms
 /// for each stream id.
 fn room_handler(clock: Clock, take initial: Stream) waits {
     let mut s = take initial
@@ -3048,6 +3048,9 @@ fn room_handler(clock: Clock, take initial: Stream) waits {
             _ => return,
         }
         for order in orders {
+            if order == b'-' {
+                continue
+            }
             if order == b'x' {
                 core.fail("law")
             }
@@ -3108,7 +3111,7 @@ fn serve_rooms(take job: RoomServer) -> Result[(), Error] waits {
     serve(take listeners, clock, tasks, list.new(), options(), clock, handler)
 }
 
-type RoomPeer {
+type RoomPeer: send {
     read: ReadHalf,
     write: WriteHalf
 }
@@ -3293,7 +3296,7 @@ fn widened_room_is_back_when_the_handler_ends(tasks: Tasks) -> Result[(), String
 }
 
 // Handlers of one connection wait for each other's room in turn. A deadline ends the wait,
-// and a peer that sends nothing for the room it has keeps the others waiting 10 seconds.
+// and a peer that sends nothing for the room it has keeps the others waiting 20 seconds.
 @test
 fn handlers_wait_their_turn_for_room_and_a_silent_peer_loses_it(
     tasks: Tasks,
@@ -3318,7 +3321,7 @@ fn handlers_wait_their_turn_for_room_and_a_silent_peer_loses_it(
         return Error("the silent peer's room did not go to the first in line")
     }
     let waited = host.mono_ns(world.clock) - start
-    if waited < 9 * SECOND || waited > 12 * SECOND {
+    if waited < 19 * SECOND || waited > 22 * SECOND {
         return Error("a silent peer kept the others waiting for \(waited) ns")
     }
     // 3 MiB are free. The next in line needs 4, so the last one waits behind it, and a
@@ -3382,7 +3385,7 @@ fn every_advertised_stream_can_wait_for_room_and_a_small_request_does_not(
     Ok(())
 }
 
-// A peer that does not read its response loses the room others wait for after 10 seconds. A
+// A peer that does not read its response loses the room others wait for after 20 seconds. A
 // handler that is at work for longer keeps it, though its peer has nothing to send meanwhile.
 @test
 fn a_peer_that_does_not_read_loses_lent_room_and_a_handler_at_work_keeps_it(
@@ -3412,7 +3415,7 @@ fn a_peer_that_does_not_read_loses_lent_room_and_a_handler_at_work_keeps_it(
         }
     }
     let waited = host.mono_ns(world.clock) - start
-    if waited < 9 * SECOND || waited > 13 * SECOND {
+    if waited < 19 * SECOND || waited > 23 * SECOND {
         return Error("a peer that does not read kept the others waiting for \(waited) ns")
     }
     if !reset {
@@ -3424,6 +3427,174 @@ fn a_peer_that_does_not_read_loses_lent_room_and_a_handler_at_work_keeps_it(
     expect_order(mut a, 3, false, b".", b'.', "its response")?
     expect_answer(mut a, 5, b'y', "the next in line")?
     let _ = take a
+    stop_rooms(take rooms)
+    let _ = take world
+    Ok(())
+}
+
+type Caller: send {
+    peer: RoomPeer,
+    clock: Clock
+}
+
+/// A client whose handler holds 4 MiB of room.
+fn caller(world: LawWorld, addr: Addr, who: String) -> Result[Caller, String] waits {
+    let mut peer = room_peer(world.net, addr)?
+    expect_order(mut peer, 1, true, b"4", b'y', who)?
+    Ok(Caller(peer: take peer, clock: world.clock))
+}
+
+/// Body bytes that a phone on a poor link moves in a second, with all its streams.
+const PHONE: u64 = 8192
+
+fn dashes(n: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut out, b'-')
+    }
+    out
+}
+
+/// Eight uploads of 4 MiB at once in turn, the first of which holds 4 MiB of room. The others
+/// wait for more than is left, and can send no more than their windows. The first finishes.
+fn phone_uploads(take job: Caller) -> Result[(), String] waits {
+    let Caller(peer: take peer, clock) = take job
+    let mut p = take peer
+    let mut left: List[u64] = list.new()
+    list.push(mut left, 4 * MIB)
+    for i in 1u32 .. 8 {
+        give_order(mut p, 2 * i + 1, true, b"8")?
+        list.push(mut left, 61440)
+    }
+    let part = PHONE / 2
+    let data = dashes(part)
+    let mut at = host.mono_ns(clock)
+    let mut i: u64 = 0
+    while left[0] > 0 {
+        if left[i] > 0 {
+            at += SECOND / 2
+            host.sleep_until(clock, at)
+            give_order(mut p, 2 * int.narrow(i) + 1, false, data)?
+            left[i] -= part
+        }
+        i = (i + 1) % 8
+    }
+    expect_order(mut p, 1, false, b".", b'.', "the phone's whole upload")
+}
+
+/// Four downloads of 2 MiB at once, the first of which holds 4 MiB of room. The phone opens
+/// its windows by what has come through its link, and the first response arrives whole.
+fn phone_downloads(take job: Caller) -> Result[(), String] waits {
+    let Caller(peer: take peer, clock) = take job
+    let mut p = take peer
+    for i in 0u32 .. 4 {
+        give_order(mut p, 2 * i + 1, i > 0, b"wwwwwwwwwwwwwwww.")?
+    }
+    let mut got: u64 = 0
+    let mut at = host.mono_ns(clock)
+    loop {
+        let Ok(take f) = read_frame(mut p.read) else {
+            return Error("the phone's connection ended after \(got) bytes")
+        }
+        if f.kind == 3 && f.stream == 1 {
+            return Error("the phone's download was reset after \(got) bytes")
+        }
+        if f.kind != 0 {
+            continue
+        }
+        let n = list.len(f.payload)
+        if f.stream == 1 {
+            got += n
+            if f.flags & 1 != 0 {
+                break
+            }
+        }
+        if n > 0 {
+            at = std.order.max(at, host.mono_ns(clock)) + n * SECOND / PHONE
+            host.sleep_until(clock, at)
+            let mut more: Bytes = list.new()
+            put_u32(mut more, int.narrow(n))
+            if let Error(_) = put(mut p.write, raw_frame(8, 0, 0, more)) {
+                return Error("the phone's connection ended after \(got) bytes")
+            }
+            let _ = put(mut p.write, raw_frame(8, 0, f.stream, more))
+        }
+    }
+    if got == 2 * MIB {
+        Ok(())
+    } else {
+        Error("the phone's download ended after \(got) bytes")
+    }
+}
+
+/// Holds 4 MiB of room and sends 512 bytes a second until the stream or connection ends.
+fn trickles(take job: Caller) -> Result[(), String] waits {
+    let Caller(peer: take peer, clock) = take job
+    let mut p = take peer
+    let data = dashes(256)
+    loop {
+        host.sleep_until(clock, host.mono_ns(clock) + SECOND / 2)
+        if let Error(_) = give_order(mut p, 1, false, data) {
+            return Ok(())
+        }
+    }
+}
+
+/// Asks for 8 MiB each second until there is room; returns how long that took.
+fn insist(mut p: RoomPeer, clock: Clock) -> Result[u64, String] waits {
+    let start = host.mono_ns(clock)
+    let mut first = true
+    while order(mut p, 1, first, b"8")? != b'y' {
+        first = false
+        host.sleep_until(clock, host.mono_ns(clock) + SECOND)
+    }
+    Ok(host.mono_ns(clock) - start)
+}
+
+// Four clients hold all the room of a server, over links with a round trip of 500 ms. While
+// others ask for it, the one that stands still and the one that trickles lose theirs. The two
+// that share 8 KiB a second among several streams keep it, for as long as they need.
+@test
+fn slow_clients_keep_room_on_a_full_server_and_still_or_trickling_ones_lose_it(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let world = law_world_with(
+        tasks,
+        std.sim.net.Config(queue_bytes: 16384, fragment_bytes: 2048, latency_ns: SECOND / 4),
+    )
+    let rooms = start_rooms(world, tasks, 32 * MIB, room_handler)?
+    let sender = caller(world, rooms.addr, "the phone that uploads")?
+    let reader = caller(world, rooms.addr, "the phone that downloads")?
+    let slow = caller(world, rooms.addr, "the peer that trickles")?
+    let still = caller(world, rooms.addr, "the peer that stands still")?
+    let up = task.spawn(tasks, bytes 1048576, take sender, phone_uploads)
+    let down = task.spawn(tasks, bytes 1048576, take reader, phone_downloads)
+    let trickle = task.spawn(tasks, bytes 1048576, take slow, trickles)
+    host.sleep_until(world.clock, host.mono_ns(world.clock) + 10 * SECOND)
+    let mut a = room_peer(world.net, rooms.addr)?
+    let waited = insist(mut a, world.clock)?
+    if waited < 19 * SECOND || waited > 32 * SECOND {
+        return Error("the room of the two was free after \(waited) ns")
+    }
+    // Its handler is at work for long enough, and another client wants the phones' room.
+    let mut work: Bytes = list.new()
+    for _ in 0u64 .. 200 {
+        list.push(mut work, b's')
+    }
+    give_order(mut a, 1, false, work)?
+    let mut b = room_peer(world.net, rooms.addr)?
+    let asked = insist(mut b, world.clock)?
+    let mut phones: List[Task[Result[(), String]]] = list.new()
+    list.push(mut phones, take up)
+    list.push(mut phones, take down)
+    while let Some(take phone) = list.pop(mut phones) {
+        match task.join(take phone) {
+            Ok(Ok(())) => {},
+            Ok(Error(e)) => return Error("\(e), \(asked) ns after the last call"),
+            Error(_) => return Error("a phone's task failed"),
+        }
+    }
+    let _ = (take a, take b, take still, take trickle)
     stop_rooms(take rooms)
     let _ = take world
     Ok(())
@@ -3451,8 +3622,8 @@ fn idle_streams_keep_borrowed_room_until_another_connection_needs_it(
     expect_order(mut a, 2 * count - 1, true, b".", b'.', "nobody else wants room")?
     let mut b = room_peer(world.net, rooms.addr)?
     expect_order(mut b, 1, true, b"8", b'n', "while the others' streams are open")?
-    host.sleep_until(world.clock, host.mono_ns(world.clock) + 13 * SECOND)
-    expect_order(mut b, 1, false, b"8", b'y', "13 seconds later")?
+    host.sleep_until(world.clock, host.mono_ns(world.clock) + 23 * SECOND)
+    expect_order(mut b, 1, false, b"8", b'y', "23 seconds later")?
     if let Error(_) = put(mut a.write, raw_frame(6, 0, 0, b"finished")) {
         return Error("the idle client's connection ended")
     }
