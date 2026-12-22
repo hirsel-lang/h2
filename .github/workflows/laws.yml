@@ -21,7 +21,7 @@ jobs:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@cb2721d8d03a49262cef300103c831ff777bc34f
     with:
       tests: |
-        . --grant Tasks
+        . --grant Tasks --grant Cores=2
       package-store: vendor
       required: |
         hirsel.ai/h2@4/conn/a_burst_past_the_limit_is_refused_whatever_the_reader_budget
@@ -29,18 +29,23 @@ jobs:
         hirsel.ai/h2@4/conn/a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes
         hirsel.ai/h2@4/conn/a_connection_on_its_own_lends_only_what_its_caller_holds_beyond_task_bytes
         hirsel.ai/h2@4/conn/a_failed_handler_ends_its_stream_with_the_configured_response
+        hirsel.ai/h2@4/conn/a_full_unit_queue_is_skipped_then_overload_is_closed
         hirsel.ai/h2@4/conn/a_missed_settings_ack_closes_with_settings_timeout_at_ten_seconds
         hirsel.ai/h2@4/conn/a_peer_that_stops_reading_is_calmed_within_the_connection_budget
         hirsel.ai/h2@4/conn/a_read_with_more_requests_than_one_turn_keeps_every_stream_in_order
-        hirsel.ai/h2@4/conn/a_response_handed_over_at_once_resumes_after_its_window_opens
+        hirsel.ai/h2@4/conn/a_refused_second_unit_rolls_back_without_readiness
         hirsel.ai/h2@4/conn/a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound
         hirsel.ai/h2@4/conn/a_shared_body_larger_than_the_handler_budget_arrives_whole
+        hirsel.ai/h2@4/conn/a_response_handed_over_at_once_resumes_after_its_window_opens
+        hirsel.ai/h2@4/conn/certificate_replacement_keeps_each_generation_consistent_across_units
         hirsel.ai/h2@4/conn/client_keepalive_runs_only_while_a_stream_is_active
         hirsel.ai/h2@4/conn/deadline_after_data_discards_queued_writes_and_sends_grpc_trailers
         hirsel.ai/h2@4/conn/deadline_before_head_sends_grpc_trailers_only
         hirsel.ai/h2@4/conn/default_options_fund_every_advertised_stream
         hirsel.ai/h2@4/conn/early_stream_ends_cancel_handlers_waiting_outside_stream_io
         hirsel.ai/h2@4/conn/goaway_is_flushed_while_peer_is_blocked_writing_a_reset_flood
+        hirsel.ai/h2@4/conn/group_drain_sends_both_goaways_and_joins_a_stuck_connection
+        hirsel.ai/h2@4/conn/losing_a_busy_unit_wakes_the_supervisor_and_reclaims_the_socket
         hirsel.ai/h2@4/conn/one_way_black_hole_honors_deadline_keeps_reverse_and_concurrent_streams_and_recovers
         hirsel.ai/h2@4/conn/one_way_black_hole_keepalive_and_abort_fail_fast_and_recover
         hirsel.ai/h2@4/conn/peer_cancellation_releases_the_clock_blocked_handlers_slot
@@ -68,6 +73,7 @@ jobs:
         hirsel.ai/h2@4/laws/engine_quiet_tables_follow_the_acknowledgement
         hirsel.ai/h2@4/laws/engine_rapid_reset_is_calm
         hirsel.ai/h2@4/laws/engine_receive_credit_is_exact
+        hirsel.ai/h2@4/laws/engine_receive_windows_match_the_shadow
         hirsel.ai/h2@4/laws/engine_refuses_requests_an_http1_hop_would_read_differently
         hirsel.ai/h2@4/laws/engine_reservation_is_exact
         hirsel.ai/h2@4/laws/engine_send_validation_refuses_every_fault
@@ -76,7 +82,6 @@ jobs:
         hirsel.ai/h2@4/laws/engine_storms_without_tick_are_calm
         hirsel.ai/h2@4/laws/engine_two_phase_goaway_completes_accepted_and_rejects_above
         hirsel.ai/h2@4/laws/engine_unread_streams_leave_connection_credit_for_the_rest
-        hirsel.ai/h2@4/laws/engine_receive_windows_match_the_shadow
         hirsel.ai/h2@4/laws/engine_worker_pool_reuses_slots_without_hot_allocations
         hirsel.ai/h2@4/laws/frame_encoders_match_rfc9113_layouts
         hirsel.ai/h2@4/laws/frame_header_drops_the_reserved_bit
@@ -91,7 +96,7 @@ jobs:
         hirsel.ai/h2@4/laws/rfc7541_c4_requests_with_huffman_decode_and_encode
         hirsel.ai/h2@4/laws/rfc7541_c5_responses_without_huffman_decode
         hirsel.ai/h2@4/laws/rfc7541_c6_responses_with_huffman_decode_and_encode
-      floors: '{". --grant Tasks": 60}'
+      floors: '{". --grant Tasks --grant Cores=2": 65}'
 
   consumer:
     runs-on: ubuntu-24.04

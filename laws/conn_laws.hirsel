@@ -3262,3 +3262,331 @@ fn a_connection_on_its_own_lends_only_what_its_caller_holds_beyond_task_bytes(
     let _ = take world
     Ok(())
 }
+
+type GroupSeed: cross {
+    clock: Clock,
+    refuse: bool,
+}
+
+fn group_factory(take seed: GroupSeed, index: u64) -> Option[(Options, Clock)] waits {
+    if seed.refuse {
+        return None
+    }
+    let mut o = options()
+    o.max_concurrent_streams = Some(3 + index)
+    Some((take o, seed.clock))
+}
+
+fn group_limits() -> ServerLimits {
+    ServerLimits(
+        units: 2,
+        unit_bytes: 8388608,
+        connections_per_unit: 2,
+        queue_per_unit: 1,
+        startup_ns: 5000000000,
+        drain_ns: 2000000000,
+    )
+}
+
+type GroupJob: send {
+    listener: Listener,
+    tasks: Tasks,
+    clock: Clock,
+    control: Control,
+    refuse: bool,
+}
+
+fn serve_group(take job: GroupJob) -> Result[(), Error] waits {
+    let GroupJob(listener: take listener, tasks, clock, control: take control, refuse) = take job
+    serve(
+        [take listener],
+        clock,
+        tasks,
+        list.new(),
+        group_limits(),
+        take control,
+        [GroupSeed(clock, refuse: false), GroupSeed(clock, refuse)],
+        group_factory,
+        clock_blocked,
+    )
+}
+
+type Group {
+    ready: Receiver[()],
+    stop: Sender[Until],
+    server: Task[Result[(), Error]],
+}
+
+fn group(
+    tasks: Tasks,
+    clock: Clock,
+    take listener: Listener,
+    refuse: bool,
+    take placement: Option[Cores],
+) -> Group {
+    let (take ready, take started): (Sender[()], Receiver[()]) = channel.new(1)
+    let (take stop, take rx): (Sender[Until], Receiver[Until]) = channel.new(1)
+    let control = Control(cores: take placement, ready: take ready, stop: take rx)
+    let job = GroupJob(listener: take listener, tasks, clock, control: take control, refuse)
+    let server = task.spawn(tasks, bytes 20971520, take job, serve_group)
+    Group(ready: take started, stop: take stop, server: take server)
+}
+
+@test
+fn a_refused_second_unit_rolls_back_without_readiness(
+    tasks: Tasks,
+    reserved: Cores,
+) -> Result[(), String] waits {
+    let world = law_world(tasks)
+    let (take listener, addr) = listen_law(world.net)?
+    let Group(
+        ready: take ready,
+        stop: _,
+        server: take server,
+    ) = group(
+        tasks,
+        world.clock,
+        take listener,
+        true,
+        Some(result.unwrap(cores.split(reserved, 2))),
+    )
+    if let Ok(()) = channel.receive(ready) {
+        return Error("partial group announced ready")
+    }
+    let Ok(Error(Closed)) = task.join(take server) else {
+        return Error("the refusal did not unwind both units")
+    }
+    if cores.available(reserved) != 2 {
+        return Error("a partial start retained a core")
+    }
+    if let Ok(_) = host.connect(world.net, addr, Never) {
+        return Error("failed start left the listener open")
+    }
+    Ok(())
+}
+
+fn accepted_socket(n: Net, mut listener: Listener, addr: Addr) -> Socket waits {
+    let peer = result.unwrap(host.connect(n, addr, Never))
+    let (take socket, _) = result.unwrap(host.accept(mut listener, Never))
+    drop(take peer)
+    take socket
+}
+
+@test
+fn a_full_unit_queue_is_skipped_then_overload_is_closed(tasks: Tasks) -> Result[(), String] waits {
+    let world = law_world(tasks)
+    let (take l, addr) = listen_law(world.net)?
+    let mut listener = take l
+    let (
+        take a,
+        take first,
+    ): (core.Client[Work], core.Inbox[Work]) = result.unwrap(conn.new(1, bytes 0))
+    let (
+        take b,
+        take second,
+    ): (core.Client[Work], core.Inbox[Work]) = result.unwrap(conn.new(1, bytes 0))
+    let mut members: List[
+        Member,
+    ] = [
+        Member(to: take a, outstanding: 0, queued: 0),
+        Member(to: take b, outstanding: 0, queued: 0),
+    ]
+    let mut cursor = 0u64
+    for _ in 0u64 .. 2 {
+        cursor = 0
+        let socket = accepted_socket(world.net, mut listener, addr)
+        if !dispatch(mut members, mut cursor, group_limits(), take socket) {
+            return Error("a full queue stopped healthy peers")
+        }
+    }
+    let peer = result.unwrap(host.connect(world.net, addr, Never))
+    let (take extra, _) = result.unwrap(host.accept(mut listener, Never))
+    if !dispatch(mut members, mut cursor, group_limits(), take extra) {
+        return Error("overload failed the group")
+    }
+    let (take r, _) = net.split(take peer)
+    let mut reader = take r
+    let mut buf: Bytes = list.with_capacity(1)
+    match host.recv_bounded(mut reader, mut buf, 1, At(world.clock, 1000000000)) {
+        Ok(0) | Error(Reset) => {},
+        _ => return Error("an excess socket stayed live"),
+    }
+    let Ok(OpenSocket(_)) = conn.try_receive(first) else {
+        return Error("first unit lost its socket")
+    }
+    let Ok(OpenSocket(_)) = conn.try_receive(second) else {
+        return Error("a busy unit stranded an idle unit")
+    }
+    Ok(())
+}
+
+@test
+fn group_drain_sends_both_goaways_and_joins_a_stuck_connection(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let world = law_world(tasks)
+    let (take listener, addr) = listen_law(world.net)?
+    let Group(
+        ready: take ready,
+        stop: take stop,
+        server: take server,
+    ) = group(tasks, world.clock, take listener, false, None)
+    let Ok(()) = channel.receive(ready) else {
+        return Error("group startup failed")
+    }
+    let mut peers: List[(ReadHalf, WriteHalf)] = list.new()
+    for i in 0u32 .. 2 {
+        let socket = result.unwrap(host.connect(world.net, addr, Never))
+        let (take r, take w) = net.split(take socket)
+        let mut reader = take r
+        let mut writer = take w
+        start_request(mut writer)?
+        if advertised_streams(mut reader)? != 3 + i {
+            return Error("the per-unit stream limit was not advertised")
+        }
+        let _ = await_frame(mut reader, 1, 1)?
+        list.push(mut peers, (take reader, take writer))
+    }
+    let deadline = host.mono_ns(world.clock) + 1500000000
+    result.unwrap(channel.send(stop, At(world.clock, deadline)))
+    let mut held: List[(ReadHalf, WriteHalf)] = list.new()
+    while let Some((take r, take w)) = list.pop(mut peers) {
+        let mut reader = take r
+        let mut writer = take w
+        let first = await_control(mut reader, 7, 0)?
+        let ping = await_control(mut reader, 6, 0)?
+        result.unwrap(put(mut writer, raw_frame(6, 1, 0, ping.payload)))
+        let last = await_control(mut reader, 7, 0)?
+        if get_u32(first.payload, 0) != 0x7fffffff || get_u32(last.payload, 0) != 1 {
+            return Error("the group did not drain through the accepted stream")
+        }
+        list.push(mut held, (take reader, take writer))
+    }
+    let Ok(Error(Timeout)) = task.join(take server) else {
+        return Error("a stuck handler did not force the group deadline")
+    }
+    if host.mono_ns(world.clock) != deadline {
+        return Error("cleanup escaped the requested deadline")
+    }
+    Ok(())
+}
+
+@test
+fn losing_a_busy_unit_wakes_the_supervisor_and_reclaims_the_socket(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let world = law_world(tasks)
+    let (take l, addr) = listen_law(world.net)?
+    let mut listener = take l
+    let (
+        take events,
+        take rx,
+    ): (core.Client[Notice], core.Inbox[Notice]) = result.unwrap(conn.new(4, bytes 0))
+    let (
+        take life,
+        take ended,
+    ): (core.Client[()], core.Inbox[()]) = result.unwrap(conn.new(1, bytes 0))
+    let watcher = task.spawn(
+        tasks,
+        bytes 8192,
+        Watch(index: 0, life: take ended, events: conn.client(events)),
+        watch_unit,
+    )
+    let launch: Launch[
+        GroupSeed,
+        Clock,
+    ] = Launch(
+        index: 0,
+        tasks,
+        clock: world.clock,
+        limits: group_limits(),
+        parts: 0,
+        room: 0,
+        events: conn.client(events),
+        life: take life,
+        seed: GroupSeed(clock: world.clock, refuse: false),
+        make: group_factory,
+        handler: clock_blocked,
+    )
+    let run: fn(take Launch[GroupSeed, Clock]) -> bool waits = run_unit
+    let mut running = result.unwrap(task.spawn_unit(tasks, bytes 8388608, take launch, run))
+    let member = result.unwrap(start_member(rx, list.new(), world.clock, 5000000000))
+    let socket = result.unwrap(host.connect(world.net, addr, Never))
+    let (take accepted, _) = result.unwrap(host.accept(mut listener, Never))
+    result.unwrap(conn.send(member.to, OpenSocket(take accepted)))
+    let (take r, take w) = net.split(take socket)
+    let mut reader = take r
+    let mut writer = take w
+    start_request(mut writer)?
+    let _ = await_frame(mut reader, 1, 1)?
+    let Ok(Dequeued(0)) = conn.receive(rx) else {
+        return Error("no running connection")
+    }
+    task.cancel(mut running)
+    let Ok(Exited(0)) = conn.receive_until(rx, At(world.clock, 1000000000)) else {
+        return Error("the supervisor slept through unit death")
+    }
+    let Error(Cancelled(_)) = task.join(take running) else {
+        return Error("a cancelled unit stayed alive")
+    }
+    result.unwrap(task.join(take watcher))
+    let mut buf: Bytes = list.with_capacity(1)
+    match host.recv_bounded(mut reader, mut buf, 1, At(world.clock, 1000000000)) {
+        Ok(0) | Error(Reset) => Ok(()),
+        _ => Error("the unit left its connection open"),
+    }
+}
+
+fn read_certificate(take events: core.Client[Notice]) -> Bytes waits {
+    let server = option.unwrap(generation(events, 3, 32))
+    let rows = std.https.serving_identities(server)
+    if list.len(rows) != 1 || rows[0].names[0] != "alpha.test" {
+        return b""
+    }
+    clone(rows[0].chain[0])
+}
+
+@test
+fn certificate_replacement_keeps_each_generation_consistent_across_units(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (
+        take events,
+        take rx,
+    ): (core.Client[Notice], core.Inbox[Notice]) = result.unwrap(conn.new(4, bytes 0))
+    let mut units: List[Task[Bytes]] = list.new()
+    for version in 1u8 .. 3 {
+        let mut der: Bytes = list.new()
+        list.push(mut der, version)
+        let key = result.unwrap(secret.seal(string.into_bytes(string.from("key")), "tls_serve"))
+        let identities: List[
+            std.https.Identity,
+        ] = [std.https.Identity(names: ["alpha.test"], chain: [take der], key: take key)]
+        for _ in 0u64 .. 2 {
+            let unit = result
+                .unwrap(task.spawn_unit(
+                tasks,
+                bytes 1048576,
+                conn.client(events),
+                read_certificate,
+            ))
+            let Ok(Install(take to)) = conn.receive(rx) else {
+                return Error("worker did not request the generation")
+            }
+            if !install_generation(to, identities) {
+                return Error("certificate installation failed")
+            }
+            list.push(mut units, take unit)
+        }
+    }
+    for expected in [2u8, 2u8, 1u8, 1u8] {
+        let child = option.unwrap(list.pop(mut units))
+        let Ok(take der) = task.join(take child) else {
+            return Error("a worker could not build its own TLS server")
+        }
+        if list.len(der) != 1 || der[0] != expected {
+            return Error("a member used another generation's leaf")
+        }
+    }
+    Ok(())
+}

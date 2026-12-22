@@ -1,0 +1,587 @@
+/// The queue counts against the member's connection limit. Times are durations in ns.
+pub type ServerLimits: cross {
+    units: u64,
+    unit_bytes: u64,
+    connections_per_unit: u64,
+    queue_per_unit: u64,
+    startup_ns: u64,
+    drain_ns: u64,
+}
+
+/// Give ready one free slot. Closing stop without sending leaves the group running.
+pub type Control: send {
+    cores: Option[Cores],
+    ready: Sender[()],
+    stop: Receiver[Until],
+}
+
+/// Owns one accepted socket through teardown. None means cleartext prior knowledge.
+/// The state and TLS server belong to this unit. A stop starts two-phase GOAWAY.
+pub fn serve_socket[S: shareable + send](
+    tasks: Tasks,
+    clock: Clock,
+    take socket: Socket,
+    take server: Option[std.https.Server],
+    take o: Options,
+    take state: Arc[S],
+    handler: fn(S, take Stream) waits,
+    take stop: Receiver[Until],
+) -> Result[(), Error] waits {
+    let limits = funded_limits(o, Server)
+    let secured = option.is_some(server)
+    let (take r, take w) = match take server {
+        None => net.split(take socket),
+        Some(take held) => {
+            let until = At(clock, int.saturating_add(host.mono_ns(clock), SETTINGS_TIMEOUT_NS))
+            accept_h2(take socket, held, until)?
+        },
+    }
+    serve_transport(
+        tasks,
+        clock,
+        limits,
+        secured,
+        take r,
+        take w,
+        take o,
+        Serving(state: take state, run: handler),
+        Some(take stop),
+    )
+}
+
+type Material: cross = DnsName(String) | CertificateDer(Bytes) | PrivateKey(Secret[Bytes])
+
+type Work: cross = OpenSocket(Socket) | Reap(u64) | Drain(u64)
+
+type Notice: cross =
+    Install(core.Client[Material])
+    | Online(core.Client[Work])
+    | Dequeued(u64)
+    | Released(u64)
+    | Exited(u64)
+    | Arrival(Socket)
+    | ListenerLost(NetError)
+    | StopAt(u64)
+
+type Launch[X: cross, S: shareable + send]: cross {
+    index: u64,
+    tasks: Tasks,
+    clock: Clock,
+    limits: ServerLimits,
+    parts: u64,
+    room: u64,
+    events: core.Client[Notice],
+    life: core.Client[()],
+    seed: X,
+    make: fn(take X, u64) -> Option[(Options, S)] waits,
+    handler: fn(S, take Stream) waits,
+}
+
+fn install_generation(to: core.Client[Material], identities: List[std.https.Identity]) -> bool {
+    for identity in identities {
+        for name in identity.names {
+            if let Error(_) = conn.try_send(to, DnsName(clone(name))) {
+                return false
+            }
+        }
+        for der in identity.chain {
+            if let Error(_) = conn.try_send(to, CertificateDer(clone(der))) {
+                return false
+            }
+        }
+        if let Error(_) = conn.try_send(to, PrivateKey(secret.share(identity.key))) {
+            return false
+        }
+    }
+    true
+}
+
+fn generation(
+    events: core.Client[Notice],
+    parts: u64,
+    room: u64,
+) -> Option[std.https.Server] waits {
+    let opened: Result[
+        (core.Client[Material], core.Inbox[Material]),
+        Capacity,
+    ] = conn.new(parts, bytes room)
+    let Ok((take to, take inbox)) = take opened else {
+        return None
+    }
+    if let Error(_) = conn.send(events, Install(take to)) {
+        return None
+    }
+    let mut identities: List[std.https.Identity] = list.new()
+    let mut names: List[String] = list.new()
+    let mut chain: List[Bytes] = list.new()
+    for _ in 0u64 .. parts {
+        let Ok(take part) = conn.receive(inbox) else {
+            return None
+        }
+        match take part {
+            DnsName(take name) => list.push(mut names, take name),
+            CertificateDer(take der) => list.push(mut chain, take der),
+            PrivateKey(
+                take key,
+            ) => list.push(
+                mut identities,
+                std.https.Identity(
+                    names: replace(mut names, list.new()),
+                    chain: replace(mut chain, list.new()),
+                    key: take key,
+                ),
+            ),
+        }
+    }
+    std.https.server(take identities)
+}
+
+// Each charged socket occupies at most one queue slot, either OpenSocket or Reap.
+// The extra slot is reserved for Drain, even when every child ends at once.
+resource type Completion: send {
+    to: core.Client[Work],
+    id: u64,
+} drop(c) {
+    let _ = conn.try_send(c.to, Reap(c.id))
+}
+
+type SocketJob[S: shareable + send]: send {
+    socket: Socket,
+    server: Option[std.https.Server],
+    tasks: Tasks,
+    clock: Clock,
+    o: Options,
+    serving: Serving[S],
+    stop: Receiver[Until],
+    done: Completion,
+}
+
+fn run_socket[S: shareable + send](take job: SocketJob[S]) waits {
+    let SocketJob(
+        socket: take socket,
+        server: take server,
+        tasks,
+        clock,
+        o: take o,
+        serving: take serving,
+        stop: take stop,
+        done: take done,
+    ) = take job
+    let Serving(state: take state, run) = take serving
+    let _ = serve_socket(tasks, clock, take socket, take server, take o, take state, run, take stop)
+    drop(take done)
+}
+
+type Active {
+    id: u64,
+    stop: Sender[Until],
+    child: Task[()],
+}
+
+fn run_unit[X: cross, S: shareable + send](take launch: Launch[X, S]) -> bool waits {
+    let Launch(
+        index,
+        tasks,
+        clock,
+        limits,
+        parts,
+        room,
+        events: take events,
+        life: take life,
+        seed: take seed,
+        make,
+        handler,
+    ) = take launch
+    let server = if parts == 0 {
+        None
+    } else {
+        let Some(take held) = generation(events, parts, room) else {
+            return false
+        }
+        Some(take held)
+    }
+    let Some((take o, take state)) = make(take seed, index) else {
+        return false
+    }
+    let _ = funded_limits(o, Server)
+    let Some(extra) = int.checked_mul(4, o.io_bytes) else {
+        return false
+    }
+    let Some(budget) = int.checked_add(o.task_bytes, extra) else {
+        return false
+    }
+    let opened: Result[
+        (core.Client[Work], core.Inbox[Work]),
+        Capacity,
+    ] = conn.new(limits.connections_per_unit + 1, bytes 0)
+    let Ok((take to, take inbox)) = take opened else {
+        return false
+    }
+    let serving = Serving(state: arc.new(take state), run: handler)
+    let mut live: List[Active] = list.with_capacity(limits.connections_per_unit)
+    let mut next = 0u64
+    let mut draining = false
+    if budget >= limits.unit_bytes || !result.is_ok(conn.send(events, Online(conn.client(to)))) {
+        return false
+    }
+    while !draining || list.len(live) > 0 {
+        let Ok(take item) = conn.receive(inbox) else {
+            return false
+        }
+        match take item {
+            Drain(at) => {
+                draining = true
+                for c in live {
+                    let _ = channel.try_send(c.stop, At(clock, at))
+                }
+            },
+            Reap(id) => {
+                for j in 0u64 .. list.len(live) {
+                    if live[j].id == id {
+                        let Active(
+                            id: _,
+                            stop: _,
+                            child: take child,
+                        ) = list.swap_remove(mut live, j)
+                        let _ = task.join(take child)
+                        if !draining {
+                            let _ = conn.send(events, Released(index))
+                        }
+                        break
+                    }
+                }
+            },
+            OpenSocket(take socket) => {
+                if let Error(_) = conn.send(events, Dequeued(index)) {
+                    return false
+                }
+                let held = match server {
+                    Some(s) => Some(std.https.share(s)),
+                    None => None,
+                }
+                let (take stop, take rx): (Sender[Until], Receiver[Until]) = channel.new(1)
+                let Ok(take done) = Completion(to: conn.client(to), id: next) else {
+                    return false
+                }
+                let job = SocketJob(
+                    socket: take socket,
+                    server: take held,
+                    tasks,
+                    clock,
+                    o: clone(o),
+                    serving: share_serving(serving),
+                    stop: take rx,
+                    done: take done,
+                )
+                match task.try_spawn(tasks, bytes budget, take job, run_socket) {
+                    Ok(
+                        take child,
+                    ) => list.push(mut live, Active(id: next, stop: take stop, child: take child)),
+                    Error((_, take rejected)) => {
+                        let SocketJob(done: take token, ..) = take rejected
+                        let Completion(to: _, id: _) = take token
+                        let _ = conn.send(events, Released(index))
+                    },
+                }
+                next += 1
+            },
+        }
+    }
+    drop(take life)
+    true
+}
+
+type Watch: send {
+    index: u64,
+    life: core.Inbox[()],
+    events: core.Client[Notice],
+}
+
+fn watch_unit(take watch: Watch) waits {
+    let _ = conn.receive(watch.life)
+    let _ = conn.send(watch.events, Exited(watch.index))
+}
+
+type AcceptJob: send {
+    listener: Listener,
+    events: core.Client[Notice],
+}
+
+fn accept_loop(take job: AcceptJob) waits {
+    let AcceptJob(listener: take l, events: take events) = take job
+    let mut listener = take l
+    loop {
+        match host.accept(mut listener, Never) {
+            Ok((take socket, _)) => if let Error(_) = conn.send(events, Arrival(take socket)) {
+                return
+            },
+            Error(e) => {
+                let _ = conn.send(events, ListenerLost(e))
+                return
+            },
+        }
+    }
+}
+
+type Shutdown: send {
+    stop: Receiver[Until],
+    events: core.Client[Notice],
+}
+
+fn watch_stop(take job: Shutdown) waits {
+    if let Ok(until) = channel.receive(job.stop) {
+        let _ = conn.send(job.events, StopAt(deadline_of(until)))
+    }
+}
+
+type Member {
+    to: core.Client[Work],
+    outstanding: u64,
+    queued: u64,
+}
+
+fn dispatch(
+    mut members: List[Member],
+    mut cursor: u64,
+    limits: ServerLimits,
+    take socket: Socket,
+) -> bool {
+    let mut pending = take socket
+    for _ in 0u64 .. list.len(members) {
+        let i = cursor
+        cursor = (i + 1) % list.len(members)
+        if members[i].outstanding >= limits.connections_per_unit
+            || members[i].queued >= limits.queue_per_unit {
+            continue
+        }
+        match conn.try_send(members[i].to, OpenSocket(take pending)) {
+            Ok(()) => {
+                members[i].outstanding += 1
+                members[i].queued += 1
+                return true
+            },
+            Error(Full(OpenSocket(take back))) => {
+                pending = take back
+            },
+            Error(_) => return false,
+        }
+    }
+    true
+}
+
+fn start_member(
+    events: core.Inbox[Notice],
+    identities: List[std.https.Identity],
+    clock: Clock,
+    deadline: u64,
+) -> Result[Member, Error] waits {
+    loop {
+        if host.mono_ns(clock) >= deadline {
+            return Error(Timeout)
+        }
+        match conn.receive_until(events, At(clock, deadline)) {
+            Ok(Install(take to)) => if !install_generation(to, identities) {
+                return Error(Closed)
+            },
+            Ok(Online(take to)) => return Ok(Member(to: take to, outstanding: 0, queued: 0)),
+            Error(Empty) => return Error(Timeout),
+            _ => return Error(Closed),
+        }
+    }
+}
+
+fn cancel_all(mut children: List[Task[()]]) waits {
+    for i in 0u64 .. list.len(children) {
+        task.cancel(mut children[i])
+    }
+    while let Some(take child) = list.pop(mut children) {
+        let _ = task.join(take child)
+    }
+}
+
+fn drain_group(
+    members: List[Member],
+    mut units: List[Task[bool]],
+    events: core.Inbox[Notice],
+    clock: Clock,
+    deadline: u64,
+    ended: u64,
+) -> Result[(), Error] waits {
+    let mut remaining = list.len(units) - ended
+    let mut failed = false
+    for member in members {
+        if let Error(_) = conn.try_send(member.to, Drain(deadline)) {
+            failed = true
+        }
+    }
+    while remaining > 0 && host.mono_ns(clock) < deadline {
+        match conn.receive_until(events, At(clock, deadline)) {
+            Ok(Exited(_)) => {
+                remaining -= 1
+            },
+            Ok(_) => {},
+            Error(_) => break,
+        }
+    }
+    if remaining > 0 {
+        for i in 0u64 .. list.len(units) {
+            task.cancel(mut units[i])
+        }
+    }
+    while let Some(take child) = list.pop(mut units) {
+        match task.join(take child) {
+            Ok(true) => {},
+            _ => {
+                failed = true
+            },
+        }
+    }
+    if remaining > 0 {
+        return Error(Timeout)
+    }
+    if failed {
+        return Error(Closed)
+    }
+    Ok(())
+}
+
+/// Starts one helper per seed in order. All helpers use the same certificate snapshot.
+/// A failed start unwinds every helper and closes ready without a value. A lost
+/// member stops admission and drains its peers. Excess sockets are closed on accept.
+pub fn serve[X: cross, S: shareable + send](
+    take listeners: List[Listener],
+    clock: Clock,
+    tasks: Tasks,
+    take identities: List[std.https.Identity],
+    limits: ServerLimits,
+    take control: Control,
+    take seeds: List[X],
+    make: fn(take X, u64) -> Option[(Options, S)] waits,
+    handler: fn(S, take Stream) waits,
+) -> Result[(), Error] waits {
+    if list.len(listeners) == 0
+        || limits.units == 0
+        || list.len(seeds) != limits.units
+        || limits.unit_bytes == 0
+        || limits.connections_per_unit == 0
+        || limits.connections_per_unit >= 4194303
+        || limits.queue_per_unit == 0
+        || limits.startup_ns == 0
+        || limits.drain_ns == 0 {
+        return Error(Closed)
+    }
+    let Control(cores: take placement, ready: take ready, stop: take stop) = take control
+    let start_by = int.saturating_add(host.mono_ns(clock), limits.startup_ns)
+    let mut parts = 0u64
+    let mut room = 0u64
+    for identity in identities {
+        parts += list.len(identity.names) + list.len(identity.chain) + 1
+        for name in identity.names {
+            room += (list.len(string.as_bytes(name)) + 7) / 8 * 8
+        }
+        for der in identity.chain {
+            room += (list.len(der) + 7) / 8 * 8
+        }
+    }
+    let opened: Result[
+        (core.Client[Notice], core.Inbox[Notice]),
+        Capacity,
+    ] = conn.new(limits.units + list.len(listeners) + 1, bytes 0)
+    let (take tx, take rx) = take opened ?=> |e| NoRoom(e)
+    let mut units: List[Task[bool]] = list.new()
+    let mut watchers: List[Task[()]] = list.new()
+    let mut members: List[Member] = list.new()
+    let mut pending = take seeds
+    list.reverse(mut pending)
+    while let Some(take seed) = list.pop(mut pending) {
+        let index = list.len(units)
+        let life_pair: Result[(core.Client[()], core.Inbox[()]), Capacity] = conn.new(1, bytes 0)
+        let (take life, take ended) = take life_pair ?=> |e| NoRoom(e)
+        let watch = Watch(index, life: take ended, events: conn.client(tx))
+        let Ok(take watcher) = task.try_spawn(tasks, bytes 8192, take watch, watch_unit) else {
+            return Error(Closed)
+        }
+        list.push(mut watchers, take watcher)
+        let launch = Launch(
+            index,
+            tasks,
+            clock,
+            limits,
+            parts,
+            room,
+            events: conn.client(tx),
+            life: take life,
+            seed: take seed,
+            make,
+            handler,
+        )
+        let run: fn(take Launch[X, S]) -> bool waits = run_unit
+        let child = match placement {
+            None => task.spawn_unit(tasks, bytes limits.unit_bytes, take launch, run),
+            Some(c) => task.spawn_unit_on(tasks, c, bytes limits.unit_bytes, take launch, run),
+        }
+        match take child {
+            Ok(take unit) => list.push(mut units, take unit),
+            Error((cap, _)) => return Error(NoRoom(cap)),
+        }
+        let member = start_member(rx, identities, clock, start_by)?
+        list.push(mut members, take member)
+    }
+    let mut ingress: List[Task[()]] = list.new()
+    let shutdown = Shutdown(stop: take stop, events: conn.client(tx))
+    let Ok(take forward) = task.try_spawn(tasks, bytes 8192, take shutdown, watch_stop) else {
+        return Error(Closed)
+    }
+    list.push(mut ingress, take forward)
+    let mut pending_listeners = take listeners
+    while let Some(take listener) = list.pop(mut pending_listeners) {
+        let job = AcceptJob(listener: take listener, events: conn.client(tx))
+        let Ok(take acceptor) = task.try_spawn(tasks, bytes 65536, take job, accept_loop) else {
+            return Error(Closed)
+        }
+        list.push(mut ingress, take acceptor)
+    }
+    if host.mono_ns(clock) >= start_by {
+        return Error(Timeout)
+    }
+    if let Error(_) = channel.try_send(ready, ()) {
+        return Error(Closed)
+    }
+    let mut cursor = 0u64
+    let mut ended = 0u64
+    let mut reason: Result[(), Error] = Error(Closed)
+    let mut until = NEVER
+    while let Ok(take notice) = conn.receive(rx) {
+        match take notice {
+            Arrival(take socket) => if !dispatch(mut members, mut cursor, limits, take socket) {
+                break
+            },
+            Dequeued(i) => {
+                members[i].queued -= 1
+            },
+            Released(i) => {
+                members[i].outstanding -= 1
+            },
+            ListenerLost(e) => {
+                reason = Error(net_error(e))
+                break
+            },
+            Exited(_) => {
+                ended = 1
+                break
+            },
+            StopAt(at) => {
+                until = at
+                reason = Ok(())
+                break
+            },
+            _ => break,
+        }
+    }
+    let deadline = std.order.min(until, int.saturating_add(host.mono_ns(clock), limits.drain_ns))
+    cancel_all(mut ingress)
+    let drained = drain_group(members, mut units, rx, clock, deadline, ended)
+    cancel_all(mut watchers)
+    reason?
+    take drained
+}
