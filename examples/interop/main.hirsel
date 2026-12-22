@@ -65,6 +65,7 @@ fn serve(
     n: Net,
     c: Clock,
     tasks: Tasks,
+    reserved: Cores,
     d: Dir,
     r: Random,
     out: Stdout,
@@ -103,7 +104,11 @@ fn serve(
     list.push(mut listeners, take listener)
     let (take ready, take started): (Sender[()], Receiver[()]) = channel.new(1)
     let (_, take stop): (Sender[Until], Receiver[Until]) = channel.new(1)
-    let control = h2.conn.Control(cores: None, ready: take ready, stop: take stop)
+    let control = h2.conn.Control(
+        cores: Some(result.unwrap(cores.split(reserved, 2))),
+        ready: take ready,
+        stop: take stop,
+    )
     let notify = task.spawn(
         tasks,
         bytes 65536,
@@ -226,6 +231,7 @@ pub fn main(
     n: Net,
     c: Clock,
     tasks: Tasks,
+    reserved: Cores,
     d: Dir,
     r: Random,
     out: Stdout,
@@ -233,7 +239,7 @@ pub fn main(
 ) -> Result[(), Exit] waits {
     let mode = arg(argv, 0)
     if mode == "serve" {
-        return serve(n, c, tasks, d, r, out, arg(argv, 1) == "tls")
+        return serve(n, c, tasks, reserved, d, r, out, arg(argv, 1) == "tls")
     }
     let mut port: u64 = 0
     for b in string.as_bytes(arg(argv, 1)) {
