@@ -29,13 +29,14 @@ jobs:
         hirsel.ai/h2@4/conn/a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes
         hirsel.ai/h2@4/conn/a_failed_handler_ends_its_stream_with_the_configured_response
         hirsel.ai/h2@4/conn/a_full_unit_queue_is_skipped_then_overload_is_closed
+        hirsel.ai/h2@4/conn/a_handler_over_budget_is_reported_once_and_the_connection_continues
         hirsel.ai/h2@4/conn/a_missed_settings_ack_closes_with_settings_timeout_at_ten_seconds
         hirsel.ai/h2@4/conn/a_peer_that_stops_reading_is_calmed_within_the_connection_budget
         hirsel.ai/h2@4/conn/a_read_with_more_requests_than_one_turn_keeps_every_stream_in_order
         hirsel.ai/h2@4/conn/a_refused_second_unit_rolls_back_without_readiness
         hirsel.ai/h2@4/conn/a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound
-        hirsel.ai/h2@4/conn/a_shared_body_larger_than_the_handler_budget_arrives_whole
         hirsel.ai/h2@4/conn/a_response_handed_over_at_once_resumes_after_its_window_opens
+        hirsel.ai/h2@4/conn/a_shared_body_larger_than_the_handler_budget_arrives_whole
         hirsel.ai/h2@4/conn/certificate_replacement_keeps_each_generation_consistent_across_units
         hirsel.ai/h2@4/conn/client_keepalive_runs_only_while_a_stream_is_active
         hirsel.ai/h2@4/conn/deadline_after_data_discards_queued_writes_and_sends_grpc_trailers
@@ -93,7 +94,7 @@ jobs:
         hirsel.ai/h2@4/laws/rfc7541_c4_requests_with_huffman_decode_and_encode
         hirsel.ai/h2@4/laws/rfc7541_c5_responses_without_huffman_decode
         hirsel.ai/h2@4/laws/rfc7541_c6_responses_with_huffman_decode_and_encode
-      floors: '{". --grant Tasks --grant Cores=2": 65}'
+      floors: '{". --grant Tasks --grant Cores=2": 70}'
 
   consumer:
     runs-on: ubuntu-24.04

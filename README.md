@@ -17,17 +17,17 @@ authority, and the `conn` drivers that run it over sockets.
 
 ```
 pub fn serve[X: cross, S: shareable + send](take listeners: List[Listener], clock: Clock,
-    tasks: Tasks, take identities: List[std.https.Identity], limits: ServerLimits,
+    tasks: Tasks, err: Stderr, take identities: List[std.https.Identity], limits: ServerLimits,
     take control: Control, take seeds: List[X],
     make: fn(take X, u64) -> Option[(Options, S)] waits,
     handler: fn(S, take Stream) waits) -> Result[(), Error] waits
-pub fn serve_socket[S: shareable + send](tasks: Tasks, clock: Clock, take socket: Socket,
+pub fn serve_socket[S: shareable + send](tasks: Tasks, clock: Clock, err: Stderr, take socket: Socket,
     take server: Option[std.https.Server], take o: Options, take state: Arc[S],
     handler: fn(S, take Stream) waits, take stop: Receiver[Until]) -> Result[(), Error] waits
-pub fn serve_connection[S: shareable + send](tasks: Tasks, clock: Clock, take r: ReadHalf,
+pub fn serve_connection[S: shareable + send](tasks: Tasks, clock: Clock, err: Stderr, take r: ReadHalf,
     take w: WriteHalf, take o: Options, take state: S,
     handler: fn(S, take Stream) waits) -> Result[(), Error] waits
-pub fn serve_connection_with_stop[S: shareable + send](tasks: Tasks, clock: Clock, take r: ReadHalf,
+pub fn serve_connection_with_stop[S: shareable + send](tasks: Tasks, clock: Clock, err: Stderr, take r: ReadHalf,
     take w: WriteHalf, take o: Options, take state: S,
     handler: fn(S, take Stream) waits, take stop: Receiver[Until]) -> Result[(), Error] waits
 ```
@@ -37,6 +37,13 @@ zero-based index and returns the connection options and state for that unit. Han
 within the unit view the same state. Each listener has one acceptor. Each socket stays
 whole until its unit runs `serve_socket`. For custom ingress use that function with a
 local TLS server or use `serve_connection` on an established transport.
+
+Every server entry takes `err: Stderr`. A bounded reporter emits at most one line per
+failure kind per second across the group, or per call for standalone connections.
+Each line names the failure status, trap kind and site. A byte-budget failure includes
+the handler limit, requested bytes and available bytes. Request data, header values
+and failure messages stay private. A busy sink can lose reports without blocking
+the connection. Peer cancellations and server shutdown do not count as failures.
 
 Set positive `ServerLimits` for `units`, `unit_bytes`, `connections_per_unit`,
 `queue_per_unit`, `startup_ns` and `drain_ns`. Queued sockets count toward both
@@ -105,11 +112,11 @@ RFC 9218 priority values and field parsing live in `http_wire.priority`.
 
 ```
 ("h2", Published(package: "hirsel.ai/h2", major: 4, root: "sha256:…", locator: …,
-    authority: [Net, Clock, Tasks, Secret, Cores])),
+    authority: [Net, Clock, Tasks, Secret, Cores, Stderr])),
 ```
 
-`h2`, `frame`, `hpack` and `engine` reach nothing. `conn.connect`, `connect_cleartext` and
-`serve_connection` reach `Net`, `Clock` and `Tasks`; `conn.close` reaches `Tasks`. Both
+`h2`, `frame`, `hpack` and `engine` reach nothing. `conn.connect` and `connect_cleartext` reach `Net`, `Clock` and `Tasks`.
+`conn.close` reaches `Tasks`. Server entries also reach `Stderr`. Both
 `conn.serve` and `conn.serve_socket` use `Secret` for TLS. Only `conn.serve` uses `Cores`. A consumer
 that never calls `serve` with identities still writes the row above, because a binding covers
 every kind the package reaches. What the handler reaches through `state` is the caller's

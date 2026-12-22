@@ -20,6 +20,32 @@ pub type Control: send {
 pub fn serve_socket[S: shareable + send](
     tasks: Tasks,
     clock: Clock,
+    err: Stderr,
+    take socket: Socket,
+    take server: Option[std.https.Server],
+    take o: Options,
+    take state: Arc[S],
+    handler: fn(S, take Stream) waits,
+    take stop: Receiver[Until],
+) -> Result[(), Error] waits {
+    let (take reports, take _logger) = diagnostics(tasks, clock, err)?
+    socket_on(
+        tasks,
+        clock,
+        take reports,
+        take socket,
+        take server,
+        take o,
+        take state,
+        handler,
+        take stop,
+    )
+}
+
+fn socket_on[S: shareable + send](
+    tasks: Tasks,
+    clock: Clock,
+    take reports: core.Client[FailureReport],
     take socket: Socket,
     take server: Option[std.https.Server],
     take o: Options,
@@ -39,6 +65,7 @@ pub fn serve_socket[S: shareable + send](
     serve_transport(
         tasks,
         clock,
+        take reports,
         limits,
         secured,
         take r,
@@ -72,6 +99,7 @@ type Launch[X: cross, S: shareable + send]: cross {
     room: u64,
     events: core.Client[Notice],
     life: core.Client[()],
+    reports: core.Client[FailureReport],
     seed: X,
     make: fn(take X, u64) -> Option[(Options, S)] waits,
     handler: fn(S, take Stream) waits,
@@ -152,6 +180,7 @@ type SocketJob[S: shareable + send]: send {
     clock: Clock,
     o: Options,
     serving: Serving[S],
+    reports: core.Client[FailureReport],
     stop: Receiver[Until],
     done: Completion,
 }
@@ -164,11 +193,22 @@ fn run_socket[S: shareable + send](take job: SocketJob[S]) waits {
         clock,
         o: take o,
         serving: take serving,
+        reports: take reports,
         stop: take stop,
         done: take done,
     ) = take job
     let Serving(state: take state, run) = take serving
-    let _ = serve_socket(tasks, clock, take socket, take server, take o, take state, run, take stop)
+    let _ = socket_on(
+        tasks,
+        clock,
+        take reports,
+        take socket,
+        take server,
+        take o,
+        take state,
+        run,
+        take stop,
+    )
     drop(take done)
 }
 
@@ -188,6 +228,7 @@ fn run_unit[X: cross, S: shareable + send](take launch: Launch[X, S]) -> bool wa
         room,
         events: take events,
         life: take life,
+        reports: take reports,
         seed: take seed,
         make,
         handler,
@@ -270,6 +311,7 @@ fn run_unit[X: cross, S: shareable + send](take launch: Launch[X, S]) -> bool wa
                     clock,
                     o: clone(o),
                     serving: share_serving(serving),
+                    reports: conn.client(reports),
                     stop: take rx,
                     done: take done,
                 )
@@ -452,6 +494,7 @@ pub fn serve[X: cross, S: shareable + send](
     take listeners: List[Listener],
     clock: Clock,
     tasks: Tasks,
+    err: Stderr,
     take identities: List[std.https.Identity],
     limits: ServerLimits,
     take control: Control,
@@ -471,6 +514,7 @@ pub fn serve[X: cross, S: shareable + send](
         return Error(Closed)
     }
     let Control(cores: take placement, ready: take ready, stop: take stop) = take control
+    let (take reports, take _logger) = diagnostics(tasks, clock, err)?
     let start_by = int.saturating_add(host.mono_ns(clock), limits.startup_ns)
     let mut parts = 0u64
     let mut room = 0u64
@@ -511,6 +555,7 @@ pub fn serve[X: cross, S: shareable + send](
             room,
             events: conn.client(tx),
             life: take life,
+            reports: conn.client(reports),
             seed: take seed,
             make,
             handler,
