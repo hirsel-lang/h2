@@ -532,6 +532,11 @@ const DRAIN_MAX_BYTES: u64 = 2097152
 /// Commands handled between two looks at the clock and the writer.
 const TURN_COMMANDS: u64 = 32
 
+/// Streams fed from one read before their answers are written. A peer that waits for
+/// answers has its next requests here before this side runs out of work and sleeps, which
+/// on a shared core can cost a scheduler tick each time.
+const PART_STREAMS: u64 = 4
+
 type Machine {
     role: h2.Role,
     o: Options,
@@ -551,6 +556,10 @@ type Machine {
     spare: Sender[Bytes],
     read_buf: Option[Bytes],
     read_cap: u64,
+    /// The rest of a read whose first streams are being answered, and where it starts.
+    /// The reader gets no buffer meanwhile, so no later bytes can overtake it.
+    rest: Option[(Bytes, u64)],
+    read_waiting: bool,
     tick_at: u64,
     settings_at: u64,
     ping_at: u64,
@@ -1012,15 +1021,61 @@ fn feed[S: shareable + send](
     mut m: Machine,
     serving: Option[Serving[S]],
     chunk: Bytes,
+    mut at: u64,
+    streams: u64,
 ) -> Result[(), Error] waits {
-    let mut at: u64 = 0
-    loop {
+    while m.fed < streams {
         match engine.receive(mut m.c, mut m.pool, chunk, mut at, mut m.scratch, mut m.out) {
-            Ok(NeedMore) => return Ok(()),
+            Ok(NeedMore) => {
+                at = list.len(chunk)
+                return Ok(())
+            },
             Ok(ev) => on_event(mut m, serving, ev, chunk)?,
             Error(e) => return Error(Protocol(e)),
         }
     }
+    Ok(())
+}
+
+/// Feeds a read from at on, keeping what is left once enough streams have work.
+fn take_chunk[S: shareable + send](
+    mut m: Machine,
+    serving: Option[Serving[S]],
+    take data: Bytes,
+    from: u64,
+    streams: u64,
+) -> Result[(), Error] waits {
+    let mut at = from
+    let got = list.len(data)
+    let fed = feed(mut m, serving, data, mut at, streams)
+    if let Ok(()) = fed {
+        if at < got {
+            m.rest = Some((take data, at))
+            return Ok(())
+        }
+    }
+    if list.len(m.streams) == 0 && list.len(m.handlers) == 0 {
+        m.read_buf = None
+        m.read_cap = 0
+    } else {
+        let mut buffer = take data
+        list.clear(mut buffer)
+        if got >= m.read_cap && m.read_cap < m.o.read_chunk {
+            let next_cap = std.order.min(
+                m.o.read_chunk,
+                std.order.max(INIT_READ_BUF, m.read_cap * 2),
+            )
+            m.read_cap = next_cap
+            m.read_buf = None
+        } else {
+            m.read_buf = Some(take buffer)
+        }
+    }
+    if m.read_waiting {
+        m.read_waiting = false
+        give_read_buffer(mut m)
+    }
+    fed
 }
 
 /// The room left in out for DATA.
@@ -1202,29 +1257,12 @@ fn on_command[S: shareable + send](
     take command: Inbox,
 ) -> Result[Step, Error] waits {
     match take command {
-        ReadReady => give_read_buffer(mut m),
-        Chunk(take data) => {
-            let got = list.len(data)
-            let fed = feed(mut m, serving, data)
-            if list.len(m.streams) == 0 && list.len(m.handlers) == 0 {
-                m.read_buf = None
-                m.read_cap = 0
-            } else {
-                let mut buffer = take data
-                list.clear(mut buffer)
-                if got >= m.read_cap && m.read_cap < m.o.read_chunk {
-                    let next_cap = std.order.min(
-                        m.o.read_chunk,
-                        std.order.max(INIT_READ_BUF, m.read_cap * 2),
-                    )
-                    m.read_cap = next_cap
-                    m.read_buf = None
-                } else {
-                    m.read_buf = Some(take buffer)
-                }
-            }
-            fed?
+        ReadReady => if unfed(m) {
+            m.read_waiting = true
+        } else {
+            give_read_buffer(mut m)
         },
+        Chunk(take data) => take_chunk(mut m, serving, take data, 0, PART_STREAMS)?,
         Eof => {
             let end: Result[(), Error] = match m.peer_goaway {
                 Some(_) => Ok(()),
@@ -1233,7 +1271,13 @@ fn on_command[S: shareable + send](
             }
             return Ok(Stop(end))
         },
-        ReadFailed(error) => return Error(net_error(error)),
+        ReadFailed(error) => {
+            // What arrived before the failure still counts.
+            if let Some((take data, at)) = replace(mut m.rest, None) {
+                take_chunk(mut m, serving, take data, at, NEVER)?
+            }
+            return Error(net_error(error))
+        },
         Written(result) => {
             m.flight = false
             match result {
@@ -1566,6 +1610,14 @@ fn flush(mut m: Machine, link: Link, until: Until) -> Result[(), Error] {
     }
 }
 
+/// Part of the last read still waits to be fed.
+fn unfed(m: Machine) -> bool {
+    match m.rest {
+        Some(_) => true,
+        None => false,
+    }
+}
+
 /// GOAWAY sent or received and no live stream.
 fn settled(m: Machine) -> bool {
     let closing = match m.closing {
@@ -1576,7 +1628,7 @@ fn settled(m: Machine) -> bool {
         Some(_) => true,
         None => closing,
     }
-    going && engine.quiescent(m.c) && list.len(m.streams) == 0
+    going && !unfed(m) && engine.quiescent(m.c) && list.len(m.streams) == 0
 }
 
 fn run_machine[S: shareable + send](
@@ -1605,11 +1657,17 @@ fn run_machine[S: shareable + send](
         } else {
             At(m.clock, wake)
         }
-        let mut received = channel.receive_until(inbox, until)
+        let mut received = if unfed(m) {
+            give_way(mut m)
+            channel.try_receive(inbox)
+        } else {
+            channel.receive_until(inbox, until)
+        }
         t = now(m)
         m.fed = 0
         expire_streams(mut m, t)
         let mut left = TURN_COMMANDS
+        let mut answered = false
         loop {
             match take received {
                 Ok(take command) => match on_command(mut m, serving, take command)? {
@@ -1618,11 +1676,20 @@ fn run_machine[S: shareable + send](
                 },
                 Error(Empty) if m.fed > 1 && !m.flight => {
                     m.fed = 0
+                    answered = true
                     give_way(mut m)
                     t = now(m)
                     expire_streams(mut m, t)
                 },
-                Error(Empty) => break,
+                Error(Empty) => {
+                    if answered || m.fed > 0 {
+                        break
+                    }
+                    let Some((take data, at)) = replace(mut m.rest, None) else {
+                        break
+                    }
+                    take_chunk(mut m, serving, take data, at, PART_STREAMS)?
+                },
                 Error(Closed) => return Error(Closed),
             }
             left -= 1
@@ -1651,6 +1718,11 @@ fn refuse(take command: Inbox) {
 /// socket closes; true when the writer is idle.
 fn settle_writer(mut m: Machine, link: Link, inbox: Receiver[Inbox], deadline: u64) -> bool waits {
     let mut drained_bytes: u64 = 0
+    m.rest = None
+    if m.read_waiting {
+        m.read_waiting = false
+        give_read_buffer(mut m)
+    }
     loop {
         if !m.flight {
             if list.len(m.out) == 0 {
@@ -1846,6 +1918,8 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
         tx: take tx,
         spare: take spare,
         read_buf: None,
+        rest: None,
+        read_waiting: false,
         read_cap: 0,
         tick_at: int.saturating_add(t, TICK_NS),
         settings_at: int.saturating_add(t, SETTINGS_TIMEOUT_NS),

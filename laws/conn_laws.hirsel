@@ -6,7 +6,8 @@ type LawLink: send {
     tasks: Tasks,
     net: Net,
     clock: Clock,
-    plan: std.sim.world.Plan
+    plan: std.sim.world.Plan,
+    config: std.sim.net.Config
 }
 
 fn law_clock(take initial: std.sim.world.World) waits {
@@ -15,12 +16,9 @@ fn law_clock(take initial: std.sim.world.World) waits {
 }
 
 fn law_network(take link: LawLink) waits {
-    let LawLink(port: take port, tasks, net, clock, plan: take initial) = take link
+    let LawLink(port: take port, tasks, net, clock, plan: take initial, config) = take link
     let mut plan = take initial
-    let mut network = std
-        .sim
-        .net
-        .new(std.sim.net.Config(queue_bytes: 16, fragment_bytes: 3, latency_ns: 0))
+    let mut network = std.sim.net.new(config)
     std.sim.net.set_source(mut network, V4(127, 0, 0, 1))
     let _ = std.sim.net.serve(tasks, net, network, mut plan, clock, take port)
 }
@@ -33,6 +31,10 @@ type LawWorld {
 }
 
 fn law_world(tasks: Tasks) -> LawWorld {
+    law_world_with(tasks, std.sim.net.Config(queue_bytes: 16, fragment_bytes: 3, latency_ns: 0))
+}
+
+fn law_world_with(tasks: Tasks, config: std.sim.net.Config) -> LawWorld {
     let (take initial, clock) = std.sim.world.new(7, 0, 0)
     let mut world = take initial
     let plan = std.sim.world.detach(mut world)
@@ -41,7 +43,7 @@ fn law_world(tasks: Tasks) -> LawWorld {
     let link = task.spawn(
         tasks,
         bytes 4194304,
-        LawLink(port: take port, tasks, net: n, clock, plan: take plan),
+        LawLink(port: take port, tasks, net: n, clock, plan: take plan, config),
         law_network,
     )
     LawWorld(clock, net: n, ticker: take ticker, link: take link)
@@ -613,6 +615,137 @@ fn a_burst_past_the_limit_is_refused_whatever_the_reader_budget(
     let refused = burst_past_the_limit(mut reader, mut writer, expected)
     let _ = (take reader, take writer)
     refused?
+    let Ok(Ok(())) = task.join(take server) else {
+        return Error("the connection did not end cleanly at the client's EOF")
+    }
+    let _ = take world
+    Ok(())
+}
+
+// One read can hold more requests than the connection answers at a time, with more of the
+// same streams right behind it. RFC 9113 §5.1: frames on a stream are processed in the
+// order received, so every body comes back whole and in order.
+const CROWD: u64 = 9
+
+fn collect_handler(_clock: Clock, take s: Stream) waits {
+    let Ok(Head(..)) = next(s) else {
+        return
+    }
+    let mut all: Bytes = list.new()
+    loop {
+        match next(s) {
+            Ok(Body(data, ends)) => {
+                list.append(mut all, data)
+                if ends {
+                    break
+                }
+            },
+            _ => return,
+        }
+    }
+    let mut head = result.unwrap(hpack.fields(256, 4))
+    hpack.push(mut head, b":status", b"200", false)
+    if let Ok(()) = respond(s, head, false) {
+        let _ = write(s, all, true)
+    }
+}
+
+fn crowd_piece(i: u64, late: bool) -> Bytes {
+    let mut piece: Bytes = list.new()
+    let first: u8 = int.narrow(
+        if late {
+            100 + i
+        } else {
+            i
+        },
+    )
+    list.fill(mut piece, 50, first)
+    take piece
+}
+
+fn crowd_one_read(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
+    let mut start = client_preface()
+    list.append(mut start, raw_frame(4, 0, 0, b""))
+    if let Error(_) = put(mut w, start) {
+        return Error("the client could not write its preface")
+    }
+    let advertised: u64 = int.widen(advertised_streams(mut r)?)
+    if advertised < CROWD {
+        return Error("the budget admits too few streams for this case")
+    }
+    let mut opening = raw_frame(4, 1, 0, b"")
+    let mut rest: Bytes = list.new()
+    let mut got: List[Bytes] = list.new()
+    for i in 0u64 .. CROWD {
+        let id: u32 = int.narrow(2 * i + 1)
+        list.append(mut opening, raw_frame(1, 4, id, get_head()))
+        list.append(mut opening, raw_frame(0, 0, id, crowd_piece(i, false)))
+        list.append(mut rest, raw_frame(0, 1, id, crowd_piece(i, true)))
+        list.push(mut got, list.new())
+    }
+    if let Error(_) = put(mut w, opening) {
+        return Error("the client could not write the requests")
+    }
+    if let Error(_) = put(mut w, rest) {
+        return Error("the client could not write the ends of the requests")
+    }
+    let mut ended: u64 = 0
+    while ended < CROWD {
+        let Ok(take f) = read_frame(mut r) else {
+            return Error("the server closed the connection")
+        }
+        if f.kind == 7 || f.kind == 3 {
+            return Error("the server refused frames that arrived in order")
+        }
+        if f.kind == 0 {
+            let id: u64 = int.widen(f.stream)
+            list.append(mut got[id / 2], f.payload)
+            if f.flags & 1 == 1 {
+                ended += 1
+            }
+        }
+    }
+    for i in 0u64 .. CROWD {
+        let mut sent = crowd_piece(i, false)
+        list.append(mut sent, crowd_piece(i, true))
+        if got[i] != sent {
+            return Error("a body came back changed")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn a_read_with_more_requests_than_one_turn_keeps_every_stream_in_order(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let world = law_world_with(
+        tasks,
+        std.sim.net.Config(queue_bytes: 65536, fragment_bytes: 65536, latency_ns: 0),
+    )
+    let (take listener, addr) = listen_law(world.net)?
+    let o = options()
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeJob(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            o: take o,
+            handler: collect_handler,
+        ),
+        serve_one,
+    )
+    let Ok(take socket) = host.connect(world.net, addr, Never) else {
+        return Error("the peer could not connect")
+    }
+    let (take r, take w) = net.split(take socket)
+    let mut reader = take r
+    let mut writer = take w
+    let answered = crowd_one_read(mut reader, mut writer)
+    let _ = (take reader, take writer)
+    answered?
     let Ok(Ok(())) = task.join(take server) else {
         return Error("the connection did not end cleanly at the client's EOF")
     }
