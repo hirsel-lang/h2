@@ -705,6 +705,18 @@ pub fn limit(mut e: Encoder, peer_max: u64) {
     }
 }
 
+/// Bound the table to storage bytes and the peer's SETTINGS_HEADER_TABLE_SIZE of peer_max.
+/// Eviction is immediate: the next block opens with the size updates that make the peer
+/// evict the same entries (RFC 7541 §4.2).
+pub fn resize(mut e: Encoder, storage: u64, peer_max: u64) {
+    e.storage = storage
+    limit(mut e, peer_max)
+    if e.effective < e.table.max {
+        set_max(mut e.table, e.effective)
+    }
+    resize_table(mut e.table, storage)
+}
+
 /// Huffman unless it is longer than the raw string: on a tie RFC 7541 Appendix C.4 and C.6
 /// encode with Huffman (C.6.2 ":status: 307" is 0x83 64 0e ff, not 0x03 "307").
 fn write_string(s: Bytes, mut out: Bytes) {

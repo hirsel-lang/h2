@@ -300,6 +300,9 @@ pub const GRACEFUL_SHUTDOWN_PING: Inline[u8, 8] = [0x68, 0x32, 0x67, 0x6f, 0x61,
 
 const PRIORITY_UPDATE_PAYLOAD_MAX: u64 = 256
 
+/// The most either HPACK table of a quiet connection may hold (set_quiet).
+pub const QUIET_TABLE_MAX: u64 = 128
+
 pub opaque type Connection: send {
     role: h2.Role,
     l: h2.Limits,
@@ -317,6 +320,8 @@ pub opaque type Connection: send {
     prio_overflow: bool,
     decoder: hpack.Decoder,
     encoder: hpack.Encoder,
+    quiet: bool,
+    advertised_table: u64,
     pool: Unique,
     stream_head: u32,
     work_head: u32,
@@ -402,14 +407,16 @@ pub fn scratch_reservation(l: h2.Limits) -> u64 {
         + option.unwrap(charge.seq(1, send_block_len(l)))
 }
 
-/// Maximum additional connection-owned charge during header decoding, SETTINGS ACK
-/// compaction, pending priorities and GOAWAY. The group funds stream slots separately.
+/// Maximum additional connection-owned charge during header decoding, table resizing,
+/// pending priorities and GOAWAY. The group funds stream slots separately.
 pub fn active_reservation(l: h2.Limits) -> u64 {
-    let shrink_overlap = if l.tuning.header_table_size < 4096 {
-        hpack.table_charge(l.tuning.header_table_size)
+    // A resize holds both tables, and one of the two is the quiet or the advertised size.
+    let below_default = if l.tuning.header_table_size < 4096 {
+        l.tuning.header_table_size
     } else {
         0
     }
+    let shrink_overlap = hpack.table_charge(std.order.max(below_default, QUIET_TABLE_MAX))
     hpack.table_charge(decoder_storage(l))
         + hpack.table_charge(l.tuning.encoder_table_max)
         + shrink_overlap
@@ -525,6 +532,8 @@ fn build(role: h2.Role, l: h2.Limits, pool: Unique) -> Result[Connection, Capaci
         prio_overflow: false,
         decoder: take decoder,
         encoder: take encoder,
+        quiet: false,
+        advertised_table: l.tuning.header_table_size,
         pool,
         stream_head: NO_SLOT,
         work_head: NO_SLOT,
@@ -587,6 +596,48 @@ pub fn start(mut c: Connection, mut out: Bytes) {
     if c.l.tuning.connection_window > 65535 {
         frame.write_window_update(0, int.narrow(c.l.tuning.connection_window - 65535), mut out)
     }
+}
+
+/// Bounds both HPACK tables to QUIET_TABLE_MAX bytes while the caller has no header work,
+/// and returns them to the limits' sizes when it has. Our encoder follows at once. The
+/// peer's encoder follows a SETTINGS frame, and the decoder keeps its table until the peer
+/// acknowledges it. A change asked for while an earlier SETTINGS is unacknowledged is sent
+/// on that acknowledgement, so settings_unacked can turn true after any receive.
+pub fn set_quiet(mut c: Connection, quiet: bool, mut out: Bytes) {
+    if c.quiet == quiet || option.is_some(c.dead) {
+        return
+    }
+    c.quiet = quiet
+    hpack.resize(
+        mut c.encoder,
+        table_bound(c, c.l.tuning.encoder_table_max),
+        int.widen(c.peer.header_table_size),
+    )
+    advertise_table(mut c, mut out)
+}
+
+/// Whether a SETTINGS frame of ours awaits its acknowledgement (settings_overdue).
+pub fn settings_unacked(c: Connection) -> bool {
+    c.unacked
+}
+
+fn table_bound(c: Connection, full: u64) -> u64 {
+    if c.quiet {
+        std.order.min(full, QUIET_TABLE_MAX)
+    } else {
+        full
+    }
+}
+
+fn advertise_table(mut c: Connection, mut out: Bytes) {
+    let want = table_bound(c, c.l.tuning.header_table_size)
+    if !c.started || c.unacked || want == c.advertised_table {
+        return
+    }
+    c.advertised_table = want
+    c.unacked = true
+    frame.write_header(frame.Header(length: 6, kind: frame.SETTINGS, flags: 0, stream: 0), mut out)
+    setting(frame.SETTINGS_HEADER_TABLE_SIZE, want, mut out)
 }
 
 fn setting(id: u16, value: u64, mut out: Bytes) {
@@ -1411,6 +1462,7 @@ fn on_header(
             }
             c.unacked = false
             settings_acked(mut c, mut p)
+            advertise_table(mut c, mut out)
             return Ok(Some(SettingsAcked))
         }
         if length % 6 != 0 {
@@ -2085,7 +2137,7 @@ fn settings_done(mut c: Connection, mut p: StreamPool, mut out: Bytes) -> Result
 /// Our SETTINGS were acknowledged: the decoder may see the advertised table size, and
 /// every live stream's receive window moves from 65535 to the advertised initial window.
 fn settings_acked(mut c: Connection, mut p: StreamPool) {
-    hpack.allow(mut c.decoder, c.l.tuning.header_table_size)
+    hpack.allow(mut c.decoder, c.advertised_table)
     if c.acked {
         return
     }

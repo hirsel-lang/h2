@@ -141,14 +141,15 @@ pub fn hpack_bomb_stops_storing_and_stays_in_sync() -> Result[(), String] {
 
 // A4. A script drives an encoder and a decoder as two peers: blocks in wire order, and
 // SETTINGS_HEADER_TABLE_SIZE changes that the encoder sees (limit) before the decoder
-// sees their ACK (allow), as RFC 9113 §6.5.3 orders them.
+// sees their ACK (allow), as RFC 9113 §6.5.3 orders them. Between blocks the encoder may
+// also bound its own table (resize), which the decoder learns only from the next block.
 type Field {
     name: Bytes,
     value: Bytes,
     sensitive: bool
 }
 
-type Op = Block(List[Field]) | Settings(u64)
+type Op = Block(List[Field]) | Settings(u64) | Resize(u64)
 
 type Script {
     encoder_storage: u64,
@@ -205,7 +206,14 @@ fn draw_script(mut s: std.prop.Source) -> Script {
             } else {
                 std.prop.below(mut s, decoder_storage + 1)
             }
-            list.push(mut ops, Settings(n))
+            list.push(
+                mut ops,
+                if std.prop.below(mut s, 2) == 0 {
+                    Settings(n)
+                } else {
+                    Resize(n)
+                },
+            )
         } else {
             let mut fs: List[Field] = list.new()
             for _ in 0u64 .. std.prop.below(mut s, 7) {
@@ -228,6 +236,10 @@ fn show_script(sc: Script, mut out: String) {
                 string.push(mut out, "; settings ")
                 std.string.push_uint(mut out, n, 10, 0, '0')
             },
+            Resize(n) => {
+                string.push(mut out, "; resize ")
+                std.string.push_uint(mut out, n, 10, 0, '0')
+            },
             Block(fs) => {
                 string.push(mut out, "; block of ")
                 std.string.push_uint(mut out, list.len(fs), 10, 0, '0')
@@ -244,12 +256,15 @@ fn round_trip(sc: Script) -> Result[(), String] {
     let mut got = result.unwrap(hpack.fields(0, 0))
     let mut et = result.unwrap(hpack.fields(0, 0))
     let mut dt = result.unwrap(hpack.fields(0, 0))
+    let mut peer_max: u64 = 4096
     for op in sc.ops {
         match op {
             Settings(n) => {
+                peer_max = n
                 hpack.limit(mut e, n)
                 hpack.allow(mut d, n)
             },
+            Resize(n) => hpack.resize(mut e, n, peer_max),
             Block(fs) => {
                 hpack.clear(mut f)
                 for x in fs {
@@ -284,7 +299,7 @@ fn round_trip(sc: Script) -> Result[(), String] {
 @test
 pub fn hpack_encode_decode_agree_under_table_changes() -> Result[(), String] {
     let mut c = std.prop.config()
-    c.cases = 300
+    c.cases = 600
     match std.prop.check(c, std.prop.make(draw_script, show_script), round_trip) {
         Ok(()) => Ok(()),
         Error(()) => Error(string.from("decode(encode(f)) or table agreement falsified")),

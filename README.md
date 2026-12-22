@@ -47,6 +47,11 @@ its dynamic HPACK tables. When the peer acknowledges a smaller table size, the d
 evicts entries above the limit and releases the old backing immediately, even when the peer
 omits an explicit HPACK dynamic table size update on its next header block.
 
+`engine.set_quiet` bounds both HPACK tables of a connection to 128 bytes while it has no
+header work, and restores them when it has. The encoder follows at once. The decoder follows
+when the peer acknowledges the SETTINGS frame that the change sends, so a caller that uses it
+arms its SETTINGS timer whenever `engine.settings_unacked` is true.
+
 The receive engine returns one event at a time and describes DATA as a range of the input.
 Release consumed DATA with `engine.consumed`, then use `engine.write_credit` during a control
 output turn to encode due WINDOW_UPDATE frames within the available output budget. HEADERS,
