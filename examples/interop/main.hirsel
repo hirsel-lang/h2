@@ -66,6 +66,7 @@ fn serve(
     c: Clock,
     tasks: Tasks,
     reserved: Cores,
+    err: Stderr,
     d: Dir,
     r: Random,
     out: Stdout,
@@ -128,6 +129,7 @@ fn serve(
         take listeners,
         c,
         tasks,
+        err,
         take identities,
         limits,
         take control,
@@ -232,6 +234,7 @@ pub fn main(
     c: Clock,
     tasks: Tasks,
     reserved: Cores,
+    err: Stderr,
     d: Dir,
     r: Random,
     out: Stdout,
@@ -239,7 +242,7 @@ pub fn main(
 ) -> Result[(), Exit] waits {
     let mode = arg(argv, 0)
     if mode == "serve" {
-        return serve(n, c, tasks, reserved, d, r, out, arg(argv, 1) == "tls")
+        return serve(n, c, tasks, reserved, err, d, r, out, arg(argv, 1) == "tls")
     }
     let mut port: u64 = 0
     for b in string.as_bytes(arg(argv, 1)) {

@@ -148,13 +148,23 @@ type ServeJob: send {
 }
 
 fn serve_one(take job: ServeJob) -> Result[(), Error] waits {
+    serve_reported((take job, quiet()))
+}
+
+fn quiet() -> Stderr {
+    let (err, _) = provide.stderr(bytes 0, None)
+    err
+}
+
+fn serve_reported(take input: (ServeJob, Stderr)) -> Result[(), Error] waits {
+    let (take job, err) = take input
     let ServeJob(listener: take l, clock, tasks, o: take o, handler) = take job
     let mut listener = take l
     let (take r, take w) = match accept_one(mut listener) {
         Ok(take halves) => take halves,
         Error(e) => return Error(Net(e)),
     }
-    serve_connection(tasks, clock, take r, take w, take o, clock, handler)
+    serve_connection(tasks, clock, err, take r, take w, take o, clock, handler)
 }
 
 fn listen_law(n: Net) -> Result[(Listener, Addr), String] waits {
@@ -379,7 +389,7 @@ fn serve_page(take job: PageServer) -> Result[(), Error] waits {
         Ok(take halves) => take halves,
         Error(e) => return Error(Net(e)),
     }
-    serve_connection(tasks, clock, take r, take w, options(), take page, page_handler)
+    serve_connection(tasks, clock, quiet(), take r, take w, options(), take page, page_handler)
 }
 
 fn read_page(mut r: ReadHalf, mut w: WriteHalf, size: u64) -> Result[(), String] waits {
@@ -1576,6 +1586,81 @@ fn expect_handler_failure(
     Ok(())
 }
 
+fn exceed_budget(clock: Clock, take s: Stream) waits {
+    let id = stream_id(s)
+    if id == 7 {
+        blocked_handler(clock, take s)
+        return
+    }
+    let Ok(Head(..)) = next(s) else {
+        return
+    }
+    if id == 5 {
+        core.fail("private failure text")
+    }
+    let oversized: Bytes = list.with_capacity(131072)
+    let _ = write(s, oversized, true)
+}
+
+@test
+fn a_handler_over_budget_is_reported_once_and_the_connection_continues(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let world = law_world(tasks)
+    let (take listener, addr) = listen_law(world.net)?
+    let (err, take captured) = std.sim.io.start_capture_stderr(tasks, bytes 65536, 4096, None)
+    let mut o = options()
+    o.max_concurrent_streams = Some(1)
+    let job = ServeJob(
+        listener: take listener,
+        clock: world.clock,
+        tasks,
+        o: take o,
+        handler: exceed_budget,
+    )
+    let server = task.spawn(tasks, bytes 4194304, (take job, err), serve_reported)
+    let socket = result.unwrap(host.connect(world.net, addr, Never))
+    let (take r, take w) = net.split(take socket)
+    let mut reader = take r
+    let mut writer = take w
+    start_request(mut writer)?
+    for id in [1u32, 3u32, 5u32] {
+        if id != 1 {
+            result.unwrap(put(mut writer, raw_frame(1, 5, id, get_head())))
+        }
+        let reset = await_frame(mut reader, 3, id)?
+        if get_u32(reset.payload, 0) != 8 {
+            return Error("the peer did not receive CANCEL")
+        }
+    }
+    result.unwrap(put(mut writer, raw_frame(1, 5, 7, get_head())))
+    let answer = await_frame(mut reader, 1, 7)?
+    if answer.flags & 1 == 0 {
+        return Error("the next request did not complete")
+    }
+    let _ = (take reader, take writer)
+    let Ok(Ok(())) = task.join(take server) else {
+        return Error("the server failed")
+    }
+    let _ = take world
+    let log = result.unwrap(string.from_utf8(result.unwrap(task.join(take captured))))
+    let mut lines = 0u64
+    for b in string.as_bytes(log) {
+        if b == 10 {
+            lines += 1
+        }
+    }
+    if lines != 2
+        || !std.string.starts_with(log, "HTTP/2 handler status=CANCEL reason=Capacity@")
+        || !std.string.contains(log, " knob=handler_bytes limit=65536 amount=131072 available=")
+        || !std.string.contains(log, "\nHTTP/2 handler status=CANCEL reason=Fail@")
+        || std.string.contains(log, "private")
+        || std.string.contains(log, "localhost") {
+        return Error("unexpected handler diagnostics")
+    }
+    Ok(())
+}
+
 @test
 fn a_failed_handler_ends_its_stream_with_the_configured_response(
     tasks: Tasks,
@@ -2093,13 +2178,13 @@ fn serve_twice(take job: ServeTwice) -> (Result[(), Error], Result[(), Error]) w
     let first = match accept_one(mut listener) {
         Ok(
             (take r, take w),
-        ) => serve_connection(tasks, clock, take r, take w, clone(o), clock, handler),
+        ) => serve_connection(tasks, clock, quiet(), take r, take w, clone(o), clock, handler),
         Error(e) => Error(Net(e)),
     }
     let second = match accept_one(mut listener) {
         Ok(
             (take r, take w),
-        ) => serve_connection(tasks, clock, take r, take w, take o, clock, handler),
+        ) => serve_connection(tasks, clock, quiet(), take r, take w, take o, clock, handler),
         Error(e) => Error(Net(e)),
     }
     (take first, take second)
@@ -2329,7 +2414,17 @@ fn serve_one_with_stop(take job: ServeStopJob) -> Result[(), Error] waits {
         Ok(take halves) => take halves,
         Error(e) => return Error(Net(e)),
     }
-    serve_connection_with_stop(tasks, clock, take r, take w, take o, clock, handler, take stop)
+    serve_connection_with_stop(
+        tasks,
+        clock,
+        quiet(),
+        take r,
+        take w,
+        take o,
+        clock,
+        handler,
+        take stop,
+    )
 }
 
 fn delayed_ok_handler(clock: Clock, take s: Stream) waits {
@@ -3063,14 +3158,33 @@ fn room_handler(_clock: Clock, take s: Stream) waits {
 type RoomServer: send {
     listener: Listener,
     clock: Clock,
-    tasks: Tasks
+    tasks: Tasks,
+    budget: u64,
+    control: Control,
+}
+
+fn room_factory(take clock: Clock, index: u64) -> Option[(Options, Clock)] waits {
+    Some((options(), clock))
 }
 
 fn serve_rooms(take job: RoomServer) -> Result[(), Error] waits {
-    let RoomServer(listener: take l, clock, tasks) = take job
-    let mut listeners: List[Listener] = list.new()
-    list.push(mut listeners, take l)
-    serve(take listeners, clock, tasks, list.new(), options(), clock, room_handler)
+    let RoomServer(listener: take l, clock, tasks, budget, control: take control) = take job
+    let mut limits = group_limits()
+    limits.units = 1
+    limits.unit_bytes = budget
+    limits.connections_per_unit = 4
+    serve(
+        [take l],
+        clock,
+        tasks,
+        quiet(),
+        list.new(),
+        limits,
+        take control,
+        [clock],
+        room_factory,
+        room_handler,
+    )
 }
 
 type RoomPeer {
@@ -3151,12 +3265,24 @@ type Rooms {
 
 fn start_rooms(world: LawWorld, tasks: Tasks, budget: u64) -> Result[Rooms, String] waits {
     let (take listener, addr) = listen_law(world.net)?
+    let (take ready, take started): (Sender[()], Receiver[()]) = channel.new(1)
+    let (take _stop, take rx): (Sender[Until], Receiver[Until]) = channel.new(1)
+    let control = Control(cores: None, ready: take ready, stop: take rx)
     let server = task.spawn(
         tasks,
-        bytes budget,
-        RoomServer(listener: take listener, clock: world.clock, tasks),
+        bytes budget + MIB,
+        RoomServer(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            budget,
+            control: take control,
+        ),
         serve_rooms,
     )
+    if let Error(_) = channel.receive(started) {
+        return Error("the unit with a handler budget did not start")
+    }
     Ok(Rooms(server: take server, addr))
 }
 
@@ -3302,6 +3428,7 @@ fn serve_group(take job: GroupJob) -> Result[(), Error] waits {
         [take listener],
         clock,
         tasks,
+        quiet(),
         list.new(),
         group_limits(),
         take control,
@@ -3492,6 +3619,7 @@ fn losing_a_busy_unit_wakes_the_supervisor_and_reclaims_the_socket(
         Watch(index: 0, life: take ended, events: conn.client(events)),
         watch_unit,
     )
+    let (take reports, take _logger) = result.unwrap(diagnostics(tasks, world.clock, quiet()))
     let launch: Launch[
         GroupSeed,
         Clock,
@@ -3504,6 +3632,7 @@ fn losing_a_busy_unit_wakes_the_supervisor_and_reclaims_the_socket(
         room: 0,
         events: conn.client(events),
         life: take life,
+        reports: take reports,
         seed: GroupSeed(clock: world.clock, refuse: false),
         make: group_factory,
         handler: clock_blocked,
