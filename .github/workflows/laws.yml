@@ -27,6 +27,7 @@ jobs:
         hirsel.ai/h2@4/conn/a_burst_past_the_limit_is_refused_whatever_the_reader_budget
         hirsel.ai/h2@4/conn/a_cancel_racing_in_flight_trailers_keeps_the_connection
         hirsel.ai/h2@4/conn/a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes
+        hirsel.ai/h2@4/conn/a_connection_on_its_own_lends_only_what_its_caller_holds_beyond_task_bytes
         hirsel.ai/h2@4/conn/a_failed_handler_ends_its_stream_with_the_configured_response
         hirsel.ai/h2@4/conn/a_missed_settings_ack_closes_with_settings_timeout_at_ten_seconds
         hirsel.ai/h2@4/conn/a_peer_that_stops_reading_is_calmed_within_the_connection_budget
@@ -47,6 +48,8 @@ jobs:
         hirsel.ai/h2@4/conn/reading_a_queued_head_unblocks_data_and_request_trailers
         hirsel.ai/h2@4/conn/rfc9218_priority_orders_data_on_the_wire
         hirsel.ai/h2@4/conn/two_phase_goaway_completes_accepted_streams_and_caps_ping_at_one_second
+        hirsel.ai/h2@4/conn/widened_room_is_back_when_the_handler_ends
+        hirsel.ai/h2@4/conn/widened_room_is_capped_and_never_keeps_other_connections_out
         hirsel.ai/h2@4/laws/absprio_rfc9218_signals_and_scheduling_order
         hirsel.ai/h2@4/laws/engine_a4_work_coupled_credit_caps_live_work
         hirsel.ai/h2@4/laws/engine_anti_dos_reset_malformed_and_data_frame_budgets
@@ -100,7 +103,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: hirsel-lang/testing
-          ref: e3bfc00c30602e0263d2f16e53b7be4568c3dada
+          ref: ac5ef1965d3ce9cbe3a03bdf9249df145c3d3008
           path: ci-testing
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f

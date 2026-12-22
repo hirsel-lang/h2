@@ -223,6 +223,14 @@ smaller parts, each copied after the one before has left. Other streams can send
 between the parts. Keep a large body in the shared state, or build and write it piece by
 piece. If not even 1 KiB fits, `write` returns `NoRoom` with the bytes asked for and left.
 
+A handler that needs more than `handler_bytes` for one request calls `widen(s, n)`, which adds
+`n` bytes to its budget until it ends. Under `serve` the room comes from the allowance of the
+task that calls `serve`; under `serve_connection` it is what the calling task has beyond
+`task_bytes`. The handlers of one connection can hold 8 MiB of it at once, and all connections
+of one `serve` together half of its allowance, so widened handlers alone never keep a new
+connection out. When there is none to spare, `widen` returns `NoRoom` and changes nothing: only
+the work that asked for more is refused, never a request that fits `handler_bytes`.
+
 ## Laws
 
 `hirsel test . --all --locked --test-timeout 300` runs them all:
