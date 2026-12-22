@@ -13,12 +13,17 @@ authority, and the `conn` drivers that run it over sockets.
   RFC 9218 priority scheduling, work-coupled stream credit (`release_stream`), anti-DoS budgets, and
   message validation.
 - `conn`: the client (`connect` over TLS, `connect_cleartext` with prior knowledge) and the
-  server (`serve`, `serve_connection`, `serve_connection_with_stop`).
+  server (`serve`, `serve_socket`, `serve_connection`, `serve_connection_with_stop`).
 
 ```
-pub fn serve[S: shareable + send](take listeners: List[Listener], clock: Clock, tasks: Tasks,
-    take identities: List[std.https.Identity], take o: Options, take state: S,
+pub fn serve[X: cross, S: shareable + send](take listeners: List[Listener], clock: Clock,
+    tasks: Tasks, take identities: List[std.https.Identity], limits: ServerLimits,
+    take control: Control, take seeds: List[X],
+    make: fn(take X, u64) -> Option[(Options, S)] waits,
     handler: fn(S, take Stream) waits) -> Result[(), Error] waits
+pub fn serve_socket[S: shareable + send](tasks: Tasks, clock: Clock, take socket: Socket,
+    take server: Option[std.https.Server], take o: Options, take state: Arc[S],
+    handler: fn(S, take Stream) waits, take stop: Receiver[Until]) -> Result[(), Error] waits
 pub fn serve_connection[S: shareable + send](tasks: Tasks, clock: Clock, take r: ReadHalf,
     take w: WriteHalf, take o: Options, take state: S,
     handler: fn(S, take Stream) waits) -> Result[(), Error] waits
@@ -27,9 +32,26 @@ pub fn serve_connection_with_stop[S: shareable + send](tasks: Tasks, clock: Cloc
     handler: fn(S, take Stream) waits, take stop: Receiver[Until]) -> Result[(), Error] waits
 ```
 
-A handler is a plain function and captures nothing. Everything it needs (a clock, `Tasks`,
-clients, its service table) comes in `state`, as with `std.http.serve`. The server holds one
-`state` and every handler on every connection is called with a view of it.
+Give `serve` one seed per unit. The plain function `make` receives the seed and its
+zero-based index and returns the connection options and state for that unit. Handlers
+within the unit view the same state. Each listener has one acceptor. Each socket stays
+whole until its unit runs `serve_socket`. For custom ingress use that function with a
+local TLS server or use `serve_connection` on an established transport.
+
+Set positive `ServerLimits` for `units`, `unit_bytes`, `connections_per_unit`,
+`queue_per_unit`, `startup_ns` and `drain_ns`. Queued sockets count toward both
+connection and queue limits. The supervisor skips full members and closes a socket
+if none has capacity. `Control.cores` can hold an owned split of a Cores grant to
+reserve one core for each unit. `None` lets the scheduler place them without a reservation.
+
+Use capacity-one channels for `Control.ready` and `Control.stop`. The supervisor
+sends one ready value after every unit has built its TLS server and state. A factory
+returning `None` rolls back the group. Each start uses one certificate snapshot.
+To replace certificates, start a new group on its listeners and wait for readiness
+before draining the old one. Send an absolute `Until` on stop to close admission and
+start two-phase GOAWAY. The earlier of that deadline and `drain_ns` from shutdown
+bounds the wait for live connections. Lost workers trigger the same bounded drain.
+The supervisor cancels remaining work and joins the group before returning.
 
 `engine.new(role, limits, pool)` reserves the idle connection heap reported by
 `engine.reservation(limits)`. A worker can share an `engine.StreamPool` and an `engine.Scratch`
@@ -81,12 +103,12 @@ RFC 9218 priority values and field parsing live in `http_wire.priority`.
 
 ```
 ("h2", Published(package: "hirsel.ai/h2", major: 4, root: "sha256:…", locator: …,
-    authority: [Net, Clock, Tasks, Secret])),
+    authority: [Net, Clock, Tasks, Secret, Cores])),
 ```
 
 `h2`, `frame`, `hpack` and `engine` reach nothing. `conn.connect`, `connect_cleartext` and
-`serve_connection` reach `Net`, `Clock` and `Tasks`; `conn.close` reaches `Tasks`. Only
-`conn.serve` reaches `Secret`, through the `std.https.Identity` keys it is given. A consumer
+`serve_connection` reach `Net`, `Clock` and `Tasks`; `conn.close` reaches `Tasks`. Both
+`conn.serve` and `conn.serve_socket` use `Secret` for TLS. Only `conn.serve` uses `Cores`. A consumer
 that never calls `serve` with identities still writes the row above, because a binding covers
 every kind the package reaches. What the handler reaches through `state` is the caller's
 own authority and is not part of this row.
@@ -213,8 +235,9 @@ The server refuses excess streams with `REFUSED_STREAM` (RFC 9113 §5.1.2). If t
 funds zero handlers, `serve` and `serve_connection` fail the task before driving a
 connection. The client disables push and advertises zero peer-initiated streams.
 
-`serve` reserves `task_bytes + 4 * io_bytes` from its own allowance for each connection.
-It closes connections beyond `connections_max` on accept. When calling `serve_connection`
+`Options.max_concurrent_streams` defaults to `None`. Set `Some(n)` to advertise exactly
+`n` streams. The server requires that all `n` handlers fit the same budget. Each unit
+reserves `task_bytes + 4 * io_bytes` per connection. When calling `serve_connection`
 directly, give the calling task at least `task_bytes` of its own allowance.
 
 `handler_bytes` bounds what a handler holds, not the size of its reply. `write` copies the
@@ -225,7 +248,7 @@ piece. If not even 1 KiB fits, `write` returns `NoRoom` with the bytes asked for
 
 ## Laws
 
-`hirsel test . --all --locked --test-timeout 300` runs them all:
+`hirsel test . --all --frozen --package-store vendor --grant Tasks --grant Cores=2 --test-timeout 300` runs them all:
 
 - RFC 7541 Appendix C, transcribed.
 - HPACK refusals and the bomb bound.
