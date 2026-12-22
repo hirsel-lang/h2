@@ -463,6 +463,42 @@ pub fn scratch(take l: h2.Limits) -> Result[Scratch, Refusal] {
     }
 }
 
+/// A Scratch without backing. Each half is reserved in full, within scratch_reservation,
+/// when a header block first needs it.
+pkg fn resting_scratch() -> Scratch {
+    Scratch(decode_scratch: list.new(), fields: hpack.empty_fields(), send_block: list.new())
+}
+
+/// Returns the backing of s unless a header block used it since the last call.
+pkg fn rest(mut s: Scratch) {
+    if hpack.count(s.fields) > 0 || list.len(s.send_block) > 0 {
+        hpack.clear(mut s.fields)
+        list.clear(mut s.send_block)
+    } else if list.capacity(s.decode_scratch) > 0 || list.capacity(s.send_block) > 0 {
+        s = resting_scratch()
+    }
+}
+
+fn fund_decode(l: h2.Limits, mut decode_scratch: Bytes, mut decoded: hpack.Fields) {
+    if list.capacity(decode_scratch) > 0 {
+        return
+    }
+    let list_max = l.tuning.max_header_list_size
+    list.reserve(
+        mut decode_scratch,
+        hpack.scratch_len(decoder_storage(l), l.tuning.header_block_max),
+    )
+    hpack.reserve(mut decoded, list_max, list_max / hpack.FIELD_OVERHEAD)
+}
+
+/// The send half of s, reserved if it was resting.
+fn fund_send(l: h2.Limits, mut s: Scratch) {
+    if list.capacity(s.send_block) == 0 {
+        list.reserve(mut s.send_block, send_block_len(l))
+    }
+    assert(list.capacity(s.send_block) >= send_block_len(l))
+}
+
 fn build_scratch(l: h2.Limits) -> Result[Scratch, Capacity] {
     let decode_scratch = hpack.scratch(decoder_storage(l), l.tuning.header_block_max)?
     let field_list = hpack.fields(
@@ -1057,15 +1093,17 @@ pub fn receive(
 ) -> Result[Event, ConnError] {
     check_pool(c, p)
     let t = c.l.tuning
-    assert(
-        list.capacity(s.decode_scratch)
-            >= hpack.scratch_len(decoder_storage(c.l), t.header_block_max),
-    )
-    assert(hpack.fields_fit(
-        s.fields,
-        t.max_header_list_size,
-        t.max_header_list_size / hpack.FIELD_OVERHEAD,
-    ))
+    if list.capacity(s.decode_scratch) > 0 {
+        assert(
+            list.capacity(s.decode_scratch)
+                >= hpack.scratch_len(decoder_storage(c.l), t.header_block_max),
+        )
+        assert(hpack.fields_fit(
+            s.fields,
+            t.max_header_list_size,
+            t.max_header_list_size / hpack.FIELD_OVERHEAD,
+        ))
+    }
     receive_core(mut c, mut p, input, mut at, mut s.decode_scratch, mut s.fields, mut out)
 }
 
@@ -1860,6 +1898,7 @@ fn finish_block(
     mut decoded: hpack.Fields,
     mut out: Bytes,
 ) -> Result[Event, ConnError] {
+    fund_decode(c.l, mut decode_scratch, mut decoded)
     let fit = match hpack.decode_with(
         mut c.decoder,
         input,
@@ -2296,7 +2335,7 @@ pub fn open(
     mut out: Bytes,
 ) -> Result[u32, SendRefusal] {
     check_pool(c, p)
-    assert(list.capacity(s.send_block) >= send_block_len(c.l))
+    fund_send(c.l, mut s)
     open_core(mut c, mut p, f, end_stream, mut s.send_block, mut out)
 }
 
@@ -2364,7 +2403,7 @@ pub fn send_headers(
     mut out: Bytes,
 ) -> Result[(), SendRefusal] {
     check_pool(c, p)
-    assert(list.capacity(s.send_block) >= send_block_len(c.l))
+    fund_send(c.l, mut s)
     send_headers_core(mut c, mut p, stream, f, end_stream, mut s.send_block, mut out)
 }
 
@@ -2463,7 +2502,7 @@ pub fn send_terminal_headers(
     mut out: Bytes,
 ) -> Result[(), SendRefusal] {
     check_pool(c, p)
-    assert(list.capacity(s.send_block) >= send_block_len(c.l))
+    fund_send(c.l, mut s)
     send_terminal_headers_core(
         mut c,
         mut p,

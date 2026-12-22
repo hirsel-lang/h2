@@ -34,6 +34,11 @@ pub fn fields(byte_room: u64, n_fields: u64) -> Result[Fields, Capacity] {
     Ok(Fields(buf: take buf, spans: take spans))
 }
 
+pkg fn reserve(mut f: Fields, byte_room: u64, n_fields: u64) {
+    list.reserve(mut f.buf, byte_room)
+    list.reserve(mut f.spans, n_fields)
+}
+
 /// The logical charge of fields(bytes, count).
 pub fn fields_charge(byte_room: u64, n_fields: u64) -> u64 {
     option.unwrap(charge.seq(1, byte_room)) + option.unwrap(charge.seq(bytes[Span], n_fields))

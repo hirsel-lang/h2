@@ -1388,6 +1388,7 @@ fn on_time(mut m: Machine, t: u64) -> Result[(), Error] waits {
     if t >= m.tick_at {
         engine.tick(mut m.c)
         m.tick_at = int.saturating_add(t, TICK_NS)
+        engine.rest(mut m.scratch)
         reap(mut m)
     }
     if t >= m.drain_at {
@@ -1753,11 +1754,15 @@ type Start[S: shareable + send]: send {
 fn prepare_engine(
     role: h2.Role,
     limits: h2.Limits,
-) -> Result[(engine.Connection, engine.StreamPool, engine.Scratch), engine.Refusal] {
+) -> Result[(engine.Connection, engine.StreamPool), engine.Refusal] {
     let pool = engine.connection_pool(limits)?
     let c = engine.new(role, limits, pool)?
-    let scratch = engine.scratch(limits)?
-    Ok((take c, take pool, take scratch))
+    // Refuse a budget that cannot hold the scratch now, not at the first header block.
+    let mut room: Bytes = list.new()
+    if let Error(e) = list.try_reserve(mut room, engine.scratch_reservation(limits)) {
+        return Error(NoRoom(e))
+    }
+    Ok((take c, take pool))
 }
 
 fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
@@ -1779,7 +1784,7 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
     // The engine is built here so that this task, which owns it, funds its reservation.
     let handler_slots = limits.max_concurrent_streams
     let setup = prepare_engine(role, limits)
-    let (take engine_state, take pool, take scratch) = match take setup {
+    let (take engine_state, take pool) = match take setup {
         Ok(take prepared) => take prepared,
         Error(refusal) => {
             let e = match refusal {
@@ -1829,7 +1834,7 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
         o: take o,
         c: take engine_state,
         pool: take pool,
-        scratch: take scratch,
+        scratch: engine.resting_scratch(),
         out: list.new(),
         flight: false,
         secured,
