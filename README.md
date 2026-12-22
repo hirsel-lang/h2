@@ -43,6 +43,8 @@ Set positive `ServerLimits` for `units`, `unit_bytes`, `connections_per_unit`,
 connection and queue limits. The supervisor skips full members and closes a socket
 if none has capacity. `Control.cores` can hold an owned split of a Cores grant to
 reserve one core for each unit. `None` lets the scheduler place them without a reservation.
+A program that calls `serve` declares a `Cores` entry parameter even with `None`.
+Use `--grant Cores=0` for unreserved placement or grant at least one core per dedicated unit.
 
 Use capacity-one channels for `Control.ready` and `Control.stop`. The supervisor
 sends one ready value after every unit has built its TLS server and state. A factory
