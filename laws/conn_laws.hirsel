@@ -3338,7 +3338,7 @@ fn handlers_wait_their_turn_for_room_and_a_silent_peer_loses_it(
 }
 
 // One handler has all the room, all others but one wait for it, and that one is answered
-// before any of them. Each in turn then gets the room, and nothing waits for a timer.
+// before any of them. One at a time they then all get the room, and nothing waits for a timer.
 @test
 fn every_advertised_stream_can_wait_for_room_and_a_small_request_does_not(
     tasks: Tasks,
@@ -3356,23 +3356,23 @@ fn every_advertised_stream_can_wait_for_room_and_a_small_request_does_not(
     }
     give_order(mut a, last, true, b".")?
     expect_answer(mut a, last, b'.', "a small request beside those that wait")?
-    id = 1
-    while id < last {
-        give_order(mut a, id, false, b".")?
-        let mut left: u64 = if id + 2 < last {
-            2
+    // Handlers run beside each other, so any of them may have asked first.
+    let mut holder: u32 = 1
+    for _ in 0u32 .. last / 2 - 1 {
+        give_order(mut a, holder, false, b".")?
+        let one = next_answer(mut a)?
+        let other = next_answer(mut a)?
+        let (stream, answer) = if one == (holder, b'.') {
+            other
         } else {
-            1
+            one
         }
-        while left > 0 {
-            let (stream, answer) = next_answer(mut a)?
-            if (stream, answer) != (id, b'.') && (stream, answer) != (id + 2, b'y') {
-                return Error("answer \(answer) on stream \(stream) at the turn of \(id)")
-            }
-            left -= 1
+        if one != (holder, b'.') && other != (holder, b'.') || answer != b'y' {
+            return Error("answer \(answer) on stream \(stream) at the turn of \(holder)")
         }
-        id += 2
+        holder = stream
     }
+    expect_order(mut a, holder, false, b".", b'.', "the last in line")?
     if host.mono_ns(world.clock) != begun {
         return Error("a handler waited for a timer, not for its turn")
     }
