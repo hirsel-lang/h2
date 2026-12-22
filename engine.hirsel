@@ -300,9 +300,6 @@ pub const GRACEFUL_SHUTDOWN_PING: Inline[u8, 8] = [0x68, 0x32, 0x67, 0x6f, 0x61,
 
 const PRIORITY_UPDATE_PAYLOAD_MAX: u64 = 256
 
-/// The most either HPACK table of a quiet connection may hold (set_quiet).
-pub const QUIET_TABLE_MAX: u64 = 128
-
 pub opaque type Connection: send {
     role: h2.Role,
     l: h2.Limits,
@@ -410,13 +407,13 @@ pub fn scratch_reservation(l: h2.Limits) -> u64 {
 /// Maximum additional connection-owned charge during header decoding, table resizing,
 /// pending priorities and GOAWAY. The group funds stream slots separately.
 pub fn active_reservation(l: h2.Limits) -> u64 {
-    // A resize holds both tables, and one of the two is the quiet or the advertised size.
+    // A resize holds both tables. A quiet table is empty, so the other is below the default.
     let below_default = if l.tuning.header_table_size < 4096 {
         l.tuning.header_table_size
     } else {
         0
     }
-    let shrink_overlap = hpack.table_charge(std.order.max(below_default, QUIET_TABLE_MAX))
+    let shrink_overlap = hpack.table_charge(below_default)
     hpack.table_charge(decoder_storage(l))
         + hpack.table_charge(l.tuning.encoder_table_max)
         + shrink_overlap
@@ -598,7 +595,7 @@ pub fn start(mut c: Connection, mut out: Bytes) {
     }
 }
 
-/// Bounds both HPACK tables to QUIET_TABLE_MAX bytes while the caller has no header work,
+/// Empties and frees both HPACK tables while the caller has no header work,
 /// and returns them to the limits' sizes when it has. Our encoder follows at once. The
 /// peer's encoder follows a SETTINGS frame, and the decoder keeps its table until the peer
 /// acknowledges it. A change asked for while an earlier SETTINGS is unacknowledged is sent
@@ -623,7 +620,7 @@ pub fn settings_unacked(c: Connection) -> bool {
 
 fn table_bound(c: Connection, full: u64) -> u64 {
     if c.quiet {
-        std.order.min(full, QUIET_TABLE_MAX)
+        0
     } else {
         full
     }

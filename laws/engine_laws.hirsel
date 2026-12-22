@@ -1685,8 +1685,8 @@ pub fn engine_settings_ack_reclaims_hpack_history() -> Result[(), String] {
     Ok(())
 }
 
-// A quiet connection keeps only the newest entries that fit 128 bytes, each side drops the
-// same ones, and header work returns both tables to 4096 (RFC 7541 §4.2, RFC 9113 §6.5.2).
+// A quiet connection holds no table on either side, and header work returns both tables to
+// 4096 (RFC 7541 §4.2, RFC 9113 §6.5.2).
 @test
 pub fn engine_quiet_tables_follow_the_acknowledgement() -> Result[(), String] {
     let mut p = peer(Server, h2.limits())
@@ -1709,8 +1709,8 @@ pub fn engine_quiet_tables_follow_the_acknowledgement() -> Result[(), String] {
     }
     let mut out: Bytes = list.new()
     engine.set_quiet(mut p.c, true, mut out)
-    if out != b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x80" {
-        return Error(string.from("quiet did not advertise a 128-byte table"))
+    if out != b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00" {
+        return Error(string.from("quiet did not advertise an empty table"))
     }
     // Before the ACK the peer may still use every entry: a.test is the oldest of three.
     push_frame(mut p, frame.HEADERS, ends, 7, b"\x82\x86\x84\xc0")
@@ -1725,20 +1725,20 @@ pub fn engine_quiet_tables_follow_the_acknowledgement() -> Result[(), String] {
         return Error(string.from("a second SETTINGS went out before the first ACK"))
     }
     push_frame(mut p, frame.SETTINGS, frame.ACK, 0, b"")
-    // 128 B + 4 × 12 B on each side.
-    if engine.settings_unacked(p.c) || engine.retained_bytes(p.c) != idle + 2 * 176 {
-        return Error(string.from("quiet tables hold more than 128 bytes each"))
+    if engine.settings_unacked(p.c) || engine.retained_bytes(p.c) != idle {
+        return Error(string.from("quiet tables still hold memory"))
     }
-    push_frame(mut p, frame.HEADERS, ends, 9, b"\x82\x86\x84\xbf")
+    push_frame(mut p, frame.HEADERS, ends, 9, b"\x20\x82\x86\x84\x41\x06b.test")
     if p.err != None || hpack.value(engine.scratch_fields(p.scratch), 3) != b"b.test" {
-        return Error(string.from("the ACK lost an entry that fits"))
+        return Error(string.from("a request to an empty table was refused"))
     }
     // The peer's decoder follows our size updates through the dip and the rise.
     answer(mut p, 3, sent, mut reader)?
     engine.set_quiet(mut p.c, false, mut out)
     answer(mut p, 5, sent, mut reader)?
     push_frame(mut p, frame.SETTINGS, frame.ACK, 0, b"")
-    push_frame(mut p, frame.HEADERS, ends, 11, b"\x3f\xe1\x1f\x82\x86\x84\xbe")
+    push_frame(mut p, frame.HEADERS, ends, 11, b"\x3f\xe1\x1f\x82\x86\x84\x41\x06c.test")
+    push_frame(mut p, frame.HEADERS, ends, 13, b"\x82\x86\x84\xbe")
     if p.err != None || hpack.value(engine.scratch_fields(p.scratch), 3) != b"c.test" {
         return Error(string.from("the peer could not return to a 4096-byte table"))
     }
