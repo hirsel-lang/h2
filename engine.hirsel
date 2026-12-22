@@ -146,6 +146,8 @@ type Stream: key {
     recv_window: i64,
     recv_unacked: u64,
     delivered: u64,
+    // DATA bytes sent that the peer's WINDOW_UPDATEs have not returned.
+    unreturned: u64,
     // Overhead charged for small DATA the application has not read yet.
     small_owed: u32,
     // The overhead of the uncharged small DATA frame, while nothing was sent after it.
@@ -369,6 +371,8 @@ pub opaque type Connection: send {
     /// What peers may still send on streams we reset before they see the RST_STREAM.
     late_bytes: u64,
     late_frames: u64,
+    /// DATA bytes sent on streams now closed that the peer may still return.
+    late_returns: u64,
     pending: u64,
     dead: Option[ConnError]
 }
@@ -620,6 +624,7 @@ fn build(role: h2.Role, l: h2.Limits, pool: Unique) -> Result[Connection, Capaci
         empty_data_frames: 0,
         late_bytes: 0,
         late_frames: 0,
+        late_returns: 0,
         pending: 0,
         dead: None,
     ))
@@ -771,6 +776,7 @@ fn drop_slot(mut c: Connection, mut p: StreamPool, i: u64) {
         p.streams.rows[i].value.small_owed = 0
         p.streams.rows[i].value.small_kept = 0
     }
+    c.late_returns = int.saturating_add(c.late_returns, s.unreturned)
     if s.wake && !s.gone {
         c.pending -= 1
     }
@@ -813,6 +819,7 @@ fn insert(
             recv_window: recv,
             recv_unacked: 0,
             delivered: 0,
+            unreturned: 0,
             small_owed: 0,
             small_held: 0,
             small_free: true,
@@ -2213,6 +2220,13 @@ fn on_window_update(
         if idle(c, id) {
             return Error(conn_error(mut c, IdleStream(frame.WINDOW_UPDATE), mut out))
         }
+        // A peer still reading a reply returns its DATA after END_STREAM closed the stream
+        // (RFC 9113 §5.1). Only what exceeds the DATA we sent is a nuisance.
+        let returned: u64 = int.widen(increment)
+        if returned > 0 && returned <= c.late_returns {
+            c.late_returns -= returned
+            return Ok(Some(Ignored))
+        }
         late(mut c, 0, mut out)?
         return Ok(Some(Ignored))
     }
@@ -2224,6 +2238,8 @@ fn on_window_update(
         return Ok(Some(stream_error(mut c, mut p, id, WindowOverflow, mut out)?))
     }
     p.streams.rows[i].value.send_window = before + inc
+    let owed = p.streams.rows[i].value.unreturned
+    p.streams.rows[i].value.unreturned = int.saturating_sub(owed, int.widen(increment))
     if before <= 0 && before + inc > 0 {
         return Ok(Some(Writable(stream: id)))
     }
@@ -2719,6 +2735,7 @@ pub fn send_data(
     c.conn_send -= k
     c.data_since_ping = c.data_since_ping || n_take > 0
     p.streams.rows[i].value.send_window -= k
+    p.streams.rows[i].value.unreturned += n_take
     if n_take > 0 && !s.small_free {
         expect_answer(mut c, mut p, i)
     }

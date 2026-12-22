@@ -923,6 +923,46 @@ pub fn engine_storms_without_tick_are_calm() -> Result[(), String] {
     if !calm(g) {
         return fail(string.from("storm"), string.from("idle PINGs after DATA were free"))
     }
+    // Go's client returns every 4 KiB it reads of a reply, most of it after END_STREAM closed
+    // the stream (RFC 9113 §5.1 allows that). Returning what was sent is free however often it
+    // happens; one byte more is a nuisance each time, and the client's SETTINGS was one.
+    let mut w = server(l, 65535)
+    let reply: Bytes = list.filled(8192, 0u8)
+    let mut id: u32 = 1
+    for _ in 0u64 .. l.tuning.nuisance_max {
+        remote_headers(mut w, id, common("GET"), true)
+        result
+            .unwrap(engine.send_headers(
+            mut w.c,
+            mut w.pool,
+            id,
+            text_fields(b":status: 200\n"),
+            false,
+            mut w.scratch,
+            mut w.out,
+        ))
+        let _ = engine.send_data(mut w.c, mut w.pool, id, reply, 0, 8192, true, 65536, mut w.out)
+        let _ = engine.release_stream(mut w.c, mut w.pool, id)
+        let mut b: Bytes = list.new()
+        frame.write_window_update(0, 8192, mut b)
+        frame.write_window_update(id, 4096, mut b)
+        frame.write_window_update(id, 4096, mut b)
+        push(mut w, b)
+        engine.drained(mut w.c)
+        id += 2
+    }
+    for _ in 0u64 .. l.tuning.nuisance_max {
+        if let Some(_) = w.err {
+            return fail(string.from("storm"), string.from("returning a reply's DATA was charged"))
+        }
+        let mut b: Bytes = list.new()
+        frame.write_window_update(1, 1, mut b)
+        push(mut w, b)
+        engine.drained(mut w.c)
+    }
+    if !calm(w) {
+        return fail(string.from("storm"), string.from("returning unsent DATA was free"))
+    }
     Ok(())
 }
 
