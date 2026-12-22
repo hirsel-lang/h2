@@ -65,6 +65,12 @@ Protocol floods and abuse end in `ENHANCE_YOUR_CALM` under caller-configurable `
 `reaction_max`, `continuation_max`).
 A PING is charged to `nuisance_max` only when no DATA of ours went out since the last one:
 grpc-go's bandwidth estimator answers each round trip's DATA with a PING.
+Small bodies are not a flood. Only a server charges small DATA to `data_frame_budget`; the frame
+that ends a stream and the first since the server last sent on it are free, and the charge
+returns as the application reads. A client relies on flow control for response bodies.
+`empty_data_max` counts per one-second window, not per connection, and a stream's only empty
+frame is free. Frames already on their way when we reset a stream are not charged to
+`nuisance_max`.
 
 Not included, by design: h2c upgrade, server push, the RFC 7540 priority tree, extended CONNECT,
 padding on send, and integration with `std.http`'s router or `std.http_client`.

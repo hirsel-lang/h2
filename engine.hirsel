@@ -146,6 +146,15 @@ type Stream: key {
     recv_window: i64,
     recv_unacked: u64,
     delivered: u64,
+    // Overhead charged for small DATA the application has not read yet.
+    small_owed: u32,
+    // The overhead of the uncharged small DATA frame, while nothing was sent after it.
+    small_held: u32,
+    small_free: bool,
+    // Overhead charged for frames smaller than their header, up to two frames' worth.
+    small_kept: u32,
+    // Empty DATA frames without END_STREAM, counted up to two.
+    empties: u8,
     recv_phase: Phase,
     send_phase: Phase,
     recv_length: Option[u64],
@@ -357,6 +366,9 @@ pub opaque type Connection: send {
     data_budget_max: u64,
     data_budget: u64,
     empty_data_frames: u64,
+    /// What peers may still send on streams we reset before they see the RST_STREAM.
+    late_bytes: u64,
+    late_frames: u64,
     pending: u64,
     dead: Option[ConnError]
 }
@@ -606,6 +618,8 @@ fn build(role: h2.Role, l: h2.Limits, pool: Unique) -> Result[Connection, Capaci
         data_budget_max,
         data_budget: data_budget_max,
         empty_data_frames: 0,
+        late_bytes: 0,
+        late_frames: 0,
         pending: 0,
         dead: None,
     ))
@@ -751,6 +765,12 @@ fn remember(mut c: Connection, id: u32) {
 /// Returns the wire and scheduler slot to the group.
 fn drop_slot(mut c: Connection, mut p: StreamPool, i: u64) {
     let s = p.streams.rows[i].value
+    if s.small_owed > 0 || s.small_kept > 0 {
+        let owed: u64 = int.widen(s.small_owed)
+        restore_data_budget(mut c, owed + int.widen(s.small_kept))
+        p.streams.rows[i].value.small_owed = 0
+        p.streams.rows[i].value.small_kept = 0
+    }
     if s.wake && !s.gone {
         c.pending -= 1
     }
@@ -793,6 +813,11 @@ fn insert(
             recv_window: recv,
             recv_unacked: 0,
             delivered: 0,
+            small_owed: 0,
+            small_held: 0,
+            small_free: true,
+            small_kept: 0,
+            empties: 0,
             recv_phase: HeadNext,
             send_phase: HeadNext,
             recv_length: None,
@@ -1679,41 +1704,125 @@ fn finish_priority_update(
     Ok(Ignored)
 }
 
-/// Charges a DATA frame payload against the DataFrameBudget and empty-DATA cap.
+/// Counts empty DATA frames without END_STREAM. A stream's only one is free; a second makes
+/// both count.
+fn charge_empty_data(
+    mut c: Connection,
+    mut p: StreamPool,
+    i: u64,
+    mut out: Bytes,
+) -> Result[(), ConnError] {
+    let seen = p.streams.rows[i].value.empties
+    if seen < 2 {
+        p.streams.rows[i].value.empties = seen + 1
+    }
+    let n: u64 = if seen == 0 {
+        0
+    } else if seen == 1 {
+        2
+    } else {
+        1
+    }
+    for _ in 0u64 .. n {
+        c.empty_data_frames += 1
+        if c.empty_data_frames > c.l.tuning.empty_data_max {
+            return Error(conn_error(mut c, DataFrameFlood, mut out))
+        }
+        nuisance(mut c, mut out)?
+    }
+    Ok(())
+}
+
+/// Charges a DATA frame on live slot i for its framing overhead (RFC 9113 §10.5).
+///
+/// A response body answers a request of ours, and flow control bounds what of it is unread,
+/// so a client charges only empty frames. A server charges small frames, except one that ends
+/// its stream and the first since the server last sent on the stream; reading them gives the
+/// charge back. A frame smaller than its own header stays charged when read; two of them come
+/// back when the server sends on the stream or the stream closes.
 fn charge_data_frame(
     mut c: Connection,
+    mut p: StreamPool,
+    i: u64,
     data: u64,
     end_stream: bool,
     mut out: Bytes,
 ) -> Result[(), ConnError] {
     if data == 0 {
-        if !end_stream {
-            c.empty_data_frames += 1
-            if c.empty_data_frames > c.l.tuning.empty_data_max {
-                return Error(conn_error(mut c, DataFrameFlood, mut out))
-            }
-            nuisance(mut c, mut out)?
+        if end_stream {
+            return Ok(())
+        }
+        return charge_empty_data(mut c, mut p, i, mut out)
+    }
+    if c.role == Client {
+        if p.streams.rows[i].value.empties > 0 {
+            p.streams.rows[i].value.empties = 0
         }
         return Ok(())
     }
     let threshold = c.l.tuning.data_frame_overhead_threshold
+    if data >= threshold {
+        restore_data_budget(mut c, data - threshold)
+        return Ok(())
+    }
     // A frame that spends the last connection credit was as large as we allowed.
-    if data < threshold && c.conn_recv > 0 {
-        let cost = threshold - data
-        if cost > c.data_budget {
-            return Error(conn_error(mut c, DataFrameFlood, mut out))
-        }
-        c.data_budget -= cost
-    } else if data >= threshold {
-        let gain = data - threshold
-        let next = int.saturating_add(c.data_budget, gain)
-        c.data_budget = if next > c.data_budget_max {
-            c.data_budget_max
+    if end_stream || c.conn_recv == 0 {
+        return Ok(())
+    }
+    let cost = threshold - data
+    if replace(mut p.streams.rows[i].value.small_free, false) {
+        p.streams.rows[i].value.small_held = int.narrow(cost)
+        return Ok(())
+    }
+    let held: u64 = int.widen(replace(mut p.streams.rows[i].value.small_held, 0))
+    if held + cost > c.data_budget {
+        return Error(conn_error(mut c, DataFrameFlood, mut out))
+    }
+    c.data_budget -= held + cost
+    for part in [held, cost] {
+        if part + frame.HEADER_LEN <= threshold {
+            let owed: u64 = int.widen(p.streams.rows[i].value.small_owed)
+            p.streams.rows[i]
+                .value
+                .small_owed = int.narrow(order.min(owed + part, c.data_budget_max))
         } else {
-            next
+            let kept: u64 = int.widen(p.streams.rows[i].value.small_kept)
+            p.streams.rows[i].value.small_kept = int.narrow(order.min(kept + part, 2 * threshold))
         }
     }
     Ok(())
+}
+
+fn restore_data_budget(mut c: Connection, n: u64) {
+    c.data_budget = order.min(int.saturating_add(c.data_budget, n), c.data_budget_max)
+}
+
+/// We sent on slot i, so the peer's next small DATA frame there may be its answer.
+fn expect_answer(mut c: Connection, mut p: StreamPool, i: u64) {
+    let kept: u64 = int.widen(replace(mut p.streams.rows[i].value.small_kept, 0))
+    restore_data_budget(mut c, kept)
+    p.streams.rows[i].value.small_free = true
+    p.streams.rows[i].value.small_held = 0
+}
+
+/// A frame of length flow-controlled bytes for a closed stream. What was in flight when we
+/// reset a stream is free; the rest is a nuisance. A server counts small DATA as if it were
+/// threshold bytes.
+fn late(mut c: Connection, length: u64, mut out: Bytes) -> Result[(), ConnError] {
+    let size = if c.role == Client {
+        length
+    } else {
+        order.max(length, c.l.tuning.data_frame_overhead_threshold)
+    }
+    if length > 0 && size <= c.late_bytes {
+        c.late_bytes -= size
+        return Ok(())
+    }
+    if length == 0 && c.late_frames > 0 {
+        c.late_frames -= 1
+        return Ok(())
+    }
+    nuisance(mut c, mut out)
 }
 
 /// A DATA frame of data payload bytes and padding (pad length byte included) has a valid
@@ -1752,7 +1861,7 @@ fn data_header(
         if remembered(c, id) {
             return Ok(Some(stream_error(mut c, mut p, id, Closed, mut out)?))
         }
-        nuisance(mut c, mut out)?
+        late(mut c, length, mut out)?
         return Ok(Some(Ignored))
     }
     let s = p.streams.rows[i].value
@@ -1787,7 +1896,7 @@ fn data_header(
         credit_conn(mut c, padding, mut out)?
         credit_stream(mut c, mut p, i, padding, true, mut out)?
     }
-    charge_data_frame(mut c, data, end_stream, mut out)?
+    charge_data_frame(mut c, mut p, i, data, end_stream, mut out)?
     if data == 0 {
         skip(mut c, pad_after)
         let at_end: Event = Data(stream: id, lo: 0, hi: 0, end_stream)
@@ -1994,7 +2103,7 @@ fn block_without_record(
         if remembered(c, id) {
             return Error(conn_error(mut c, ClosedStream, mut out))
         }
-        nuisance(mut c, mut out)?
+        late(mut c, 0, mut out)?
         return Ok(Ignored)
     }
     if c.role == Client {
@@ -2005,7 +2114,7 @@ fn block_without_record(
             return Error(conn_error(mut c, ClosedStream, mut out))
         }
         if reset_remembered(c, id) {
-            nuisance(mut c, mut out)?
+            late(mut c, 0, mut out)?
             return Ok(Ignored)
         }
         return Error(conn_error(mut c, StreamIdRegressed, mut out))
@@ -2104,7 +2213,7 @@ fn on_window_update(
         if idle(c, id) {
             return Error(conn_error(mut c, IdleStream(frame.WINDOW_UPDATE), mut out))
         }
-        nuisance(mut c, mut out)?
+        late(mut c, 0, mut out)?
         return Ok(Some(Ignored))
     }
     if inc == 0 {
@@ -2610,6 +2719,9 @@ pub fn send_data(
     c.conn_send -= k
     c.data_since_ping = c.data_since_ping || n_take > 0
     p.streams.rows[i].value.send_window -= k
+    if n_take > 0 && !s.small_free {
+        expect_answer(mut c, mut p, i)
+    }
     if ends {
         local_ended(mut c, mut p, i)
     }
@@ -2625,7 +2737,18 @@ pub fn consumed(mut c: Connection, mut p: StreamPool, stream: u32, n: u64) {
     }
     assert(n <= c.conn_delivered)
     if let Some(i) = find(c, p, stream) {
-        assert(n <= p.streams.rows[i].value.delivered)
+        let unread = p.streams.rows[i].value.delivered
+        assert(n <= unread)
+        let owed: u64 = int.widen(p.streams.rows[i].value.small_owed)
+        if owed > 0 && n > 0 {
+            let back = if n == unread {
+                owed
+            } else {
+                owed * n / unread
+            }
+            p.streams.rows[i].value.small_owed = int.narrow(owed - back)
+            restore_data_budget(mut c, back)
+        }
         p.streams.rows[i].value.delivered -= n
         p.streams.rows[i].value.recv_unacked += n
     }
@@ -2686,6 +2809,14 @@ pub fn reset(
         return Error(NotOpen(state(c, p, stream)))
     }
     frame.write_rst_stream(stream, h2.code_wire(code), mut out)
+    // Already on its way may be DATA up to the stream's window, a head, trailers and one
+    // WINDOW_UPDATE.
+    let window = p.streams.rows[i].value.recv_window
+    if window > 0 {
+        let more = int.saturating_add(c.late_bytes, int.narrow(window))
+        c.late_bytes = order.min(more, c.l.tuning.connection_window)
+    }
+    c.late_frames = int.saturating_add(c.late_frames, 3)
     p.streams.rows[i].value.state = Closed
     drop_slot(mut c, mut p, i)
     remember_reset(mut c, stream)
@@ -2895,11 +3026,15 @@ pub fn drained(mut c: Connection) {
     c.reactions = 0
 }
 
-/// A nuisance and data-frame-budget window boundary. Monotonic counters (malformed streams
-/// and empty DATA frames) are not reset.
+/// A nuisance, data-frame-budget and empty-DATA window boundary. The malformed stream count is
+/// not reset.
 pub fn tick(mut c: Connection) {
     c.nuisance = 0
     c.data_budget = c.data_budget_max
+    c.empty_data_frames = 0
+    // Late frames arrive within a round trip, so an unused allowance fades.
+    c.late_bytes /= 2
+    c.late_frames /= 2
 }
 
 pub fn state(c: Connection, p: StreamPool, stream: u32) -> StreamState {

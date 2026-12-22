@@ -1455,6 +1455,147 @@ pub fn engine_a4_work_coupled_credit_caps_live_work() -> Result[(), String] {
     }
 }
 
+/// Lets go of what 100 calls left behind; steady traffic also passes a tick.
+fn next_calls(mut p: Peer, steady: bool) {
+    list.clear(mut p.events)
+    list.clear(mut p.out)
+    engine.drained(mut p.c)
+    if steady {
+        engine.tick(mut p.c)
+    }
+}
+
+/// 30,000 small calls on one connection, 100 at a time, none read before all 100 are in.
+/// Shapes: DATA that ends the message; DATA then an empty END_STREAM frame; a 5-byte prefix
+/// frame, the message, then trailers; an empty frame, DATA, then trailers (RFC 9113 §8.1
+/// allows each). The client also cancels every fifth call and gets its response late.
+fn small_calls(role: h2.Role, steady: bool) -> Result[(), String] {
+    let l = h2.limits()
+    let mut p = if role == Client {
+        client(l)
+    } else {
+        server(l, 65535)
+    }
+    let mut id: u32 = 1
+    for _ in 0u64 .. 300 {
+        let first = id
+        for k in 0u64 .. 100 {
+            let head = if role == Client {
+                let opened = result
+                    .unwrap(engine.open(
+                    mut p.c,
+                    mut p.pool,
+                    request(),
+                    true,
+                    mut p.scratch,
+                    mut p.out,
+                ))
+                assert(opened == id)
+                if k % 5 == 4 {
+                    result.unwrap(engine.reset(mut p.c, mut p.pool, id, Cancel, mut p.out))
+                }
+                string.from(":status: 200\n")
+            } else {
+                common("POST")
+            }
+            remote_headers(mut p, id, head, false)
+            match k % 4 {
+                0 => remote_data(mut p, id, xs(2), true),
+                1 => {
+                    remote_data(mut p, id, xs(2), false)
+                    remote_data(mut p, id, list.new(), true)
+                },
+                2 => {
+                    remote_data(mut p, id, xs(5), false)
+                    remote_data(mut p, id, xs(2), false)
+                    remote_headers(mut p, id, string.from("x-trailer: t\n"), true)
+                },
+                _ => {
+                    remote_data(mut p, id, list.new(), false)
+                    remote_data(mut p, id, xs(20), false)
+                    remote_headers(mut p, id, string.from("x-trailer: t\n"), true)
+                },
+            }
+            id += 2
+        }
+        if p.err != None {
+            return fail(string.from("small calls"), string.from("honest calls ended a connection"))
+        }
+        for ev in clone(p.events) {
+            if let Data(stream, lo, hi, ..) = ev {
+                engine.consumed(mut p.c, mut p.pool, stream, hi - lo)
+            }
+        }
+        if role == Server {
+            let mut done = first
+            while done < id {
+                result
+                    .unwrap(engine.send_headers(
+                    mut p.c,
+                    mut p.pool,
+                    done,
+                    text_fields(b":status: 200\n"),
+                    true,
+                    mut p.scratch,
+                    mut p.out,
+                ))
+                let _ = engine.release_stream(mut p.c, mut p.pool, done)
+                done += 2
+            }
+        }
+        let _ = engine.write_credit(mut p.c, mut p.pool, 1 << 20, mut p.out)
+        next_calls(mut p, steady)
+    }
+    Ok(())
+}
+
+/// 30,000 small messages on one stream: a response read 100 frames at a time, or one-byte
+/// messages that each answer one of ours.
+fn small_messages(role: h2.Role) -> Result[(), String] {
+    let mut p = if role == Client {
+        client(h2.limits())
+    } else {
+        server(h2.limits(), 65535)
+    }
+    if role == Client {
+        let _ = result
+            .unwrap(engine.open(mut p.c, mut p.pool, request(), true, mut p.scratch, mut p.out))
+        remote_headers(mut p, 1, string.from(":status: 200\n"), false)
+    } else {
+        remote_headers(mut p, 1, common("POST"), false)
+        result
+            .unwrap(engine.send_headers(
+            mut p.c,
+            mut p.pool,
+            1,
+            text_fields(b":status: 200\n"),
+            false,
+            mut p.scratch,
+            mut p.out,
+        ))
+    }
+    for k in 1u64 .. 30001 {
+        if role == Server {
+            window_update_raw(mut p, 0, 1)
+            window_update_raw(mut p, 1, 1)
+            let sent = engine.send_data(mut p.c, mut p.pool, 1, b"x", 0, 1, false, 64, mut p.out)
+            assert(sent == Ok(1))
+        }
+        remote_data(mut p, 1, b"a", false)
+        if p.err != None {
+            return fail(string.from("messages"), string.from("small messages ended a connection"))
+        }
+        if role == Server {
+            engine.consumed(mut p.c, mut p.pool, 1, 1)
+        } else if k % 100 == 0 {
+            engine.consumed(mut p.c, mut p.pool, 1, 100)
+        }
+        let _ = engine.write_credit(mut p.c, mut p.pool, 1 << 20, mut p.out)
+        next_calls(mut p, false)
+    }
+    Ok(())
+}
+
 /// Anti-DoS limits: pending_reset_max (20), local_error_reset_max (256), monotonic
 /// MAX_MALFORMED_STREAMS_PER_CONN (32), and DataFrameBudget (25.6 KiB floor + empty cap).
 @test
@@ -1568,7 +1709,41 @@ pub fn engine_anti_dos_reset_malformed_and_data_frame_budgets() -> Result[(), St
     if !calm(d2) {
         return fail(string.from("empty_data_max"), string.from("101st empty DATA not calm"))
     }
-    Ok(())
+    // A response may not flood a client with empty frames either.
+    let mut e = client(h2.limits())
+    let _ = result
+        .unwrap(engine.open(mut e.c, mut e.pool, request(), true, mut e.scratch, mut e.out))
+    remote_headers(mut e, 1, string.from(":status: 200\n"), false)
+    for _ in 1u64 .. 102 {
+        if e.err != None {
+            return fail(string.from("empty_data_max"), string.from("client failed early"))
+        }
+        remote_data(mut e, 1, list.new(), false)
+    }
+    if !calm(e) {
+        return fail(string.from("empty_data_max"), string.from("client took 101 empty frames"))
+    }
+    // After the server resets a stream, 65,535 bytes of window excuse 255 late small frames of
+    // 256; nuisance_max (400, the client's SETTINGS was one) allows 399 more.
+    let mut z = server(h2.limits(), 65535)
+    remote_headers(mut z, 1, common("POST"), false)
+    result.unwrap(engine.reset(mut z.c, mut z.pool, 1, Cancel, mut z.out))
+    for _ in 0u64 .. 255 + 399 + 1 {
+        if z.err != None {
+            return fail(string.from("late DATA"), string.from("failed early"))
+        }
+        remote_data(mut z, 1, b"a", false)
+    }
+    if !calm(z) {
+        return fail(string.from("late DATA"), string.from("a flood after a reset is not calm"))
+    }
+    // 5. Honest small traffic is none of these, as a burst or spread over ticks.
+    for steady in [false, true] {
+        small_calls(Client, steady)?
+        small_calls(Server, steady)?
+    }
+    small_messages(Client)?
+    small_messages(Server)
 }
 
 // ---------------------------------------------------------------------------------------

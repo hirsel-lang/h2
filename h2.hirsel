@@ -105,7 +105,7 @@ pub const DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD: u64 = 256
 /// Floor for Auto DataFrameBudget (25.6 KiB).
 pub const DEFAULT_DATA_FRAME_BUDGET_FLOOR: u64 = 25600
 
-/// Default cap on empty non-END_STREAM DATA frames per connection.
+/// Default cap on empty non-END_STREAM DATA frames per tick window.
 pub const DEFAULT_EMPTY_DATA_MAX: u64 = 100
 
 /// Overhead budget for tiny DATA frames: Auto scales as max(25,600, connection_window / 2);
@@ -163,9 +163,9 @@ pub type Tuning: key {
     max_malformed_streams: u64,
     /// Tiny DATA frame overhead budget (Auto = max(25600, connection_window / 2)).
     data_frame_budget: DataFrameBudget,
-    /// DATA payload length below which frames charge data_frame_budget.
+    /// DATA payload length below which a server charges frames to data_frame_budget.
     data_frame_overhead_threshold: u64,
-    /// Empty non-END_STREAM DATA frames allowed per connection.
+    /// Empty non-END_STREAM DATA frames allowed per tick window; a stream's only one is free.
     empty_data_max: u64
 }
 
