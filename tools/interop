@@ -48,21 +48,51 @@ start() {
         exit 1
     }
 }
-check_load() { # h2load must finish every request with a 2xx.
-    local out
-    out=$("${ng}h2load" -n 2000 -c 10 -m 10 "$1" 2>&1) || true
-    grep -q '^requests: 2000 total, 2000 started, 2000 done, 2000 succeeded' <<< "$out" || {
-        printf '%s\n' "$out" >&2
+# check_load <label> <url> <requests> <h2load arguments...>: every request must finish with a
+# 2xx and the 18 bytes "twin response body". This counts answers and measures no speed.
+check_load() {
+    local label=$1 url=$2 total=$3 out
+    shift 3
+    out=$("${ng}h2load" -n "$total" "$@" "$url" 2>&1) || true
+    if ! grep -q "^requests: $total total, $total started, $total done, $total succeeded, 0 failed" <<< "$out" ||
+        ! grep -q "($((total * 18))) data$" <<< "$out"; then
+        printf 'h2load %s\n%s\n' "$label" "$out" >&2
         exit 1
-    }
+    fi
+    printf 'h2load %s: %s of %s succeeded, %s body bytes\n' "$label" "$total" "$total" "$((total * 18))"
 }
+load_suite() { # load_suite <label> <url>
+    check_load "$1, 10 connections of 10 streams" "$2" 2000 -c 10 -m 10
+    check_load "$1, 1 connection of 32 streams" "$2" 2000 -c 1 -m 32
+    check_load "$1, 100000-byte uploads" "$2" 400 -c 10 -m 4 -d "$run/upload"
+}
+# check_spec <label> <h2spec arguments...>: prints each case with its result.
 check_spec() {
-    local out
-    out=$("$h2spec" -S -o 5 "$@" 2>&1) || true
-    grep -q '^147 tests, 147 passed, 0 skipped, 0 failed$' <<< "$out" || {
+    local label=$1 out
+    shift
+    out=$("$h2spec" -S -o 5 -j "$run/h2spec.xml" "$@" 2>&1) || true
+    python3 -I - "$label" "$run/h2spec.xml" <<'PYSPEC' || {
+import sys
+import xml.etree.ElementTree as tree
+
+label, report = sys.argv[1:]
+total = bad = 0
+for suite in tree.parse(report).getroot().iter("testsuite"):
+    for number, case in enumerate(suite.findall("testcase"), 1):
+        result = "passed"
+        for kind in ("failure", "error", "skipped"):
+            if case.find(kind) is not None:
+                result = kind
+        total += 1
+        bad += result != "passed"
+        print(f"h2spec {label} {result} {case.get('package')}/{number} {case.get('classname')}")
+print(f"h2spec {label}: {total - bad} of {total} cases passed")
+sys.exit(total != 147 or bad != 0)
+PYSPEC
         printf '%s\n' "$out" >&2
         exit 1
     }
+    rm "$run/h2spec.xml"
 }
 
 start clear "$scratch/h2-serve" serve clear
@@ -115,11 +145,11 @@ for offer in (["http/1.1"], []):
         # A handshake with no selection must close before the first h2 frame.
         assert sock.recv(1) == b"", offer
 PYTLS
-check_spec -p "$clear"
-check_spec -p "$tls" -t -k
-check_load "http://127.0.0.1:$clear/"
-check_load "https://127.0.0.1:$tls/"
-echo "serve: h2spec -S 147/147 and h2load 2000/2000, cleartext and TLS"
+head -c 100000 /dev/zero > "$run/upload"
+check_spec cleartext -p "$clear"
+check_spec TLS -p "$tls" -t -k
+load_suite cleartext "http://127.0.0.1:$clear/"
+load_suite TLS "https://127.0.0.1:$tls/"
 
 # The client against nghttpd, with a CA-issued leaf for localhost.
 cd "$run"

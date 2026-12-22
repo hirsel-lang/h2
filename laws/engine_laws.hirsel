@@ -2243,3 +2243,160 @@ fn unread_streams_row(window: u64, held_streams: u64) -> Result[(), String] {
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------
+// Request smuggling: a request an HTTP/1.1 hop would read as different framing or a
+// different request line.
+type Forged {
+    label: String,
+    method: Bytes,
+    scheme: Bytes,
+    path: Bytes,
+    authority: Bytes,
+    extra: List[(Bytes, Bytes)],
+    valid: bool
+}
+
+fn forged(
+    label: String,
+    method: Bytes,
+    scheme: Bytes,
+    path: Bytes,
+    authority: Bytes,
+    valid: bool,
+) -> Forged {
+    Forged(
+        label: string.from(label),
+        method: clone(method),
+        scheme: clone(scheme),
+        path: clone(path),
+        authority: clone(authority),
+        extra: list.new(),
+        valid,
+    )
+}
+
+fn forged_with(label: String, extra: List[(Bytes, Bytes)], valid: bool) -> Forged {
+    let mut c = forged(label, b"POST", b"https", b"/", b"example.test", valid)
+    c.extra = clone(extra)
+    take c
+}
+
+fn forged_requests() -> List[Forged] {
+    [
+        forged("plain", b"GET", b"https", b"/a?b=c", b"example.test:443", true),
+        forged("extension method", b"M-SEARCH", b"http", b"/", b"[::1]:80", true),
+        forged("server-wide OPTIONS", b"OPTIONS", b"https", b"*", b"example.test", true),
+        forged("other scheme", b"GET", b"coap+tcp", b"x", b"example.test", true),
+        forged("space in another scheme's authority", b"GET", b"coap+tcp", b"x", b"a b", false),
+        forged(
+            "request line in method",
+            b"GET /admin HTTP/1.1",
+            b"https",
+            b"/",
+            b"example.test",
+            false,
+        ),
+        forged("empty method", b"", b"https", b"/", b"example.test", false),
+        forged("tab in method", b"GET\t/", b"https", b"/", b"example.test", false),
+        forged("version in path", b"GET", b"https", b"/ HTTP/1.1", b"example.test", false),
+        forged("tab in path", b"GET", b"https", b"/a\tb", b"example.test", false),
+        forged("DEL in path", b"GET", b"https", b"/\x7f", b"example.test", false),
+        forged("relative path", b"GET", b"https", b"admin", b"example.test", false),
+        forged(
+            "absolute path form",
+            b"GET",
+            b"https",
+            b"http://other.test/",
+            b"example.test",
+            false,
+        ),
+        forged("asterisk without OPTIONS", b"GET", b"https", b"*", b"example.test", false),
+        forged("target in scheme", b"GET", b"http://other.test/?", b"/", b"example.test", false),
+        forged("empty scheme", b"GET", b"", b"/", b"example.test", false),
+        forged("userinfo in authority", b"GET", b"https", b"/", b"user@example.test", false),
+        forged("path in authority", b"GET", b"https", b"/", b"example.test/admin", false),
+        forged("space in authority", b"GET", b"HTTPS", b"/", b"example.test x", false),
+        forged_with("equal host", [(b"host", b"EXAMPLE.test")], true),
+        forged_with("other host", [(b"host", b"other.test")], false),
+        forged_with("two hosts", [(b"host", b"example.test"), (b"host", b"example.test")], false),
+        forged_with("transfer-encoding", [(b"transfer-encoding", b"chunked")], false),
+        forged_with(
+            "conflicting lengths",
+            [(b"content-length", b"4"), (b"content-length", b"5")],
+            false,
+        ),
+        forged_with("listed lengths", [(b"content-length", b"4, 5")], false),
+        forged_with("signed length", [(b"content-length", b"+4")], false),
+        forged_with("hexadecimal length", [(b"content-length", b"0x4")], false),
+        forged_with("length past u64", [(b"content-length", b"18446744073709551620")], false),
+        forged_with("bare line feed", [(b"x", b"a\ntransfer-encoding: chunked")], false),
+        forged_with("bare carriage return", [(b"x", b"a\rb")], false),
+        forged_with("obsolete fold", [(b"x", b"a\r\n b")], false),
+        forged_with("colon in name", [(b"transfer-encoding: chunked", b"x")], false),
+        forged_with("space before colon", [(b"content-length ", b"4")], false),
+        forged_with("line feed in name", [(b"x\ny", b"z")], false),
+    ]
+}
+
+/// bug: a pseudo-field or field that an HTTP/1.1 hop would read as another request line,
+/// host or body length reaches the handler, whole or cut at some byte.
+/// oracle: RFC 9113 §8.2.1, §8.2.2, §8.3.1 ("exactly one valid value" for :method, :scheme
+/// and :path; Host against :authority) and §8.1.1, with method = token and scheme from
+/// RFC 9110 §9.1 and RFC 3986 §3.1.
+@test
+pub fn engine_refuses_requests_an_http1_hop_would_read_differently() -> Result[(), String] {
+    for c in forged_requests() {
+        let mut f = result.unwrap(hpack.fields(1024, 16))
+        hpack.push(mut f, b":method", c.method, false)
+        hpack.push(mut f, b":scheme", c.scheme, false)
+        hpack.push(mut f, b":path", c.path, false)
+        hpack.push(mut f, b":authority", c.authority, false)
+        for (name, value) in c.extra {
+            hpack.push(mut f, name, value, false)
+        }
+        let mut enc = hpack.encoder(4096)
+        let mut block: Bytes = list.new()
+        hpack.encode(mut enc, f, mut block)
+        let mut wire: Bytes = list.new()
+        raw(mut wire, frame.HEADERS, frame.END_HEADERS, 1, block)
+        for cut in 0u64 .. list.len(wire) {
+            let mut p = server(h2.limits(), 65535)
+            list.clear(mut p.events)
+            let from = list.len(p.out)
+            push(mut p, list.slice(wire, 0, cut))
+            push(mut p, list.slice(wire, cut, list.len(wire)))
+            if let Some(_) = p.err {
+                return fail(c.label, "ended the connection")
+            }
+            let mut head = false
+            for ev in p.events {
+                if let Head(..) = ev {
+                    head = true
+                }
+            }
+            if head != c.valid {
+                return fail(
+                    c.label,
+                    if head {
+                        "reached the handler"
+                    } else {
+                        "was refused"
+                    },
+                )
+            }
+            let want = if c.valid {
+                None
+            } else {
+                Some(1u32)
+            }
+            if rst_code_in(p.out, from, 1) != want {
+                return fail(
+                    c.label,
+                    "RST_STREAM(PROTOCOL_ERROR) must answer it exactly when malformed",
+                )
+            }
+        }
+    }
+    Ok(())
+}

@@ -219,6 +219,8 @@ directly, give the calling task at least `task_bytes` of its own allowance.
   frames on a stream we reset are ignored, not treated as a connection error.
 - Shadow accounting of both flow-control directions.
 - The closed-stream cancel race.
+- Requests an HTTP/1.1 hop would read as another request line, host or body length, sent
+  whole and cut at every byte.
 - Flood counts, exact funding, send-side validation and GOAWAY.
 - `conn`, over `std.sim` sockets:
   - Every advertised stream can keep its handler allowance live at once. The next
@@ -242,8 +244,10 @@ value whose clock and `Tasks` the handler uses to answer.
 
 - TLS certificate selection for single-label wildcards and ALPN selection or refusal.
 - h2spec at `af83a65f` in strict mode (all 147 cases) against `serve` over TLS and over
-  cleartext.
-- h2load with 2000 requests, 10 connections and 10 streams each, over both transports.
+  cleartext, printed case by case.
+- h2load over both transports, counting requests that succeeded with the whole body: 2000 on
+  10 connections of 10 streams, 2000 on one connection of 32 streams, and 400 uploads of
+  100,000 bytes. It measures no speed.
 - The client against nghttpd, over cleartext and TLS.
 
 It needs Python 3, `h2spec`, `nghttpd`, `h2load` and `openssl` (`H2SPEC` and `NGHTTP2_BIN` override the

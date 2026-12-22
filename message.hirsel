@@ -107,9 +107,88 @@ fn connection_specific(n: Bytes) -> bool {
         || is(n, "upgrade")
 }
 
+fn token(v: Bytes) -> bool {
+    for c in v {
+        if !std.http1.token(c) {
+            return false
+        }
+    }
+    list.len(v) > 0
+}
+
+/// RFC 3986 §3.1.
+fn scheme_syntax(v: Bytes) -> bool {
+    for i in 0u64 .. list.len(v) {
+        let c = v[i]
+        let alpha = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z')
+        let later = (c >= b'0' && c <= b'9') || c == b'+' || c == b'-' || c == b'.'
+        if !alpha && !(i > 0 && later) {
+            return false
+        }
+    }
+    list.len(v) > 0
+}
+
+/// No space, tab, control or DEL: any of them would end an HTTP/1.1 request target.
+fn unbroken(v: Bytes) -> bool {
+    for c in v {
+        if c <= 0x20 || c == 0x7f {
+            return false
+        }
+    }
+    true
+}
+
+/// RFC 9113 §8.3.1: at holds the field indexes of :method, :scheme, :path and :authority.
+fn check_request(
+    f: hpack.Fields,
+    at: Inline[Option[u64], 5],
+    host: Option[u64],
+) -> Result[(), Fault] {
+    let mut http = true
+    if let Some(i) = at[1] {
+        let scheme = hpack.value(f, i)
+        if !scheme_syntax(scheme) {
+            return Error(BadValue)
+        }
+        http = std.http1.equal_ascii(scheme, b"http") || std.http1.equal_ascii(scheme, b"https")
+    }
+    if let Some(i) = at[2] {
+        let path = hpack.value(f, i)
+        if !unbroken(path) {
+            return Error(BadValue)
+        }
+        if http && list.len(path) > 0 && path[0] != b'/' {
+            let Some(m) = at[0] else {
+                return Error(MissingPseudo)
+            }
+            if !is(path, "*") || !is(hpack.value(f, m), "OPTIONS") {
+                return Error(BadValue)
+            }
+        }
+    }
+    if let Some(i) = at[3] {
+        let authority = hpack.value(f, i)
+        if !unbroken(authority) || (http && !std.http.valid_authority(authority)) {
+            return Error(BadValue)
+        }
+        if let Some(h) = host {
+            if !std.http1.equal_ascii(authority, hpack.value(f, h)) {
+                return Error(BadValue)
+            }
+        }
+    } else if let Some(h) = host {
+        if http && !std.http.valid_authority(hpack.value(f, h)) {
+            return Error(BadValue)
+        }
+    }
+    Ok(())
+}
+
 /// Checks f as kind; the status and content-length of a valid head.
 fn check_fields(f: hpack.Fields, kind: Kind) -> Result[Shape, Fault] {
-    let mut seen: Inline[bool, 5] = [false, false, false, false, false]
+    let mut at: Inline[Option[u64], 5] = [None, None, None, None, None]
+    let mut host: Option[u64] = None
     let mut regular = false
     let mut length: Option[u64] = None
     let mut status: u16 = 0
@@ -135,10 +214,13 @@ fn check_fields(f: hpack.Fields, kind: Kind) -> Result[Shape, Fault] {
             if request_side != (kind == RequestHead) {
                 return Error(WrongDirectionPseudo)
             }
-            if seen[p] {
+            if at[p] != None {
                 return Error(DuplicatePseudo)
             }
-            seen[p] = true
+            at[p] = Some(i)
+            if p == 0 && !token(v) {
+                return Error(BadValue)
+            }
             if p == 0 && is(v, "CONNECT") {
                 connect = true
             }
@@ -177,31 +259,38 @@ fn check_fields(f: hpack.Fields, kind: Kind) -> Result[Shape, Fault] {
             }
             length = Some(x)
         }
+        if kind == RequestHead && is(n, "host") {
+            if host != None {
+                return Error(BadValue)
+            }
+            host = Some(i)
+        }
     }
     match kind {
         RequestHead => {
-            if !seen[0] {
+            if at[0] == None {
                 return Error(MissingPseudo)
             }
             if connect {
                 // RFC 9113 §8.5: CONNECT carries :authority and neither :scheme nor :path.
-                if !seen[3] {
+                if at[3] == None {
                     return Error(MissingPseudo)
                 }
-                if seen[1] || seen[2] {
+                if at[1] != None || at[2] != None {
                     return Error(UnknownPseudo)
                 }
             } else {
-                if !seen[1] || !seen[2] {
+                if at[1] == None || at[2] == None {
                     return Error(MissingPseudo)
                 }
                 if path_empty {
                     return Error(EmptyPath)
                 }
             }
+            check_request(f, at, host)?
         },
         ResponseHead => {
-            if !seen[4] {
+            if at[4] == None {
                 return Error(MissingPseudo)
             }
         },
