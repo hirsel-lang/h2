@@ -648,7 +648,8 @@ type Sending {
 type Live {
     id: u32,
     /// DATA frames with bytes that came, less the replies written since: with a message in
-    /// each frame, those still to answer.
+    /// each frame, those still to answer. A full frame does not count, as the rest of its
+    /// message follows.
     owed: u32,
     tx: Sender[Item],
     held: Deque[Item],
@@ -715,6 +716,9 @@ const INIT_READ_BUF: u64 = 4096
 const HELD_OUTPUT: u64 = 4096
 
 const HELD_NS: u64 = 200000
+
+/// The largest DATA payload every peer accepts, so the one a longer message is cut into.
+const FULL_FRAME: u64 = 16384
 
 /// The most replies a stream writes singly after its handler kept a held one waiting. The
 /// first time it is one, as a busy machine can delay any handler, and each time in a row
@@ -934,7 +938,7 @@ fn deliver(mut m: Machine, i: u64, take item: Item) -> bool {
         m.fed_last = id
     }
     let size = body_size(item)
-    if size > 0 {
+    if size > 0 && size < FULL_FRAME {
         m.streams[i].owed += 1
     }
     if deque.len(m.streams[i].held) == 0 {
