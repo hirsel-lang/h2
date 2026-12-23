@@ -108,19 +108,14 @@ fn decimal(v: Bytes) -> Option[u64] {
     }
 }
 
-/// n is the bytes of s; compares in place (a byte literal would allocate).
-fn is(n: Bytes, s: String) -> bool {
-    n == string.as_bytes(s)
-}
-
 /// The pseudo-field index: :method 0, :scheme 1, :path 2, :authority 3, :status 4.
 fn pseudo(n: Bytes) -> Option[u64] {
     match list.len(n) {
-        5 if is(n, ":path") => Some(2),
-        7 if is(n, ":method") => Some(0),
-        7 if is(n, ":scheme") => Some(1),
-        7 if is(n, ":status") => Some(4),
-        10 if is(n, ":authority") => Some(3),
+        5 if n == b":path" => Some(2),
+        7 if n == b":method" => Some(0),
+        7 if n == b":scheme" => Some(1),
+        7 if n == b":status" => Some(4),
+        10 if n == b":authority" => Some(3),
         _ => None,
     }
 }
@@ -130,15 +125,15 @@ type Known: key = Plain | Te | Host | ContentLength | Priority | Hop
 
 fn known(n: Bytes) -> Known {
     match list.len(n) {
-        2 if is(n, "te") => Te,
-        4 if is(n, "host") => Host,
-        7 if is(n, "upgrade") => Hop,
-        8 if n[0] == b'p' && is(n, "priority") => Priority,
-        10 if n[0] == b'c' && is(n, "connection") => Hop,
-        10 if n[0] == b'k' && is(n, "keep-alive") => Hop,
-        14 if n[0] == b'c' && is(n, "content-length") => ContentLength,
-        16 if n[0] == b'p' && is(n, "proxy-connection") => Hop,
-        17 if n[0] == b't' && is(n, "transfer-encoding") => Hop,
+        2 if n == b"te" => Te,
+        4 if n == b"host" => Host,
+        7 if n == b"upgrade" => Hop,
+        8 if n[0] == b'p' && n == b"priority" => Priority,
+        10 if n[0] == b'c' && n == b"connection" => Hop,
+        10 if n[0] == b'k' && n == b"keep-alive" => Hop,
+        14 if n[0] == b'c' && n == b"content-length" => ContentLength,
+        16 if n[0] == b'p' && n == b"proxy-connection" => Hop,
+        17 if n[0] == b't' && n == b"transfer-encoding" => Hop,
         _ => Plain,
     }
 }
@@ -223,7 +218,7 @@ fn check_request(
             let Some(m) = at[0] else {
                 return Error(MissingPseudo)
             }
-            if !is(path, "*") || !is(hpack.value(f, m), "OPTIONS") {
+            if path != b"*" || hpack.value(f, m) != b"OPTIONS" {
                 return Error(BadValue)
             }
         }
@@ -293,10 +288,10 @@ fn check_fields(f: hpack.Fields, kind: Kind) -> Result[Shape, Fault] {
             if p == 0 && !token(v) {
                 return Error(BadValue)
             }
-            if p == 0 && is(v, "CONNECT") {
+            if p == 0 && v == b"CONNECT" {
                 connect = true
             }
-            if p == 0 && is(v, "HEAD") {
+            if p == 0 && v == b"HEAD" {
                 head = true
             }
             if p == 2 && list.len(v) == 0 {
@@ -320,7 +315,7 @@ fn check_fields(f: hpack.Fields, kind: Kind) -> Result[Shape, Fault] {
                 prioritized = true
             },
             Hop => return Error(ConnectionSpecific),
-            Te => if !is(hpack.value(f, i), "trailers") {
+            Te => if hpack.value(f, i) != b"trailers" {
                 return Error(TeNotTrailers)
             },
             ContentLength => {

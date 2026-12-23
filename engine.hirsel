@@ -855,7 +855,7 @@ fn find_work(c: Connection, p: StreamPool, id: u32) -> Option[u64] {
     None
 }
 
-/// Marks a peer-initiated stream in c.work as reset (either peer RST_STREAM or server
+/// Marks a peer-initiated stream in p.work as reset (either peer RST_STREAM or server
 /// StreamError) and enforces pending_reset_max.
 fn note_pending_reset(
     mut c: Connection,
@@ -948,7 +948,7 @@ fn priority_from_fields(shape: Shape, f: hpack.Fields) -> http_wire.priority.Pri
         return prio
     }
     for i in 0u64 .. hpack.count(f) {
-        if is(hpack.name(f, i), "priority") {
+        if hpack.name(f, i) == b"priority" {
             prio = http_wire.priority.parse_onto(hpack.value(f, i), prio)
         }
     }
@@ -1015,7 +1015,7 @@ fn nuisance(mut c: Connection, mut out: Bytes) -> Result[(), ConnError] {
 }
 
 /// RST_STREAM for id, the record (if any) closed and remembered as reset. Handler work
-/// credit in c.work is NOT released here; server-sent error resets also count against
+/// credit in p.work is NOT released here; server-sent error resets also count against
 /// pending_reset_max, local_error_reset_max and max_malformed_streams (MadeYouReset).
 fn stream_error(
     mut c: Connection,
@@ -1995,7 +1995,7 @@ fn block_start(
 }
 
 /// END_HEADERS: decode the block once, whatever the stream's fate, release block storage
-/// immediately, then apply §3.5.
+/// immediately, then apply the stream's state rules.
 fn finish_block(
     mut c: Connection,
     mut p: StreamPool,
@@ -2679,7 +2679,7 @@ pub fn send_data(
     let want = hi - lo
     let room = send_room(c, p, stream)
     let max: u64 = int.widen(c.peer.max_frame_size)
-    // The payload this call can n_take: windows first, then budget with one header per frame.
+    // The payload this call can take: windows first, then budget with one header per frame.
     let mut n_take = if want < room {
         want
     } else {

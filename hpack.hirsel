@@ -38,7 +38,7 @@ pkg fn reserve(mut f: Fields, byte_room: u64, n_fields: u64) {
     list.reserve(mut f.spans, n_fields)
 }
 
-/// The logical charge of fields(bytes, count).
+/// The logical charge of fields(byte_room, n_fields).
 pub fn fields_charge(byte_room: u64, n_fields: u64) -> u64 {
     option.unwrap(charge.seq(1, byte_room)) + option.unwrap(charge.seq(bytes[Span], n_fields))
 }
@@ -892,7 +892,7 @@ fn write_updates(mut e: Encoder, mut out: Bytes) {
 /// Appends f as one header block. Policy, per field in order: sensitive is a literal never
 /// indexed, with an indexed name when one matches; an exact match is indexed; an entry
 /// that fits the table is a literal with incremental indexing; anything else a literal
-/// without indexing. Strings are Huffman-coded exactly when that is strictly shorter.
+/// without indexing. Strings are Huffman-coded unless that is longer.
 pub fn encode(mut e: Encoder, f: Fields, mut out: Bytes) {
     write_updates(mut e, mut out)
     for i in 0u64 .. count(f) {

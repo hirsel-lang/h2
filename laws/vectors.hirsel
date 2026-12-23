@@ -147,9 +147,7 @@ pub fn rfc7541_c6_responses_with_huffman_decode_and_encode() -> Result[(), Strin
     encode_step("C.6.3 encode", mut e, b"", c_6_3())
 }
 
-// RFC 7541 Appendix C.2-C.6, transcribed mechanically from the RFC text (hex dumps,
-// header lists, tables and sizes).
-// Each table entry was checked against its printed size when transcribed.
+// RFC 7541 Appendix C.2-C.6: hex dumps, header lists, tables and sizes.
 fn c_2_1() -> Vector {
     Vector(
         block: b"\x40\x0a\x63\x75\x73\x74\x6f\x6d\x2d\x6b\x65\x79\x0d\x63\x75\x73\x74\x6f\x6d\x2d\x68\x65\x61\x64\x65\x72",

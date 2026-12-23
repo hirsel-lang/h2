@@ -68,11 +68,11 @@ fn socket_on[S: shareable + send](
     )
 }
 
-// The pool below is what h2_server puts in each of its units. It is public because that is
-// another package; it is here because it needs none of h2_server's further rights.
+// The pool below is public only for h2_server, another package. A program calls
+// h2_server.serve.
 
-/// For h2_server; a program calls h2_server.serve. What a pool may hold: the budget of the task that runs it, from which its connections and
-/// all they borrow are paid, and how many connections there may be at once.
+/// What a pool may hold: the budget of the task that runs it, from which its connections
+/// and all they borrow are paid, and how many connections there may be at once.
 pub type PoolLimits: cross {
     bytes: u64,
     connections: u64,
@@ -85,8 +85,7 @@ type Use: key + cross = Room | Window | Ahead
 /// An inbox holds 2^23 - 1 messages: for each connection its socket and its end, and one drain.
 const CONNECTIONS_MAX: u64 = 4194303
 
-/// For h2_server; a program calls h2_server.serve. What a pool is told: pool_socket and
-/// pool_drain make the two kinds its owner sends.
+/// What a pool is told: pool_socket and pool_drain make the two kinds its owner sends.
 pub opaque type PoolWork: cross =
     OpenSocket(Socket)
     | Reap(u64)
@@ -104,8 +103,8 @@ pub fn pool_drain(at_ns: u64) -> PoolWork {
     Drain(at_ns)
 }
 
-/// For h2_server; a program calls h2_server.serve. What a pool tells its owner. Online comes once, with the way to send it work. Dequeued says
-/// a socket left the queue, Released that its connection is over and its place free.
+/// What a pool tells its owner. Online comes once, with the way to send it work. Dequeued
+/// says a socket left the queue, Released that its connection is over and its place free.
 pub type PoolEvent: cross = Online(core.Client[PoolWork]) | Dequeued | Released
 
 fn adjust(l: Lender, take change: PoolWork) -> Result[(), Error] waits {
@@ -240,8 +239,6 @@ fn share_failures(to: Option[core.Client[HandlerFailure]]) -> Option[core.Client
     }
 }
 
-/// For h2_server; a program calls h2_server.serve, which runs one of these in each unit.
-///
 /// Serves connections side by side in the calling task: the sockets it is sent, each in a task
 /// of its own, with one budget they all borrow from. Give it a task or unit of limits.bytes.
 /// Every handler of every connection shares state. note makes the owner's message of an event

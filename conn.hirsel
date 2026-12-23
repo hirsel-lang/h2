@@ -1858,8 +1858,8 @@ fn room(m: Machine) -> u64 {
     }
 }
 
-/// Writes queued heads, DATA and trailers in RFC 9218 priority order (8 urgencies, H2O's
-/// high/low split): non-incremental streams finish lowest-id first; incremental streams
+/// Writes queued heads, DATA and trailers in RFC 9218 priority order (8 urgencies):
+/// non-incremental streams finish lowest-id first; incremental streams
 /// interleave by one frame quantum at a time. Returns true if more waits for room in out.
 fn pump(mut m: Machine) -> bool {
     let available = room(m)
