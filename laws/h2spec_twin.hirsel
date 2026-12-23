@@ -1,4 +1,4 @@
-// The harness of the h2spec twin (A6) and of fragmentation invariance (A7): a scripted
+// The harness of the h2spec twin and of fragmentation invariance: a scripted
 // h2spec client writing frames into a Server engine, a minimal handler that answers every
 // finished request, and checks that read the server's output the way h2spec's verifiers
 // (spec/verifier.go at af83a65f) read the socket.
@@ -52,8 +52,6 @@ pub fn twin() -> Twin {
     )
 }
 
-// ---------------------------------------------------------------------------------------
-// Feeding the server.
 /// Feeds b to the server until it needs more input or fails, answering events.
 pub fn feed(mut t: Twin, b: Bytes) {
     if t.dead {
@@ -76,7 +74,7 @@ pub fn feed(mut t: Twin, b: Bytes) {
     }
 }
 
-/// Sends client bytes: recorded for A7 and fed at once, as h2spec writes to the socket.
+/// Sends client bytes: recorded for fragmentation invariance and fed at once, as h2spec writes to the socket.
 pub fn send(mut t: Twin, b: Bytes) {
     list.append(mut t.sent, b)
     feed(mut t, b)
@@ -239,7 +237,6 @@ fn pump_all(mut t: Twin, stream: u32) {
     }
 }
 
-// ---------------------------------------------------------------------------------------
 // The client: h2spec's Conn writers (spec/connection.go), byte for byte.
 pub fn raw(mut b: Bytes, kind: u8, flags: u8, stream: u32, payload: Bytes) {
     frame.write_header(
@@ -431,7 +428,6 @@ pub fn h2spec_bytes() -> Inline[u8, 8] {
     [0x68, 0x32, 0x73, 0x70, 0x65, 0x63, 0, 0]
 }
 
-// ---------------------------------------------------------------------------------------
 // Checks: h2spec's verifiers over the server's frames from the cursor on.
 pub const NO_ERROR: u32 = 0x1
 
@@ -645,8 +641,6 @@ pub fn rst_code(mut t: Twin, stream: u32, code: u32) -> Result[(), String] {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// Running rows.
 pub type Mode: key = Live | Splits | Collect
 
 /// Rows run, and with Collect each row's client bytes.
@@ -655,7 +649,7 @@ pub type Runs {
     corpus: List[Bytes]
 }
 
-/// Runs one twin row. Live: the row's own checks. Splits (A7): the row's client bytes are
+/// Runs one twin row. Live: the row's own checks. Splits: the row's client bytes are
 /// fed again whole, split at every position (around every frame boundary for inputs over
 /// 2 KiB), and one byte at a time; each run's trace and output must equal the live run's.
 pub fn row(
@@ -760,11 +754,9 @@ fn cut_points(input: Bytes) -> List[u64] {
     take cuts
 }
 
-// -----------------------------------------------------------------------------------------
-// The 147 rows.
-// A6: the h2spec twin. Every one of h2spec's 147 cases at af83a65f (generic 44, http2 95,
+// The h2spec twin. Every one of h2spec's 147 cases at af83a65f (generic 44, http2 95,
 // hpack 8), replayed byte for byte against a Server engine. Each row is the case's Run body
-// from /tmp/ref-h2spec (generic/, http2/, hpack/), and its check is that case's verifier.
+// (h2spec's generic/, http2/ and hpack/), and its check is that case's verifier.
 // Rows are named group/section/number in h2spec's own numbering.
 const IWS: u16 = 0x4
 
@@ -816,8 +808,6 @@ fn get_after(mut t: Twin, rep: Bytes) {
     headers_block(mut t, 1, joined(rep, block), true, true)
 }
 
-// ---------------------------------------------------------------------------------------
-// generic
 fn g1_1(mut t: Twin) -> Result[(), String] {
     send(mut t, string.as_bytes(frame.PREFACE))
     settings(mut t, with_setting(list.new(), IWS, 65535))
@@ -1115,8 +1105,6 @@ fn g5_15(mut t: Twin) -> Result[(), String] {
     headers_on(mut t, 1)
 }
 
-// ---------------------------------------------------------------------------------------
-// http2
 fn h3_5_1(mut t: Twin) -> Result[(), String] {
     send(mut t, string.as_bytes(frame.PREFACE))
     settings(mut t, with_setting(list.new(), IWS, 65535))
@@ -1796,8 +1784,6 @@ fn h8_2_1(mut t: Twin) -> Result[(), String] {
     conn_error(mut t, PROTOCOL)
 }
 
-// ---------------------------------------------------------------------------------------
-// hpack
 fn hpack_bad(mut t: Twin, rep: Bytes) -> Result[(), String] {
     handshake(mut t)
     get_then(mut t, rep)
@@ -1839,7 +1825,6 @@ fn k6_3_1(mut t: Twin) -> Result[(), String] {
     conn_error(mut t, COMPRESSION)
 }
 
-// ---------------------------------------------------------------------------------------
 /// Every row, in h2spec's order; the count must be h2spec's 147.
 pub fn twin_rows(mode: Mode) -> Result[Runs, String] {
     let mut n = Runs(count: 0, corpus: list.new())

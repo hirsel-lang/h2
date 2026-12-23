@@ -1,4 +1,4 @@
-// A5: every frame encoder against bytes written by hand from the RFC 9113 §4.1 and §6
+// Every frame encoder against bytes written by hand from the RFC 9113 §4.1 and §6
 // layouts, and every output walked back by frame.read_header to exactly its end.
 /// A law failure naming the case.
 pub fn fail(label: String, what: String) -> Result[(), String] {

@@ -114,7 +114,6 @@ fn engines() -> Result[(), Exit] {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------
 // What a server built on h2 needs inside a stream handler: its own data, a Clock and
 // Tasks. A handler is a plain function and captures nothing, so all three arrive in the
 // state given to serve_connection.

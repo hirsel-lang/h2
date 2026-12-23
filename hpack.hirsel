@@ -2,8 +2,7 @@
 
 // RFC 7541 HPACK over field_coding's prefixed integers and Huffman coding. Both
 // dynamic tables are bounded rings, allocated lazily and reclaimed when their limits fall.
-// ---------------------------------------------------------------------------------------
-// Fields: one flat field list.
+
 /// A field list: one byte buffer holding name ‖ value per field, and per field the end of
 /// its name, the end of its value and whether it is sensitive (never indexed).
 pub opaque type Fields: send {
@@ -163,8 +162,6 @@ pub fn find(f: Fields, nm: Bytes) -> Option[u64] {
     None
 }
 
-// ---------------------------------------------------------------------------------------
-// The static table.
 pub const STATIC_COUNT: u64 = 61
 
 const STATIC_MAX_NAME_LEN: u64 = 27
@@ -288,7 +285,6 @@ fn append_static_value(i: u64, mut out: Bytes) {
     list.append(mut out, list.slice(string.as_bytes(STATIC_TEXT), c, d))
 }
 
-// ---------------------------------------------------------------------------------------
 // The dynamic table (RFC 7541 §2.3.2, §4): a byte ring holding name ‖ value per entry and
 // an index ring of entries, oldest at head. Bytes held never exceed the table size, which
 // never exceeds the reserved ring, so an insertion that has evicted enough always fits.
@@ -454,8 +450,6 @@ fn value_at(t: Table, e: Entry) -> u64 {
     (a + n) % r
 }
 
-// ---------------------------------------------------------------------------------------
-// Decoding.
 pub type HpackError: key =
     Index
     | Integer
@@ -730,7 +724,6 @@ fn table_fields(t: Table, mut out: Fields) -> (u64, u64) {
     (t.size, t.max)
 }
 
-// ---------------------------------------------------------------------------------------
 /// The logical charge of an encoder's table of storage bytes and its index.
 pkg fn encoder_charge(storage: u64) -> u64 {
     if storage < FIELD_OVERHEAD {
@@ -783,8 +776,6 @@ fn find_name(e: Encoder, h: u64, nm: Bytes) -> Option[u64] {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// Encoding.
 /// An HPACK encoder. effective is min(peer maximum, table storage); signaled is the
 /// maximum the peer's decoder last learned from us, and low the smallest effective value
 /// since then.

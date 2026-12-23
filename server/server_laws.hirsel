@@ -1,7 +1,7 @@
 // Scripted peers against whole server groups, over loopback TCP with a clock the law moves. Each
 // writes and reads raw RFC 9113 frames built here by hand, so the expected bytes and codes come
 // from the RFC, not from h2.
-// ---------------------------------------------------------------------------------------
+
 // Raw frames (RFC 9113 §4.1).
 fn client_preface() -> Bytes {
     b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
@@ -178,7 +178,6 @@ fn clock_blocked(clock: Clock, take s: h2.conn.Stream) waits {
     }
 }
 
-// ---------------------------------------------------------------------------------------
 // widen: room beyond handler_bytes comes from the server's budget, within 8 MiB for one
 // connection and half of the budget for all of them, and is back when the handler ends.
 const MIB: u64 = 1048576
@@ -1084,7 +1083,6 @@ fn idle_streams_keep_borrowed_room_until_another_connection_needs_it(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------
 // Bodies nobody has read yet. RFC 9113 §6.9: a peer may send what both windows let it, on
 // every stream the server allows, whatever the handlers do meanwhile.
 /// Reads nothing for a second, then holds the whole request at once and answers its length,

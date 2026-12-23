@@ -4,8 +4,8 @@
   attribution or trailers.
 - Check every change with `hirsel test . --all --test-timeout 300`, the same for `server`, and the packed consumer check in `examples/consumer`. CI (`.github/workflows/laws.yml`) runs the same steps on the pinned
   toolchain, checked against the release's SHA256SUMS.
-- The design is H2-DESIGN.md (one engine for both roles, one field-list representation, one
-  refusal taxonomy). Do not add a step sum type, a frame-payload buffer, h2c, a priority
+- The design is one engine for both roles, one field-list representation and one refusal
+  taxonomy. Do not add a step sum type, a frame-payload buffer, h2c, a priority
   tree, push or a second HPACK decode path.
 - `engine.new` is the only admission. A change that makes any later call grow engine-owned
   storage breaks the funding law (`engine_reservation_is_exact`). Size it in `reservation`

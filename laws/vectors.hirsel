@@ -1,4 +1,4 @@
-// A1: RFC 7541 Appendix C.2-C.6 decode and encode. After every block the decoder's (and,
+// RFC 7541 Appendix C.2-C.6 decode and encode. After every block the decoder's (and,
 // for C.4/C.6, the encoder's) dynamic table must hold exactly the RFC's entries, newest
 // first, at the RFC's size. Expectations are the RFC text (data at the end of this file).
 type Vector {

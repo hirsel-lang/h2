@@ -1,13 +1,12 @@
 //! Concurrent HTTP/2 client and server connection drivers over byte streams.
 
-// The HTTP/2 drivers (H2-DESIGN §4.5): one connection is three tasks. The reader waits for
+// The HTTP/2 drivers: one connection is three tasks. The reader waits for
 // input and lends the connection task the ReadHalf; the connection task owns the
 // engine.Connection, feeds what it reads to engine.receive until NeedMore, forwards stream
 // events to per-stream bounded channels and writes its out buffer; the writer gets the
-// WriteHalf and what the socket did not take. Module conn extends core conn (D1): it
+// WriteHalf and what the socket did not take. Module conn extends core conn: it
 // declares none of new, client, send, try_send, receive, try_receive or receive_until.
-// ---------------------------------------------------------------------------------------
-// Configuration and errors.
+
 /// Where a client connects: the address, and for TLS the server name and the trust roots.
 pub type Target: send {
     addr: Addr,
@@ -188,8 +187,6 @@ type Inbox: send =
     | Silent
     | Closing(Until, Done)
 
-// ---------------------------------------------------------------------------------------
-// Calls.
 fn submit(tx: Sender[Inbox], take command: Inbox) -> Result[(), Error] waits {
     match channel.send(tx, take command) {
         Ok(()) => Ok(()),
@@ -446,7 +443,7 @@ pub fn set_priority(s: Stream, prio: http_wire.priority.Priority) -> Result[(), 
 }
 
 /// Resets the stream with CANCEL (RFC 9113 §8.7) and returns its unread bytes to the
-/// connection window. Late frames for it get minimal processing (D6).
+/// connection window. Late frames for it get minimal processing.
 pub fn cancel(take s: Stream) waits {
     let _ = channel.send(s.tx, Cancelling(s.id))
 }
@@ -465,8 +462,6 @@ pub fn close(take c: Connection, until: Until) -> Result[(), Error] waits {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// The reader and the writer.
 type ReadJob: send {
     read: ReadHalf,
     tx: Sender[Inbox],
@@ -628,8 +623,6 @@ fn finish_link(
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// The connection task.
 const TICK_NS: u64 = 1000000000
 
 const SETTINGS_TIMEOUT_NS: u64 = 10000000000
@@ -1496,7 +1489,7 @@ fn cancel_handler(mut m: Machine, take worker: Task[()]) -> bool waits {
 }
 
 /// An early end refuses queued output, cancels and joins the server handler, and only
-/// then releases its A4 stream credit. A client can still read queued pieces first.
+/// then releases its stream credit. A client can still read queued pieces first.
 fn end_live(mut m: Machine, i: u64, error: Error) waits {
     let id = m.streams[i].id
     engine.unschedule_stream(mut m.c, mut m.pool, id)
@@ -3227,8 +3220,6 @@ fn machine_start[S: shareable + send](
     )
 }
 
-// ---------------------------------------------------------------------------------------
-// Clients.
 fn client_on(
     tasks: Tasks,
     clock: Clock,
@@ -3316,8 +3307,6 @@ pub fn connect_cleartext(
     client_on(tasks, clock, false, take r, take w, take o, until)
 }
 
-// ---------------------------------------------------------------------------------------
-// Servers.
 /// Serves one HTTP/2 connection on an established transport (prior-knowledge cleartext,
 /// or TLS that selected h2): each request runs handler in its own task with state, which
 /// every handler shares, and the request's stream, whose first piece is the request head.

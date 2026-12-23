@@ -1,6 +1,6 @@
-// A8: the stream-state reference of RFC 9113 §5.1, written from the RFC text and the
-// H2-DESIGN §3.5 frame × state table, not from engine.hirsel. Server role, two peer streams
-// (ids 1 and 3), a peer-closed memory of one id. The memory also holds the ids we reset:
+// The stream-state reference of RFC 9113 §5.1, written from the RFC text
+// and not from engine.hirsel. Server role, two peer streams (ids 1 and 3), a peer-closed
+// memory of one id. The memory also holds the ids we reset:
 // RFC 9113 §5.1 has an endpoint that sent RST_STREAM ignore the frames that follow on that
 // stream, HEADERS included, while a closed id it did not reset stays strict.
 type St: key = Idle | Open | HalfLocal | HalfRemote | Closed
@@ -121,7 +121,6 @@ fn ref_step(state: Ref, a: Act) -> Ref {
             },
             CLive(HalfRemote) => stream_err(mut s, k, CODE_STREAM_CLOSED),
             CLive(_) => if end {
-                // Trailers.
                 peer_ended(mut s, k)
                 s.last = Trailers
             } else {
@@ -180,7 +179,7 @@ fn ref_step(state: Ref, a: Act) -> Ref {
                 s.last = Sent
             },
             HalfRemote => {
-                // Our END_STREAM ends an exchange the peer already ended (§3.5).
+                // Our END_STREAM ends an exchange the peer already ended (§5.1).
                 closed_seen(mut s, k)
                 s.last = Sent
             },

@@ -1,4 +1,4 @@
-// A2-A4: HPACK refusals, the decompression bomb, and encode/decode agreement.
+// HPACK refusals, the decompression bomb, and encode/decode agreement.
 fn refusal(label: String, block: Bytes, want: hpack.HpackError) -> Result[(), String] {
     let mut d = hpack.decoder(4096)
     refused_by(label, mut d, block, want)
@@ -139,7 +139,7 @@ pub fn hpack_bomb_stops_storing_and_stays_in_sync() -> Result[(), String] {
     Ok(())
 }
 
-// A4. A script drives an encoder and a decoder as two peers: blocks in wire order, and
+// A script drives an encoder and a decoder as two peers: blocks in wire order, and
 // SETTINGS_HEADER_TABLE_SIZE changes that the encoder sees (limit) before the decoder
 // sees their ACK (allow), as RFC 9113 §6.5.3 orders them. Between blocks the encoder may
 // also bound its own table (resize), which the decoder learns only from the next block.
@@ -429,7 +429,7 @@ pub fn hpack_static_lookup_parity_all_entries_and_misses() -> Result[(), String]
     let mut got = result.unwrap(hpack.fields(128, 1))
     let non_static_val = b"__non_static_value__"
 
-    // 1. Every RFC 7541 Appendix A entry (1..=61): exact match, sensitive exact match,
+    // Every RFC 7541 Appendix A entry (1..=61): exact match, sensitive exact match,
     // and name-only match.
     for i in 1u64 .. hpack.STATIC_COUNT + 1 {
         let mut idx_block: Bytes = list.new()
@@ -473,7 +473,7 @@ pub fn hpack_static_lookup_parity_all_entries_and_misses() -> Result[(), String]
         }
     }
 
-    // 2. Empty value on static names whose table entries all have non-empty values must be
+    // Empty value on static names whose table entries all have non-empty values must be
     // name-only matches (never false exact matches).
     let non_empty_val_names: Inline[
         (Bytes, u64),
@@ -488,7 +488,7 @@ pub fn hpack_static_lookup_parity_all_entries_and_misses() -> Result[(), String]
         check_literal_prefix("empty value on non-empty static entry", block, 0x00, want_idx)?
     }
 
-    // 3. Misses across empty, short, gap, colliding, case-mismatched, near-miss, and >27 lengths.
+    // Misses across empty, short, gap, colliding, case-mismatched, near-miss, and >27 lengths.
     check_miss(mut enc, mut dec, b"", b"v")?
     check_miss(mut enc, mut dec, b"x", b"v")?
     check_miss(mut enc, mut dec, b"te", b"trailers")?
@@ -512,7 +512,7 @@ pub fn hpack_static_lookup_parity_all_entries_and_misses() -> Result[(), String]
     list.fill(mut probe, 64, b'x')
     check_miss(mut enc, mut dec, probe, b"v")?
 
-    // 4. Dynamic fallback parity when static name matches but value is dynamic:
+    // Dynamic fallback parity when static name matches but value is dynamic:
     // exact match uses dynamic index 62, while sensitive still prefers static name index 2.
     let mut denc = hpack.encoder(4096)
     hpack.clear(mut f)

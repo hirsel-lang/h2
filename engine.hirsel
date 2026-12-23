@@ -133,8 +133,6 @@ pub fn stream_code(r: StreamReason) -> h2.Code {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// State.
 /// Where a stream's message is, per direction: the head (a client's receive side also
 /// admits 1xx) is next, the body is, or the side has ended.
 type Phase: key = HeadNext | BodyNext | Ended
@@ -701,8 +699,6 @@ fn setting(id: u16, value: u64, mut out: Bytes) {
     list.put_word_be(mut out, v)
 }
 
-// ---------------------------------------------------------------------------------------
-// Streams.
 fn peer_initiated(c: Connection, id: u32) -> bool {
     match c.role {
         Server => id % 2 == 1,
@@ -880,7 +876,7 @@ fn note_pending_reset(
     Ok(())
 }
 
-/// Releases handler work credit for peer-initiated stream id (A4). A peer stream continues
+/// Releases handler work credit for peer-initiated stream id. A peer stream continues
 /// to count against max_concurrent_streams until this call, even after RST_STREAM or
 /// StreamError. Returns true if credit was held and released, false otherwise.
 pub fn release_stream(mut c: Connection, mut p: StreamPool, stream: u32) -> bool {
@@ -914,7 +910,6 @@ fn put_pending_priority(mut c: Connection, id: u32, prio: http_wire.priority.Pri
         list.reserve(mut c.pending_priorities, cap)
     }
     if list.len(c.pending_priorities) >= cap {
-        // Evict oldest entry (index 0) to keep storage bounded.
         for i in 1u64 .. list.len(c.pending_priorities) {
             c.pending_priorities[i - 1] = c.pending_priorities[i]
         }
@@ -972,8 +967,6 @@ fn idle(c: Connection, id: u32) -> bool {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// Errors and reactions.
 fn conn_error(mut c: Connection, why: ConnReason, mut out: Bytes) -> ConnError {
     let e = ConnError(code: conn_code(why), why)
     let debug_text = match why {
@@ -1022,7 +1015,7 @@ fn nuisance(mut c: Connection, mut out: Bytes) -> Result[(), ConnError] {
 }
 
 /// RST_STREAM for id, the record (if any) closed and remembered as reset. Handler work
-/// credit in c.work is NOT released here (A4); server-sent error resets also count against
+/// credit in c.work is NOT released here; server-sent error resets also count against
 /// pending_reset_max, local_error_reset_max and max_malformed_streams (MadeYouReset).
 fn stream_error(
     mut c: Connection,
@@ -1054,8 +1047,6 @@ fn stream_error(
     Ok(StreamError(stream: id, code, why))
 }
 
-// ---------------------------------------------------------------------------------------
-// Receive-side flow control.
 fn recv_target(c: Connection) -> u64 {
     if c.acked {
         c.l.tuning.initial_window_size
@@ -1114,8 +1105,6 @@ fn credit_stream(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------
-// Receive.
 /// Consumes input[at..] until one event using worker scratch. Read any Head,
 /// Informational or Trailers fields from scratch_fields before the next receive.
 pub fn receive(
@@ -1426,7 +1415,9 @@ fn skip(mut c: Connection, n: u64) {
     }
 }
 
-/// The checks of a frame header, before any payload byte (H2-DESIGN §3.4 order).
+/// The checks of a frame header, before any payload byte: the size limit first
+/// (RFC 9113 §4.2), then an open field block (§6.10), the preface (§3.4), and the rules of
+/// each frame type (§6).
 fn on_header(
     mut c: Connection,
     mut p: StreamPool,
@@ -1574,7 +1565,6 @@ fn on_header(
         c.rx = RxFixed(h, need: 8, got: 0)
         return Ok(None)
     }
-    // WINDOW_UPDATE
     if length != 4 {
         return Error(conn_error(mut c, FrameLength(k), mut out))
     }
@@ -1680,7 +1670,6 @@ fn on_fixed(
         c.rx = RxDebug(left: length - 8)
         return Ok(None)
     }
-    // WINDOW_UPDATE
     c.rx = RxHeader(got: 0)
     on_window_update(mut c, mut p, h.stream, carry_word(c, 0) & 0x7fffffff, mut out)
 }
@@ -2399,8 +2388,6 @@ pub fn debug(c: Connection) -> View[Bytes] in c {
     list.slice(c.debug, 0, list.len(c.debug))
 }
 
-// ---------------------------------------------------------------------------------------
-// Sending.
 fn usable(c: Connection) -> Result[(), SendRefusal] {
     if let Some(_) = c.dead {
         return Error(Dead)

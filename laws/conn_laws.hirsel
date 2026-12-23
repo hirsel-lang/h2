@@ -1,9 +1,6 @@
 // Scripted peers use a virtual clock and either simulated sockets or loopback TCP. Each writes
 // and reads raw RFC 9113 frames built here by hand, so the expected bytes and codes come
 // from the RFC, not from the engine.
-// Scripted peers use a virtual clock and either simulated sockets or loopback TCP. Each writes
-// and reads raw RFC 9113 frames built here by hand, so the expected bytes and codes come
-// from the RFC, not from the engine.
 type LawLink: send {
     port: Served[NetOp],
     tasks: Tasks,
@@ -52,7 +49,6 @@ fn law_world_with(tasks: Tasks, config: std.sim.net.Config) -> LawWorld {
     LawWorld(clock, net: n, ticker: take ticker, link: take link)
 }
 
-// ---------------------------------------------------------------------------------------
 // Raw frames (RFC 9113 §4.1).
 fn client_preface() -> Bytes {
     b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
@@ -174,9 +170,8 @@ fn listen_law(n: Net) -> Result[(Listener, Addr), String] waits {
     }
 }
 
-// ---------------------------------------------------------------------------------------
 // RFC 9113 §6.5.3: a SETTINGS the peer never acknowledges ends the connection with
-// SETTINGS_TIMEOUT (0x4); the drivers wait 10 s (H2-DESIGN §3.7).
+// SETTINGS_TIMEOUT (0x4); the RFC sets no time, and the drivers wait 10 s.
 type SilentServer: send {
     listener: Listener,
     clock: Clock
@@ -256,9 +251,8 @@ fn a_missed_settings_ack_closes_with_settings_timeout_at_ten_seconds(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------
-// A peer that stops reading cannot grow the connection past its budget (H2-DESIGN §2,
-// §3.7): engine reactions are bounded by reaction_max (ENHANCE_YOUR_CALM, 0xb), and DATA
+// A peer that stops reading cannot grow the connection past its budget (RFC 9113
+// §10.5): engine reactions are bounded by reaction_max (ENHANCE_YOUR_CALM, 0xb), and DATA
 // by out_max. The peer opens every window to 2^31-1, asks for 8 MiB, reads nothing, then
 // sends PINGs whose ACKs pile up.
 /// Preface, every window opened to 2^31-1, and GET / on stream 1.
@@ -355,7 +349,6 @@ fn a_peer_that_stops_reading_is_calmed_within_the_connection_budget(
     }
 }
 
-// ---------------------------------------------------------------------------------------
 // A handler's budget bounds the handler, not the reply: a body shared by every handler
 // arrives whole through the default options however much larger than handler_bytes it is.
 // The peer opens the default 65,535-byte windows (RFC 9113 §6.9.2) again only once they
@@ -560,7 +553,6 @@ fn a_body_larger_than_the_socket_takes_arrives_whole_on_the_host_clock(
     late_reader(tasks, n, clock, MIB)
 }
 
-// ---------------------------------------------------------------------------------------
 // Replies to messages that are already here share a write. Each byte of a request body is one
 // message; its reply is size copies of it. NAP is answered two seconds late.
 const NAP: u8 = 119
@@ -999,8 +991,7 @@ fn small_replies_to_a_slow_or_stopped_reader_stay_bounded_and_in_order(
     slow_echo(tasks, world.net, world.clock, Simulated, true)
 }
 
-// ---------------------------------------------------------------------------------------
-// D6 (RFC 9113 §5.1, "closed"): the server resets a stream with CANCEL while the client's
+// RFC 9113 §5.1, "closed": the server resets a stream with CANCEL while the client's
 // DATA and trailers for it are already on the way. They get minimal processing; the
 // connection lives and answers the next request.
 fn cancel_first(_clock: Clock, take s: Stream) waits {
@@ -1191,9 +1182,7 @@ fn default_options_fund_every_advertised_stream(tasks: Tasks) -> Result[(), Stri
 // RFC 9113 §5.1.2: a burst opens every advertised stream and three more in one write,
 // and each of the three is refused with REFUSED_STREAM while the handlers hold their
 // reservations. The reader's budget is below one read chunk: the connection budget funds
-// the read buffer, so chunks waiting in the inbox cannot fail the reader. 4.0.0 charged
-// every chunk to the reader, which failed while the connection task was behind, and the
-// peer never saw the refusal.
+// the read buffer, so chunks waiting in the inbox cannot fail the reader.
 fn burst_past_the_limit(
     mut r: ReadHalf,
     mut w: WriteHalf,
@@ -2441,7 +2430,6 @@ fn client_keepalive_runs_only_while_a_stream_is_active(tasks: Tasks) -> Result[(
     take seen
 }
 
-// ---------------------------------------------------------------------------------------
 // What a gRPC client derives a status from (gRPC HTTP/2 protocol, "Errors"), read
 // through the client driver:
 // - RFC 9113 §8.1: a server may follow a complete response with RST_STREAM(NO_ERROR)
@@ -2654,7 +2642,6 @@ fn a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes(
     check_client_fatal_goaway(tasks)
 }
 
-// ---------------------------------------------------------------------------------------
 // Rapid reset through the driver (CVE-2023-44487): a client opens a request and resets it,
 // over and over, against handlers that wait on the clock. The expected numbers:
 // - The default Options fund 29 handlers (default_options_fund_every_advertised_stream),
@@ -2663,7 +2650,7 @@ fn a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes(
 //   stream reset just before it gave its slot and its whole reservation back.
 // - RFC 9113 §5.1.2: with 29 streams open, one more HEADERS is refused (REFUSED_STREAM,
 //   0x7), so no 30th handler ever runs.
-// - Flood rule (H2-DESIGN §3.7, Tuning.nuisance_max = 400 per tick window): the client's
+// - Flood rule (RFC 9113 §10.5, Tuning.nuisance_max = 400 per tick window): the client's
 //   non-ACK SETTINGS is nuisance frame 1 and each RST_STREAM of a client stream is one
 //   more. The connection ends on frame 401, which is RST_STREAM number 400. Simulated I/O
 //   takes no time, so the whole flood falls inside the first one-second window.
@@ -2851,7 +2838,6 @@ fn a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------
 // Flush race: a peer that floods 500 HEADERS+RST_STREAM frames in one write without
 // reading first must still receive the server's GOAWAY(ENHANCE_YOUR_CALM) before EOF.
 fn blocked_flood_writer(mut w: WriteHalf) waits {
@@ -2916,7 +2902,6 @@ fn goaway_is_flushed_while_peer_is_blocked_writing_a_reset_flood(
     }
 }
 
-// ---------------------------------------------------------------------------------------
 // RFC 9113 §6.8 two-phase graceful GOAWAY through serve_connection_with_stop.
 type ServeStopJob: send {
     listener: Listener,
@@ -3055,7 +3040,6 @@ fn two_phase_goaway_completes_accepted_streams_and_caps_ping_at_one_second(
     check_two_phase(tasks, false)
 }
 
-// ---------------------------------------------------------------------------------------
 // RFC 9218 extensible priorities order DATA frames on the wire.
 fn prio_body_handler(_clock: Clock, take s: Stream) waits {
     let Ok(Head(..)) = next(s) else {
@@ -3111,7 +3095,6 @@ fn rfc9218_priority_orders_data_on_the_wire(tasks: Tasks) -> Result[(), String] 
     if let Error(_) = put(mut writer, start) {
         return Error("could not write prioritized requests")
     }
-    // Wait for all three response HEADERS (streams 1, 3, 5).
     let mut heads: u64 = 0
     while heads < 3 {
         let Ok(take f) = read_frame(mut reader) else {
@@ -3150,7 +3133,6 @@ fn rfc9218_priority_orders_data_on_the_wire(tasks: Tasks) -> Result[(), String] 
     }
 }
 
-// ---------------------------------------------------------------------------------------
 // One-way TCP black hole (std.sim.net.black_hole) on a persistent multiplexed connection:
 // local writes are accepted and dropped in one direction while the reverse direction and
 // other connections remain live.
@@ -3504,7 +3486,7 @@ fn bh_fail_fast_peer(take job: BhFailFastJob) -> Result[(), String] waits {
 fn one_way_black_hole_keepalive_and_abort_fail_fast_and_recover(
     tasks: Tasks,
 ) -> Result[(), String] waits {
-    // 1. Reverse (server -> client) black hole detected by client keepalive before stream deadline.
+    // Reverse (server -> client) black hole detected by client keepalive before stream deadline.
     let world = law_world(tasks)
     let Ok(
         (take listener, addr),
@@ -3567,7 +3549,7 @@ fn one_way_black_hole_keepalive_and_abort_fail_fast_and_recover(
     let _ = take world
     seen?
 
-    // 2. Forward (client -> server) black hole followed by abort wakes stream immediately with Reset.
+    // Forward (client -> server) black hole followed by abort wakes stream immediately with Reset.
     let world2 = law_world(tasks)
     let Ok(
         (take listener2, addr2),
@@ -3629,7 +3611,6 @@ fn one_way_black_hole_keepalive_and_abort_fail_fast_and_recover(
     seen2
 }
 
-// ---------------------------------------------------------------------------------------
 // widen: room beyond handler_bytes comes from the server's budget, within 8 MiB for one
 // connection and half of the budget for all of them, and is back when the handler ends.
 const MIB: u64 = 1048576

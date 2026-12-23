@@ -1,6 +1,6 @@
-// A7, A9-A15: engine laws. Expected values are derived by hand from H2-DESIGN §3 and
-// RFC 9113, or come from a shadow model kept apart from engine.hirsel.
-// ---------------------------------------------------------------------------------------
+// Expected values are derived by hand from RFC 9113, or come from a shadow model kept apart
+// from engine.hirsel.
+
 // A raw driver: an engine of either role, the bytes of the other side written by hand,
 // and every event kept. Nothing answers or consumes on its own.
 type Peer {
@@ -118,16 +118,14 @@ fn conn_failed(p: Peer, code: h2.Code) -> bool {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// A7: fragmentation invariance over the whole twin corpus.
+// Fragmentation invariance over the whole twin corpus.
 @test
 pub fn engine_fragmentation_invariance() -> Result[(), String] {
     twin_rows(Splits)?
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------
-// A9: send windows against a shadow accountant over the emitted DATA frames.
+// Send windows against a shadow accountant over the emitted DATA frames.
 type SendOp: key = Send(u64, u64) | Update(u64, u32) | Initial(u32)
 
 type SendScript {
@@ -406,8 +404,7 @@ pub fn engine_send_windows_match_the_shadow() -> Result[(), String] {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// A10: receive windows. Credit is padding, discarded and consumed bytes only, emitted once
+// Receive windows. Credit is padding, discarded and consumed bytes only, emitted once
 // half a window is owed, never more than was received; an overrun is FLOW_CONTROL_ERROR.
 @test
 pub fn engine_receive_credit_is_exact() -> Result[(), String] {
@@ -683,8 +680,7 @@ pub fn engine_connection_overrun_is_flow_control() -> Result[(), String] {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------
-// A11: the closed-stream race.
+// The closed-stream race (RFC 9113 §5.1).
 @test
 pub fn engine_cancel_race_is_ignored() -> Result[(), String] {
     let mut l = h2.limits()
@@ -728,7 +724,7 @@ pub fn engine_cancel_race_is_ignored() -> Result[(), String] {
     ) {
         return fail(string.from("race"), string.from("HPACK out of sync after the race"))
     }
-    // The same frames on a stream the peer ended are strict errors (§3.5).
+    // The same frames on a stream the peer ended are strict errors (RFC 9113 §5.1).
     remote_data(mut p, s3, b"late", false)
     let mut strict = false
     for e in p.events {
@@ -746,8 +742,7 @@ pub fn engine_cancel_race_is_ignored() -> Result[(), String] {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------
-// A12: floods end in ENHANCE_YOUR_CALM after a count derived from Limits.
+// Floods end in ENHANCE_YOUR_CALM after a count derived from Limits.
 fn calm(p: Peer) -> bool {
     conn_failed(p, EnhanceYourCalm)
 }
@@ -966,8 +961,7 @@ pub fn engine_storms_without_tick_are_calm() -> Result[(), String] {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------
-// A13: funding. engine.new reserves exact idle storage; active per-stream + HPACK growth
+// engine.new reserves exact idle storage; active per-stream + HPACK growth
 // stays inside active_reservation when sharing a worker Scratch.
 @test
 pub fn engine_reservation_is_exact() -> Result[(), String] {
@@ -1052,8 +1046,7 @@ pub fn engine_reservation_is_exact() -> Result[(), String] {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------
-// A14: send-side validation refuses before any byte and before the encoder moves.
+// Send-side validation refuses before any byte and before the encoder moves.
 fn refuses(
     label: String,
     server_side: bool,
@@ -1330,8 +1323,6 @@ pub fn engine_no_content_response_keeps_its_content_length() -> Result[(), Strin
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------
-// A15: GOAWAY.
 @test
 pub fn engine_goaway_reports_unprocessed_streams() -> Result[(), String] {
     let mut p = client(h2.limits())
@@ -1407,8 +1398,7 @@ pub fn engine_goaway_sent_gives_minimal_processing() -> Result[(), String] {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------
-// A16: A4 work-coupled stream credit (seeded adversary: open, peer RST_STREAM, server
+// Work-coupled stream credit (seeded adversary: open, peer RST_STREAM, server
 // StreamError via malformed/WINDOW_UPDATE overflow, release_stream in any order).
 type A4Op: key =
     OpenStream
@@ -1708,7 +1698,7 @@ fn small_messages(role: h2.Role) -> Result[(), String] {
 /// MAX_MALFORMED_STREAMS_PER_CONN (32), and DataFrameBudget (25.6 KiB floor + empty cap).
 @test
 pub fn engine_anti_dos_reset_malformed_and_data_frame_budgets() -> Result[(), String] {
-    // 1. pending_reset_max = 20 catches unreleased peer resets AND server-provoked resets.
+    // pending_reset_max = 20 catches unreleased peer resets AND server-provoked resets.
     let l = h2.limits()
     let mut p = server(l, 65535)
     for k in 1u32 .. 22 {
@@ -1730,7 +1720,7 @@ pub fn engine_anti_dos_reset_malformed_and_data_frame_budgets() -> Result[(), St
     if !calm(p) {
         return fail(string.from("pending_reset_max"), string.from("21st pending reset not calm"))
     }
-    // 2. local_error_reset_max = 256 catches MadeYouReset even when handlers release work.
+    // local_error_reset_max = 256 catches MadeYouReset even when handlers release work.
     let mut l2 = h2.limits()
     l2.tuning.nuisance_max = 2000
     let mut q = server(l2, 65535)
@@ -1747,7 +1737,7 @@ pub fn engine_anti_dos_reset_malformed_and_data_frame_budgets() -> Result[(), St
     if !calm(q) {
         return fail(string.from("local_error_reset_max"), string.from("257th local reset not calm"))
     }
-    // 3. MAX_MALFORMED_STREAMS_PER_CONN = 32 is monotonic across valid streams and ticks.
+    // MAX_MALFORMED_STREAMS_PER_CONN = 32 is monotonic across valid streams and ticks.
     let mut m = server(h2.limits(), 65535)
     let mut mid: u32 = 1
     for k in 1u64 .. 34 {
@@ -1774,7 +1764,7 @@ pub fn engine_anti_dos_reset_malformed_and_data_frame_budgets() -> Result[(), St
     if !calm(m) {
         return fail(string.from("malformed_streams"), string.from("33rd malformed stream not calm"))
     }
-    // 4. DataFrameBudget: Auto has 25,600 B floor; Fixed(25600) stops 101st 1-byte DATA frame.
+    // DataFrameBudget: Auto has 25,600 B floor; Fixed(25600) stops 101st 1-byte DATA frame.
     if h2.resolve_data_frame_budget(Auto, 65535) != 32767
         || h2.resolve_data_frame_budget(Auto, 4096) != 25600
         || h2.resolve_data_frame_budget(Fixed(25600), 1048576) != 25600 {
@@ -1845,7 +1835,7 @@ pub fn engine_anti_dos_reset_malformed_and_data_frame_budgets() -> Result[(), St
     if !calm(z) {
         return fail(string.from("late DATA"), string.from("a flood after a reset is not calm"))
     }
-    // 5. Honest small traffic is none of these, as a burst or spread over ticks.
+    // Honest small traffic is none of these, as a burst or spread over ticks.
     for steady in [false, true] {
         small_calls(Client, steady)?
         small_calls(Server, steady)?
@@ -1854,8 +1844,7 @@ pub fn engine_anti_dos_reset_malformed_and_data_frame_budgets() -> Result[(), St
     small_messages(Server)
 }
 
-// ---------------------------------------------------------------------------------------
-// A17: RFC 9218 PRIORITY_UPDATE (0x10) and H2O high/low scheduler; http_wire owns parsing.
+// RFC 9218 PRIORITY_UPDATE (0x10) and H2O high/low scheduler; http_wire owns parsing.
 @test
 pub fn absprio_rfc9218_signals_and_scheduling_order() -> Result[(), String] {
     // Engine integration: Priority header, PRIORITY_UPDATE before and after HEADERS, and
@@ -1920,8 +1909,7 @@ pub fn absprio_rfc9218_signals_and_scheduling_order() -> Result[(), String] {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------
-// A18: RFC 9113 §6.8 two-phase GOAWAY: GOAWAY(2^31-1) + PING -> GOAWAY(last_stream_id).
+// RFC 9113 §6.8 two-phase GOAWAY: GOAWAY(2^31-1) + PING -> GOAWAY(last_stream_id).
 @test
 pub fn engine_two_phase_goaway_completes_accepted_and_rejects_above() -> Result[(), String] {
     let mut p = server(h2.limits(), 65535)
@@ -2009,8 +1997,7 @@ pub fn engine_two_phase_goaway_completes_accepted_and_rejects_above() -> Result[
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------
-// A19: Idle connection memory cap (<= 16,384 B) across all three reference tunings.
+// Idle connection memory cap (<= 16,384 B) across all three reference tunings.
 fn check_idle_cap(label: String, l: h2.Limits) -> Result[(), String] {
     let cap: u64 = 16384
     let res = engine.reservation(l)
@@ -2073,12 +2060,12 @@ fn check_idle_cap(label: String, l: h2.Limits) -> Result[(), String] {
 
 @test
 pub fn engine_idle_memory_is_within_16kib_cap() -> Result[(), String] {
-    // 1. 32-stream default tuning (16 KiB header block & list, 4 KiB HPACK tables).
+    // 32-stream default tuning (16 KiB header block & list, 4 KiB HPACK tables).
     let mut t32 = h2.tuning()
     t32.local_streams_max = 0
     let l32 = h2.Limits(tuning: t32, max_concurrent_streams: 32)
     check_idle_cap(string.from("32-stream default"), l32)?
-    // 2. Minimal tuning (0/0 HPACK tables, 4 KiB header block & list, 32 streams).
+    // Minimal tuning (0/0 HPACK tables, 4 KiB header block & list, 32 streams).
     let mut tmin = h2.tuning()
     tmin.header_table_size = 0
     tmin.encoder_table_max = 0
@@ -2087,7 +2074,7 @@ pub fn engine_idle_memory_is_within_16kib_cap() -> Result[(), String] {
     tmin.local_streams_max = 0
     let lmin = h2.Limits(tuning: tmin, max_concurrent_streams: 32)
     check_idle_cap(string.from("minimal tuning"), lmin)?
-    // 3. Default h2.limits() (100 streams, 4 KiB HPACK tables, 16 KiB header block & list).
+    // Default h2.limits() (100 streams, 4 KiB HPACK tables, 16 KiB header block & list).
     check_idle_cap(string.from("h2.limits()"), h2.limits())
 }
 
@@ -2760,7 +2747,6 @@ fn unread_streams_row(window: u64, held_streams: u64) -> Result[(), String] {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------
 // Request smuggling: a request an HTTP/1.1 hop would read as different framing or a
 // different request line.
 type Forged {

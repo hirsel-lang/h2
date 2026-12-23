@@ -69,7 +69,6 @@ fn link_node(mut s: Scheduler, mut n: Nodes, idx: u64) {
     let bi = bucket_index(node.urgency, node.incremental)
     let id32: u32 = int.narrow(idx)
     if !node.incremental {
-        // Non-incremental (high): keep ascending stream id order.
         let mut cur = s.buckets[bi].tail
         while cur != NONE && n.rows[int.widen(cur)].id > node.id {
             cur = n.rows[int.widen(cur)].prev
@@ -96,7 +95,6 @@ fn link_node(mut s: Scheduler, mut n: Nodes, idx: u64) {
             }
         }
     } else {
-        // Incremental (low): FIFO tail append for round-robin interleaving.
         let old_tail = s.buckets[bi].tail
         n.rows[idx].prev = old_tail
         n.rows[idx].next = NONE
@@ -210,7 +208,6 @@ pub fn next(mut s: Scheduler, mut n: Nodes) -> Option[u32] {
     }
     let idx: u64 = int.widen(low)
     let id = n.rows[idx].id
-    // Rotate head to tail when multiple incremental streams share this urgency.
     if s.buckets[bi].tail != low {
         let next_head = n.rows[idx].next
         let old_tail = s.buckets[bi].tail
