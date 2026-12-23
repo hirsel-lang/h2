@@ -431,9 +431,9 @@ pub fn active_reservation(l: h2.Limits) -> u64 {
     } else {
         0
     }
-    let shrink_overlap = hpack.table_charge(below_default)
+    let shrink_overlap = hpack.encoder_charge(below_default)
     hpack.table_charge(decoder_storage(l))
-        + hpack.table_charge(l.tuning.encoder_table_max)
+        + hpack.encoder_charge(l.tuning.encoder_table_max)
         + shrink_overlap
         + option.unwrap(charge.seq(1, l.tuning.header_block_max))
         + option

@@ -2151,8 +2151,8 @@ pub fn engine_quiet_tables_follow_the_acknowledgement() -> Result[(), String] {
     let mut reader = hpack.decoder(4096)
     let sent = text_fields(b":status: 200\nx-a: 1\nx-b: 2\nx-c: 3\nx-d: 4\n")
     answer(mut p, 1, sent, mut reader)?
-    // 4096 B + 128 × 12 B on each side.
-    if engine.retained_bytes(p.c) != idle + 2 * 5632 {
+    // 4096 B + 128 × 12 B on each side, and the encoder's index of 128 × 8 B + 2 × 64 × 4 B.
+    if engine.retained_bytes(p.c) != idle + 2 * 5632 + 1536 {
         return Error(string.from("active tables do not hold 4096 bytes each"))
     }
     let mut out: Bytes = list.new()

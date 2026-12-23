@@ -248,6 +248,45 @@ fn show_script(sc: Script, mut out: String) {
     }
 }
 
+fn first_match(table: hpack.Fields, x: Field, whole: bool) -> Option[u64] {
+    for i in 0u64 .. hpack.count(table) {
+        if hpack.name(table, i) == x.name && (!whole || hpack.value(table, i) == x.value) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// block holds x alone, encoded against table, newest entry first. A field that is not
+/// sensitive is indexed whenever the table has it. A name the static table lacks is
+/// indexed whenever the dynamic table has it. Either way the newest entry is named.
+fn newest_match_chosen(table: hpack.Fields, x: Field, block: Bytes) -> Result[(), String] {
+    let whole = block[0] & 0x80 != 0
+    let bits: u64 = if whole {
+        7
+    } else if block[0] & 0x40 != 0 {
+        6
+    } else {
+        4
+    }
+    let mut at: u64 = 0
+    let Ok(
+        Some(index),
+    ) = http_wire.field_coding.read_prefixed(block, mut at, list.len(block), bits) else {
+        return Error(string.from("the block opens with no index"))
+    }
+    if !whole && !x.sensitive && first_match(table, x, true) != None {
+        return Error(string.from("a field in the table was sent as a literal"))
+    }
+    if index > 61 && first_match(table, x, whole) != Some(index - 62) {
+        return Error(string.from("the index is not the newest match"))
+    }
+    if index == 0 && first_match(table, x, false) != None {
+        return Error(string.from("a name in the table was sent as a literal"))
+    }
+    Ok(())
+}
+
 fn round_trip(sc: Script) -> Result[(), String] {
     let mut e = hpack.encoder(sc.encoder_storage)
     let mut d = hpack.decoder(sc.decoder_storage)
@@ -289,6 +328,18 @@ fn round_trip(sc: Script) -> Result[(), String] {
                 let ds = hpack.decoder_table(d, mut dt)
                 if es != ds || !same_fields(et, dt) {
                     return Error(string.from("encoder and decoder tables differ"))
+                }
+                for x in fs {
+                    let _ = hpack.encoder_table(e, mut et)
+                    hpack.clear(mut f)
+                    hpack.push(mut f, x.name, x.value, x.sensitive)
+                    list.clear(mut block)
+                    hpack.encode(mut e, f, mut block)
+                    newest_match_chosen(et, x, block)?
+                    if hpack.decode(mut d, block, 0, list.len(block), 1048576, mut got) != Ok(Whole)
+                        || !same_fields(f, got) {
+                        return Error(string.from("a field sent alone does not decode to itself"))
+                    }
                 }
             },
         }

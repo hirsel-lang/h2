@@ -668,12 +668,189 @@ fn table_fields(t: Table, mut out: Fields) -> (u64, u64) {
 }
 
 // ---------------------------------------------------------------------------------------
+// The encoder's index over its table.
+/// The next older entry in each of an entry's two chains.
+type Older: key {
+    name: u32,
+    field: u32
+}
+
+/// Chains of entries by name and by whole field, newest first: names and fields hold each
+/// chain's newest entry. A link is an entry's slot + 1, 0 for none, under four bits of the
+/// hash that entry was filed by. Eviction leaves the index alone. Entries leave oldest
+/// first, so a slot that is no longer live, or that a newer entry has taken, ends its chain.
+type Index: send {
+    older: List[Older],
+    names: List[u32],
+    fields: List[u32]
+}
+
+const LINK_SLOT: u32 = 0x0fffffff
+
+fn no_index() -> Index {
+    Index(older: list.new(), names: list.new(), fields: list.new())
+}
+
+fn buckets(slots: u64) -> u64 {
+    let mut n: u64 = 1
+    while n * 2 < slots {
+        n *= 2
+    }
+    n
+}
+
+fn index_charge(slots: u64) -> u64 {
+    option.unwrap(charge.seq(bytes[Older], slots))
+        + 2 * option.unwrap(charge.seq(bytes[u32], buckets(slots)))
+}
+
+/// The logical charge of an encoder's table of storage bytes and its index.
+pkg fn encoder_charge(storage: u64) -> u64 {
+    if storage < FIELD_OVERHEAD {
+        table_charge(storage)
+    } else {
+        table_charge(storage) + index_charge(storage / FIELD_OVERHEAD)
+    }
+}
+
+fn trim_index(mut e: Encoder) {
+    if list.len(e.table.entries) == 0 && list.len(e.index.older) > 0 {
+        e.index = no_index()
+    }
+}
+
+/// Files the entry in slot, the newest so far.
+fn index_entry(mut x: Index, t: Table, slot: u64, name_hash: u64, field_hash: u64) {
+    if list.len(x.older) == 0 {
+        let slots = list.len(t.entries)
+        let n = buckets(slots)
+        list.reserve(mut x.older, slots)
+        list.fill(mut x.older, slots, Older(name: 0, field: 0))
+        list.reserve(mut x.names, n)
+        list.fill(mut x.names, n, 0)
+        list.reserve(mut x.fields, n)
+        list.fill(mut x.fields, n, 0)
+    }
+    let mask = list.len(x.names) - 1
+    let a = name_hash & mask
+    let b = field_hash & mask
+    x.older[slot] = Older(name: x.names[a], field: x.fields[b])
+    let link: u32 = int.narrow(slot + 1)
+    x.names[a] = link | tag(name_hash)
+    x.fields[b] = link | tag(field_hash)
+}
+
+fn tag(h: u64) -> u32 noalloc {
+    let top: u32 = int.truncate(h >> 32)
+    top & ~LINK_SLOT
+}
+
+/// Requires t.count > 0.
+fn newest_slot(t: Table) -> u64 noalloc {
+    let last = t.head + t.count - 1
+    let n = list.len(t.entries)
+    if last < n {
+        last
+    } else {
+        last - n
+    }
+}
+
+/// The dynamic index of the entry in slot, 0 the newest; t.count or more when not live.
+fn slot_index(t: Table, newest: u64, slot: u64) -> u64 noalloc {
+    if slot <= newest {
+        newest - slot
+    } else {
+        newest + list.len(t.entries) - slot
+    }
+}
+
+/// The dynamic index of the newest entry holding exactly this field.
+fn find_field(e: Encoder, h: u64, nm: Bytes, val: Bytes) -> Option[u64] {
+    if e.table.count == 0 {
+        return None
+    }
+    let newest = newest_slot(e.table)
+    let mut next = e.index.fields[h & (list.len(e.index.fields) - 1)]
+    let mut from: u64 = 0
+    while next != 0 {
+        let slot: u64 = int.widen((next & LINK_SLOT) - 1)
+        let d = slot_index(e.table, newest, slot)
+        if d < from || d >= e.table.count {
+            return None
+        }
+        if next & ~LINK_SLOT == tag(h) {
+            let x = e.table.entries[slot]
+            if ring_equal(e.table, value_at(e.table, x), int.widen(x.value_len), val)
+                && ring_equal(e.table, int.widen(x.at), int.widen(x.name_len), nm) {
+                return Some(d)
+            }
+        }
+        from = d + 1
+        next = e.index.older[slot].field
+    }
+    None
+}
+
+/// The dynamic index of the newest entry of this name.
+fn find_name(e: Encoder, h: u64, nm: Bytes) -> Option[u64] {
+    if e.table.count == 0 {
+        return None
+    }
+    let newest = newest_slot(e.table)
+    let mut next = e.index.names[h & (list.len(e.index.names) - 1)]
+    let mut from: u64 = 0
+    while next != 0 {
+        let slot: u64 = int.widen((next & LINK_SLOT) - 1)
+        let d = slot_index(e.table, newest, slot)
+        if d < from || d >= e.table.count {
+            return None
+        }
+        if next & ~LINK_SLOT == tag(h) {
+            let x = e.table.entries[slot]
+            if ring_equal(e.table, int.widen(x.at), int.widen(x.name_len), nm) {
+                return Some(d)
+            }
+        }
+        from = d + 1
+        next = e.index.older[slot].name
+    }
+    None
+}
+
+fn mix(h: u64, w: u64) -> u64 noalloc {
+    let x = int.wrapping_mul(h ^ w, 0x9e3779b97f4a7c15)
+    x ^ (x >> 32)
+}
+
+/// Eight bytes at a time, the last eight overlapping. Only the index reads it: a collision
+/// costs a comparison, never a wrong match.
+fn hash(seed: u64, b: Bytes) -> u64 noalloc {
+    let n = list.len(b)
+    let mut h = mix(seed, n)
+    if n >= 8 {
+        let last = n - 8
+        let mut i: u64 = 0
+        while i < last {
+            h = mix(h, list.word_le(b, i))
+            i += 8
+        }
+        return mix(h, list.word_le(b, last))
+    }
+    for x in b {
+        h = (h << 8) ^ (h >> 56) ^ int.widen(x)
+    }
+    mix(h, n)
+}
+
+// ---------------------------------------------------------------------------------------
 // Encoding.
 /// An HPACK encoder. effective is min(peer maximum, table storage); signaled is the
 /// maximum the peer's decoder last learned from us, and low the smallest effective value
 /// since then.
 pub opaque type Encoder: send {
     table: Table,
+    index: Index,
     storage: u64,
     effective: u64,
     low: u64,
@@ -689,12 +866,23 @@ pub fn encoder(table_max: u64) -> Encoder {
         4096
     }
     let t = table(table_max, effective)
-    Encoder(table: take t, storage: table_max, effective, low: effective, signaled: 4096)
+    Encoder(
+        table: take t,
+        index: no_index(),
+        storage: table_max,
+        effective,
+        low: effective,
+        signaled: 4096,
+    )
 }
 
 /// The logical heap bytes currently retained by e's dynamic table.
 pub fn encoder_retained(e: Encoder) -> u64 {
-    table_retained(e.table)
+    if list.len(e.index.older) == 0 {
+        table_retained(e.table)
+    } else {
+        table_retained(e.table) + index_charge(list.len(e.index.older))
+    }
 }
 
 /// The peer's SETTINGS_HEADER_TABLE_SIZE is peer_max.
@@ -719,7 +907,21 @@ pub fn resize(mut e: Encoder, storage: u64, peer_max: u64) {
     if e.effective < e.table.max {
         set_max(mut e.table, e.effective)
     }
-    resize_table(mut e.table, storage)
+    if storage != e.table.storage {
+        e.index = no_index()
+        resize_table(mut e.table, storage)
+        // The new ring starts with the oldest entry, none of them wrapped.
+        for i in 0u64 .. e.table.count {
+            let x = e.table.entries[i]
+            let at: u64 = int.widen(x.at)
+            let mid = value_at(e.table, x)
+            let value_len: u64 = int.widen(x.value_len)
+            let name_hash = hash(0, list.slice(e.table.ring, at, mid))
+            let field_hash = hash(name_hash, list.slice(e.table.ring, mid, mid + value_len))
+            index_entry(mut e.index, e.table, i, name_hash, field_hash)
+        }
+    }
+    trim_index(mut e)
 }
 
 /// Huffman unless it is longer than the raw string: on a tie RFC 7541 Appendix C.4 and C.6
@@ -733,27 +935,6 @@ fn write_string(s: Bytes, mut out: Bytes) {
         http_wire.field_coding.write_prefixed(list.len(s), 7, 0, mut out)
         list.append(mut out, s)
     }
-}
-
-/// (exact index, name index), 1-based over static then dynamic entries; static first.
-fn find_entry(t: Table, nm: Bytes, val: Bytes) -> (Option[u64], Option[u64]) {
-    let (static_exact, static_by_name) = find_static(nm, val)
-    if let Some(i) = static_exact {
-        return (Some(i), Some(i))
-    }
-    let mut by_name = static_by_name
-    for d in 0u64 .. t.count {
-        let e = entry(t, d)
-        if ring_equal(t, int.widen(e.at), int.widen(e.name_len), nm) {
-            if ring_equal(t, value_at(t, e), int.widen(e.value_len), val) {
-                return (Some(STATIC_COUNT + 1 + d), by_name)
-            }
-            if let None = by_name {
-                by_name = Some(STATIC_COUNT + 1 + d)
-            }
-        }
-    }
-    (None, by_name)
 }
 
 /// The size update(s) owed before the next block (RFC 7541 §4.2): the minimum reached and
@@ -770,6 +951,7 @@ fn write_updates(mut e: Encoder, mut out: Bytes) {
     }
     set_max(mut e.table, e.effective)
     e.low = e.effective
+    trim_index(mut e)
 }
 
 /// Appends f as one header block. Policy, per field in order: sensitive is a literal never
@@ -781,27 +963,36 @@ pub fn encode(mut e: Encoder, f: Fields, mut out: Bytes) {
     for i in 0u64 .. count(f) {
         let n = name(f, i)
         let v = value(f, i)
-        let (exact, by_name) = find_entry(e.table, n, v)
-        if sensitive(f, i) {
-            match by_name {
-                Some(k) => http_wire.field_coding.write_prefixed(k, 4, 0x10, mut out),
-                None => {
-                    list.push(mut out, 0x10)
-                    write_string(n, mut out)
-                },
+        let (static_exact, static_name) = find_static(n, v)
+        let secret = sensitive(f, i)
+        if !secret {
+            if let Some(k) = static_exact {
+                http_wire.field_coding.write_prefixed(k, 7, 0x80, mut out)
+                continue
             }
-            write_string(v, mut out)
-            continue
         }
-        if let Some(k) = exact {
-            http_wire.field_coding.write_prefixed(k, 7, 0x80, mut out)
-            continue
+        let name_hash = hash(0, n)
+        let field_hash = hash(name_hash, v)
+        if !secret {
+            if let Some(d) = find_field(e, field_hash, n, v) {
+                http_wire.field_coding.write_prefixed(STATIC_COUNT + 1 + d, 7, 0x80, mut out)
+                continue
+            }
         }
-        let fits = list.len(n) + list.len(v) + FIELD_OVERHEAD <= e.table.max
-        let (bits, flags): (u64, u8) = if fits {
+        let fits = !secret && list.len(n) + list.len(v) + FIELD_OVERHEAD <= e.table.max
+        let (bits, flags): (u64, u8) = if secret {
+            (4, 0x10)
+        } else if fits {
             (6, 0x40)
         } else {
             (4, 0x00)
+        }
+        let by_name = match static_name {
+            Some(k) => Some(k),
+            None => match find_name(e, name_hash, n) {
+                Some(d) => Some(STATIC_COUNT + 1 + d),
+                None => None,
+            },
         }
         match by_name {
             Some(k) => http_wire.field_coding.write_prefixed(k, bits, flags, mut out),
@@ -813,6 +1004,8 @@ pub fn encode(mut e: Encoder, f: Fields, mut out: Bytes) {
         write_string(v, mut out)
         if fits {
             insert(mut e.table, n, v)
+            let slot = newest_slot(e.table)
+            index_entry(mut e.index, e.table, slot, name_hash, field_hash)
         }
     }
 }
