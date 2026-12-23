@@ -184,6 +184,8 @@ type Inbox: send =
     | Waiting(u32)
     /// The server had no room for a request of some connection.
     | Pressed
+    /// No handler that a held reply woke is still ready to run.
+    | Silent
     | Closing(Until, Done)
 
 // ---------------------------------------------------------------------------------------
@@ -645,6 +647,9 @@ type Sending {
 
 type Live {
     id: u32,
+    /// DATA frames with bytes that came, less the replies written since: with a message in
+    /// each frame, those still to answer.
+    owed: u32,
     tx: Sender[Item],
     held: Deque[Item],
     held_bytes: u64,
@@ -665,32 +670,35 @@ type Live {
     hurried: bool,
     /// The peer's side is over: no more pieces come.
     ended: bool,
+    /// The handler has answered again since a reply was first held.
+    steady: bool,
+    /// How many replies this stream still writes singly, and how many it will after its
+    /// handler next keeps a held one waiting.
+    apart: u8,
+    lull: u8,
+    /// The last round that held a reply of this stream.
+    replied: u64,
     /// What trailers take.
     tail: u64,
     /// This stream's part of Machine.used.
-    share: u64,
-    /// DATA frames with bytes that came, less the replies written since: with a message in
-    /// each frame, those still to answer.
-    owed: u64,
-    /// The last round that held a reply of this stream, how many replies it still writes
-    /// singly, and how many it will after its handler next keeps a held one waiting.
-    replied: u64,
-    apart: u64,
-    lull: u64,
-    /// The handler has answered again since a reply was first held.
-    steady: bool
+    share: u64
 }
 
 /// Replies kept back so that those to messages already here share a write.
 type Held {
-    /// Counts the rounds: a round encodes replies, then lets the handlers run once.
+    /// Counts the rounds: a round encodes a reply of each stream, then lets the handlers run.
     round: u64,
     /// The first round of the output not yet written, and when its replies were first held.
     first: u64,
     since: u64,
-    /// When the last round ended, and whether every command that came in it was taken.
+    /// When the round began, whether every command that came in it was taken, and whether every
+    /// handler that was ready has had its turn in it.
     at: u64,
     drained: bool,
+    ran: bool,
+    /// Some while watch is to say Silent when it runs.
+    armed: Option[Sender[()]],
+    watch: Option[Task[()]],
     /// The streams with a reply in the output, and those of them answered in this round.
     streams: u64,
     again: u64,
@@ -711,7 +719,7 @@ const HELD_NS: u64 = 200000
 /// The most replies a stream writes singly after its handler kept a held one waiting. The
 /// first time it is one, as a busy machine can delay any handler, and each time in a row
 /// doubles it.
-const APART: u64 = 32
+const APART: u8 = 32
 
 const DRAIN_MAX_BYTES: u64 = 2097152
 
@@ -1572,6 +1580,10 @@ fn retired(m: Machine, i: u64) -> bool {
         && engine.state(m.c, m.pool, s.id) == Closed
 }
 
+/// The handlers an idle connection keeps room for, so that calls one at a time do not allocate it
+/// again each time.
+const KEPT_HANDLERS: u64 = 8
+
 fn sweep(mut m: Machine) {
     let mut i: u64 = 0
     while i < list.len(m.streams) {
@@ -1585,7 +1597,7 @@ fn sweep(mut m: Machine) {
     if list.len(m.streams) == 0 {
         m.streams = list.new()
     }
-    if list.len(m.handlers) == 0 {
+    if list.len(m.handlers) == 0 && list.capacity(m.handlers) > KEPT_HANDLERS {
         m.handlers = list.new()
     }
     if list.len(m.streams) == 0 && list.len(m.handlers) == 0 {
@@ -1885,9 +1897,7 @@ fn room(m: Machine) -> u64 {
 fn pump(mut m: Machine) -> bool {
     let available = room(m)
     let mut more = engine.write_credit(mut m.c, mut m.pool, available, mut m.out)
-    if list.len(m.out) != m.held.len {
-        m.held.due = true
-    }
+    let stale = list.len(m.out) != m.held.len
     // Writes taken up here that end in anything but a reply to hold.
     let mut others: u64 = 0
     loop {
@@ -2010,7 +2020,7 @@ fn pump(mut m: Machine) -> bool {
             _ => reply(done, Ok(())),
         }
     }
-    if others > 0 {
+    if m.held.streams > 0 && (stale || others > 0) {
         m.held.due = true
     }
     more
@@ -2022,8 +2032,13 @@ fn holds_reply(mut m: Machine, i: u64) -> bool {
     m.streams[i].owed = int.saturating_sub(m.streams[i].owed, 1)
     let held = m.streams[i].replied >= m.held.first
     if held {
-        m.streams[i].replied = m.held.round
-        m.held.again += 1
+        if m.streams[i].replied < m.held.round {
+            m.streams[i].replied = m.held.round
+            m.held.again += 1
+        } else {
+            // Woken handlers run in the order they woke, so the others had their turn too.
+            m.held.ran = true
+        }
         // The reply before this one came in time, or the hold would have ended with it.
         if m.streams[i].steady {
             m.streams[i].lull = 1
@@ -2046,48 +2061,53 @@ fn holds_reply(mut m: Machine, i: u64) -> bool {
     true
 }
 
-/// Whether the output waits one more round. It does only while all of it is replies to
-/// streams that were each answered again in this round and have more to answer, so no reply
-/// waits for anything but its own handler's next one, nor for a handler that waits.
-fn hold_output(mut m: Machine, t: u64) -> bool {
+/// Whether the output waits for more replies. It does only while all of it is replies to
+/// streams that were each answered again in this round, or whose handler is still ready to
+/// run, and that have more to answer. So no reply waits for anything but its own handler's
+/// next one, nor for a handler that waits.
+fn hold_output(mut m: Machine, t: u64) -> bool waits {
+    let n = m.held.streams
     if writing(m) {
         return false
     }
-    let n = m.held.streams
-    if n > 0 {
-        let begun = m.held.since > 0
-        let slow = begun && int.saturating_sub(t, m.held.at) >= HELD_NS
-        let missed = m.held.again < n
-        if !slow
-            && !missed
-            && !m.held.due
-            && list.len(m.out) < HELD_OUTPUT
-            && (!begun || int.saturating_sub(t, m.held.since) < HELD_NS) {
+    let begun = m.held.since > 0
+    let slow = begun && int.saturating_sub(t, m.held.at) >= HELD_NS
+    let waiting = m.held.again < n
+    let missed = waiting && m.held.ran
+    if !slow
+        && !missed
+        && !m.held.due
+        && list.len(m.out) < HELD_OUTPUT
+        && (!begun || int.saturating_sub(t, m.held.since) < HELD_NS)
+        && watch_handlers(mut m) {
+        m.held.len = list.len(m.out)
+        if !waiting {
             if !begun {
                 m.held.since = std.order.max(t, 1)
             }
             m.held.at = t
             m.held.again = 0
-            m.held.len = list.len(m.out)
             m.held.round += 1
             m.held.drained = false
-            return true
+            m.held.ran = false
         }
-        if slow || (missed && m.held.drained) {
-            for i in 0 .. list.len(m.streams) {
-                let last = m.streams[i].replied
-                if last >= m.held.first && (slow || last < m.held.round) {
-                    let lull = m.streams[i].lull
-                    m.streams[i].apart = lull
-                    m.streams[i].lull = std.order.min(2 * lull, APART)
-                    let empty = m.streams[i].unread == 0 && deque.len(m.streams[i].held) == 0
-                    if lull == APART || (!slow && empty) {
-                        m.streams[i].owed = 0
-                    }
+        return true
+    }
+    if slow || (missed && m.held.drained) {
+        for i in 0 .. list.len(m.streams) {
+            let last = m.streams[i].replied
+            if last >= m.held.first && (slow || last < m.held.round) {
+                let lull = m.streams[i].lull
+                m.streams[i].apart = lull
+                m.streams[i].lull = std.order.min(2 * lull, APART)
+                let empty = m.streams[i].unread == 0 && deque.len(m.streams[i].held) == 0
+                if lull == APART || (!slow && empty) {
+                    m.streams[i].owed = 0
                 }
             }
         }
     }
+    m.held.armed = None
     m.held.round += 1
     m.held.first = m.held.round
     m.held.since = 0
@@ -2096,6 +2116,49 @@ fn hold_output(mut m: Machine, t: u64) -> bool {
     m.held.len = 0
     m.held.due = false
     false
+}
+
+type WatchJob: send {
+    armed: Receiver[()],
+    tx: Sender[Inbox]
+}
+
+/// A spawned task runs after every woken one that is ready, so this one stays queued while
+/// handlers go on answering.
+fn tell_silence(take job: WatchJob) waits {
+    let WatchJob(armed: take armed, tx: take tx) = take job
+    if let Error(Empty) = channel.try_receive(armed) {
+        let _ = channel.send(tx, Silent)
+    }
+}
+
+/// Sees to it that Silent comes when the handlers have had their turn. False when no task can
+/// be started for it.
+fn watch_handlers(mut m: Machine) -> bool waits {
+    if let Some(_) = m.held.armed {
+        return true
+    }
+    end_watch(mut m)
+    let (take armed, take off): (Sender[()], Receiver[()]) = channel.new(1)
+    let job = WatchJob(armed: take off, tx: channel.sender(m.tx))
+    match task.try_spawn(m.tasks, bytes 0, take job, tell_silence) {
+        Ok(take watch) => {
+            m.held.armed = Some(take armed)
+            m.held.watch = Some(take watch)
+            true
+        },
+        Error(_) => false,
+    }
+}
+
+/// The task may wait for room in the inbox, which only this one makes.
+fn end_watch(mut m: Machine) waits {
+    m.held.armed = None
+    if let Some(take last) = replace(mut m.held.watch, None) {
+        let mut watch = take last
+        task.cancel(mut watch)
+        let _ = task.join(take watch)
+    }
 }
 
 fn put_head(
@@ -2286,6 +2349,9 @@ fn on_command[S: shareable + send](
         Widening(id, n, take ack) => ask(mut m, id, n, take ack),
         GaveBack(id, n) => returned(mut m, id, n),
         Waiting(id) => waiting(mut m, id),
+        Silent => if let Some(_) = replace(mut m.held.armed, None) {
+            m.held.ran = true
+        },
         Pressed => {
             m.pressed_until = int.saturating_add(now(m), PRESSED_NS)
         },
@@ -2334,7 +2400,7 @@ fn install_deadline(mut m: Machine, id: u32, at: u64, take expiry: Expiry) -> Re
 }
 
 fn client_keepalive(mut m: Machine, t: u64) -> Result[(), Error] {
-    if m.role != Client || m.o.keepalive_ns == 0 || engine.live_streams(m.c) == 0 {
+    if m.o.keepalive_ns == 0 || engine.live_streams(m.c) == 0 {
         m.ping_at = NEVER
         m.ping_out = None
         return Ok(())
@@ -2581,8 +2647,11 @@ fn flush(mut m: Machine, link: Link, t: u64, until: Until) -> Result[bool, Error
         if at == list.len(m.out) {
             m.write = Some(take half)
             engine.drained(mut m.c)
-            let sent = replace(mut m.out, list.new())
-            keep_output(mut m, take sent)
+            if list.capacity(m.out) <= KEPT_OUTPUT {
+                list.clear(mut m.out)
+            } else {
+                m.out = list.new()
+            }
             return Ok(true)
         }
     }
@@ -2634,11 +2703,20 @@ fn run_machine[S: shareable + send](
         // Encode application output only when this turn can hand it to the writer.
         // The deadline can discard anything still queued without rolling back HPACK.
         let more = !writing(m) && pump(mut m)
-        client_keepalive(mut m, t)?
+        if m.role == Client {
+            client_keepalive(mut m, t)?
+        }
         sweep(mut m)
+        if let Some(_) = m.held.watch {
+            if list.len(m.streams) == 0 {
+                end_watch(mut m)
+            }
+        }
         give_back(mut m)
         serve_asks(mut m)
-        let again = hold_output(mut m, t) || (flush(mut m, link, t, Never)? && more)
+        // A held reply leaves when Silent comes, so the wait below cannot keep it.
+        let again = (m.held.streams > 0 && hold_output(mut m, t) || flush(mut m, link, t, Never)?)
+            && more
         if settled(m) && !writing(m) {
             return Ok(())
         }
@@ -2650,11 +2728,13 @@ fn run_machine[S: shareable + send](
         }
         let mut received = if unfed(m) {
             give_way(mut m)
+            m.held.ran = true
             channel.try_receive(inbox)
         } else {
             return_read(mut m)
             if again {
                 give_way(mut m)
+                m.held.ran = true
                 channel.try_receive(inbox)
             } else {
                 channel.receive_until(inbox, until)
@@ -2775,6 +2855,7 @@ fn settle_writer(mut m: Machine, link: Link, inbox: Receiver[Inbox], deadline: u
 /// Ends every stream with error, writes what out holds under a grace deadline, closes the
 /// transport and ends the handlers.
 fn wind_down(mut m: Machine, take link: Link, inbox: Receiver[Inbox], error: Error) waits {
+    end_watch(mut m)
     while list.len(m.streams) > 0 {
         let last = list.len(m.streams) - 1
         if m.role == Server {
@@ -2944,6 +3025,9 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
             since: 0,
             at: 0,
             drained: false,
+            ran: false,
+            armed: None,
+            watch: None,
             streams: 0,
             again: 0,
             len: 0,

@@ -145,11 +145,12 @@ One connection is three tasks:
   `Written`. TLS output, and output on a supplied clock, always goes through the writer. When
   all of `out` is written, the connection task calls `engine.drained`.
 - A server's replies to messages that have already arrived share a write. The connection task
-  keeps `out` for another run of the ready handlers only while all of it is replies to streams
-  that each answered again in the last run and have more messages here, it is under 4 KiB, and
-  the first reply in it is under 200 µs old. A stream whose handler did not answer in its run,
-  or took 200 µs, writes its next reply singly, then two, up to 32 while that repeats. Clients
-  never keep output back.
+  keeps `out` only while handlers are still ready to run and all of it is replies to streams
+  that have more messages here, it is under 4 KiB, and the first reply in it is under 200 µs
+  old. A task queued behind the ready handlers tells it when they have had their turn, so no
+  timer is set. A stream whose handler did not answer in its turn, or took 200 µs, writes its
+  next reply singly, then two, up to 32 while that repeats. A reply with no further message
+  here is never kept, and clients never keep output back.
 - `respond`, `write` and `finish` each wait for the connection task and can each cost a write
   to the transport. `finish_with(s, head, body, trailers)` hands over everything left of a
   message at once, so a response that fits the windows and `out_max` leaves in one write.

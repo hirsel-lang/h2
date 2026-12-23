@@ -567,7 +567,12 @@ const NAP: u8 = 119
 
 const NAP_NS: u64 = 2000000000
 
-type Way: key = Simulated | Clear | Secure
+/// Relayed is Secure with a relay that counts the records the server sends.
+type Way: key = Simulated | Clear | Secure | Relayed
+
+fn encrypted(way: Way) -> bool {
+    way == Secure || way == Relayed
+}
 
 type Echo: shareable + send {
     clock: Clock,
@@ -628,7 +633,7 @@ fn serve_echo(take job: EchoServer) -> Result[(), Error] waits {
     ) = take job
     let mut listener = take l
     let mut certified: List[std.https.Identity] = list.new()
-    if way == Secure {
+    if encrypted(way) {
         let v = provide.random(6455)
         let from = option.unwrap(std.time.from_unix_ms(0))
         let to = option.unwrap(std.time.from_unix_ms(4102444800000))
@@ -654,7 +659,7 @@ fn serve_echo(take job: EchoServer) -> Result[(), Error] waits {
         clock,
         take reports,
         limits,
-        way == Secure,
+        encrypted(way),
         take r,
         take w,
         take o,
@@ -668,7 +673,78 @@ fn serve_echo(take job: EchoServer) -> Result[(), Error] waits {
 type EchoPeer {
     r: ReadHalf,
     w: WriteHalf,
-    server: Task[Result[(), Error]]
+    server: Task[Result[(), Error]],
+    relay: Option[Task[u64]]
+}
+
+type RelayJob: send {
+    listener: Listener,
+    net: Net,
+    tasks: Tasks,
+    server: Addr
+}
+
+fn copy_all(take halves: (ReadHalf, WriteHalf)) waits {
+    let (take r, take w) = take halves
+    let mut from = take r
+    let mut to = take w
+    loop {
+        let mut data: Bytes = list.with_capacity(65536)
+        match host.recv_bounded(mut from, mut data, 65536, Never) {
+            Ok(n) if n > 0 => if let Error(_) = put(mut to, data) {
+                return
+            },
+            _ => return,
+        }
+    }
+}
+
+/// Passes one connection on to server and returns how many TLS records of type
+/// application_data (RFC 8446 §5.1) the server sent. A write of up to 16 KiB is one record.
+fn count_records(take job: RelayJob) -> u64 waits {
+    let RelayJob(listener: take l, net: n, tasks, server) = take job
+    let mut listener = take l
+    let Ok((take near, _)) = host.accept(mut listener, Never) else {
+        return 0
+    }
+    let Ok(take far) = host.connect(n, server, Never) else {
+        return 0
+    }
+    let (take near_read, take near_write) = net.split(take near)
+    let (take far_read, take far_write) = net.split(take far)
+    let mut up = task.spawn(tasks, bytes 262144, (take near_read, take far_write), copy_all)
+    let mut from = take far_read
+    let mut to = take near_write
+    let mut records = 0u64
+    let mut header: Bytes = list.new()
+    let mut left = 0u64
+    loop {
+        let mut data: Bytes = list.with_capacity(65536)
+        match host.recv_bounded(mut from, mut data, 65536, Never) {
+            Ok(n) if n > 0 => {},
+            _ => break,
+        }
+        for i in 0u64 .. list.len(data) {
+            if left > 0 {
+                left -= 1
+                continue
+            }
+            list.push(mut header, data[i])
+            if list.len(header) == 5 {
+                if header[0] == 23 {
+                    records += 1
+                }
+                left = (int.widen(header[3]) : u64) * 256 + (int.widen(header[4]) : u64)
+                list.clear(mut header)
+            }
+        }
+        if let Error(_) = put(mut to, data) {
+            break
+        }
+    }
+    task.cancel(mut up)
+    let _ = task.join(take up)
+    records
 }
 
 /// A peer of an echo server whose connection has a fixed MiB for all it queues.
@@ -691,10 +767,23 @@ fn echo_peer(
         EchoServer(listener: take listener, clock, tasks, o: take o, size, roots: take tell, way),
         serve_echo,
     )
-    let Ok(take socket) = host.connect(n, addr, Never) else {
+    let mut door = addr
+    let relay = if way == Relayed {
+        let (take near, at) = listen_law(n)?
+        door = at
+        Some(task.spawn(
+            tasks,
+            bytes 1048576,
+            RelayJob(listener: take near, net: n, tasks, server: addr),
+            count_records,
+        ))
+    } else {
+        None
+    }
+    let Ok(take socket) = host.connect(n, door, Never) else {
         return Error("the peer could not connect")
     }
-    let (take r, take w) = if way == Secure {
+    let (take r, take w) = if encrypted(way) {
         let Ok(take pem) = channel.receive(told) else {
             return Error("the server made no certificate")
         }
@@ -705,7 +794,7 @@ fn echo_peer(
     } else {
         net.split(take socket)
     }
-    Ok(EchoPeer(r: take r, w: take w, server: take server))
+    Ok(EchoPeer(r: take r, w: take w, server: take server, relay: take relay))
 }
 
 /// Preface with every window open, then an open POST-less request on each stream.
@@ -804,17 +893,15 @@ fn a_reply_leaves_while_its_handler_waits_and_another_stream_is_busy(
     first_reply_leaves(tasks, n, clock, Secure)
 }
 
-// The network cuts every write and every read at a length it picks, so one burst's reads say
-// little. A reply written alone needs a read of its own though, and over 16 bursts of 16
-// messages, each burst past the eight pieces a stream's channel takes, the replies need fewer
-// than three reads for four.
+// 16 bursts of 16 messages, each past the eight pieces a stream's channel takes. A reply of
+// its own is a record of its own, so replies that never shared a write would take 256 records.
 @test
-fn replies_to_messages_already_here_share_writes(tasks: Tasks) -> Result[(), String] waits {
-    let world = law_world_with(
-        tasks,
-        std.sim.net.Config(queue_bytes: 65536, fragment_bytes: 65536, latency_ns: 0),
-    )
-    let mut p = echo_peer(tasks, world.net, world.clock, Simulated, 20)?
+fn replies_to_messages_already_here_share_writes(
+    tasks: Tasks,
+    n: Net,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let mut p = echo_peer(tasks, n, clock, Relayed, 20)?
     if let Error(_) = put(mut p.w, echo_start(1)) {
         return Error("the peer could not write its request")
     }
@@ -823,28 +910,27 @@ fn replies_to_messages_already_here_share_writes(tasks: Tasks) -> Result[(), Str
     for i in 0u8 .. 16 {
         list.append(mut burst, message(1, i))
     }
-    let mut reads = 0u64
     for turn in 0u64 .. 16 {
         if let Error(_) = put(mut p.w, burst) {
             return Error("the peer could not write its messages")
         }
-        let mut got: Bytes = list.with_capacity(65536)
-        while list.len(got) < 16 * 29 {
-            match host.recv_bounded(mut p.r, mut got, 65536, Never) {
-                Ok(n) if n > 0 => {
-                    reads += 1
-                },
-                _ => return Error("the connection ended after \(list.len(got)) bytes"),
-            }
-        }
-        for i in 0u64 .. 16 {
-            if got[29 * i + 3] != 0 || got[29 * i + 9] != int.truncate(i) {
+        for i in 0u8 .. 16 {
+            let (_, byte) = next_reply(mut p, 20)?
+            if byte != i {
                 return Error("reply \(i) of burst \(turn) is wrong")
             }
         }
     }
-    if reads >= 192 {
-        return Error("256 replies took \(reads) reads")
+    let EchoPeer(r: take r, w: take w, relay: take relay, ..) = take p
+    drop((take r, take w))
+    let Some(take counting) = take relay else {
+        return Error("no relay")
+    }
+    let Ok(records) = task.join(take counting) else {
+        return Error("the relay failed")
+    }
+    if records >= 128 {
+        return Error("256 replies took \(records) records")
     }
     Ok(())
 }
@@ -887,7 +973,7 @@ fn slow_echo(
             return Error("the stream did not end after its last reply")
         }
     }
-    let EchoPeer(r: take r, w: take w, server: take server) = take p
+    let EchoPeer(r: take r, w: take w, server: take server, ..) = take p
     let _ = (take r, take w)
     match task.join(take server) {
         Ok(Ok(())) => Ok(()),
