@@ -3495,7 +3495,14 @@ fn widened_room_is_back_when_the_handler_ends(tasks: Tasks, n: Net) -> Result[()
     }
     // A connection that ends with its handler widened gives everything back too.
     expect_order(mut a, id, true, b"8", b'y', "the last round borrows everything")?
-    let _ = take a
+    let RoomPeer(read: take read, write: take write) = take a
+    if let Error(
+        _,
+    ) = std.net.finish(take write, take read, world.clock, host.mono_ns(world.clock) + SECOND) {
+        return Error("the server did not close the connection holding the loan")
+    }
+    // The unit reaps the handler after closing the socket.
+    advance(world, 0)
     let mut b = room_peer(world.net, rooms.addr)?
     expect_order(mut b, 1, true, b"8", b'y', "after a connection ended")?
     let _ = take b
