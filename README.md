@@ -129,24 +129,26 @@ One connection is three tasks:
 ```
  Client / Stream handles ── commands ──┐
                                        ▼
- reader task ── raw chunks ──▶  connection task  ── out buffers ──▶ writer task
- (owns ReadHalf)                (owns engine.Connection,            (owns WriteHalf)
-                                 the timers and every stream)
+ reader task ─── ReadHalf ───▶  connection task  ── what the ─────▶ writer task
+ (waits for input)              (owns engine.Connection,  socket    (waits for room)
+                                 the timers and every     did not
+                                 stream)                  take
 ```
 
-- The reader passes raw byte chunks (at most `read_chunk`) into the connection inbox. The
-  connection task calls `engine.receive` on them, so the parser lives with the state it
-  checks. A stream's DATA is copied once, into that stream's bounded channel.
-- The connection budget funds one read buffer. The reader fills it, and the connection task
-  hands it back after `engine.receive`, so the reader reads again only when the last chunk
-  is consumed and allocates nothing from `io_bytes`.
-- The writer writes one `out` buffer at a time and reports `Written`. When nothing is queued
-  for it, the connection task calls `engine.drained`.
+- The reader waits until the socket has input, then lends the connection task its
+  `ReadHalf`. The connection task reads at most `read_chunk` bytes into the one read buffer
+  its budget funds and calls `engine.receive` on them, so the parser lives with the state it
+  checks. It returns the half once those bytes are consumed. A stream's DATA is copied once,
+  into that stream's bounded channel.
+- The connection task writes `out` to a cleartext socket itself. Only when the socket does
+  not take all of it does the writer get the `WriteHalf` and the rest, and it reports
+  `Written`. TLS output, and output on a supplied clock, always goes through the writer. When
+  all of `out` is written, the connection task calls `engine.drained`.
 - `respond`, `write` and `finish` each wait for the connection task and can each cost a write
   to the transport. `finish_with(s, head, body, trailers)` hands over everything left of a
   message at once, so a response that fits the windows and `out_max` leaves in one write.
-- The inbox (`inbox_cap`) and each stream channel (`stream_cap`) are bounded. A chunk that
-  is not yet consumed stops the reader, and TCP pushes back on the peer. A stream's receive
+- The inbox (`inbox_cap`) and each stream channel (`stream_cap`) are bounded. Input that
+  is not yet consumed stops the reads, and TCP pushes back on the peer. A stream's receive
   window is returned only when its consumer takes the bytes with `next`, which copies them
   into the consumer's budget, so the connection never pays for more than its window. A server
   handler gets the last piece of a request as it came.
@@ -348,6 +350,8 @@ these with `handler_timeout_ns`: the deadline of a stream ends its handler and i
     connection's budget.
   - A shared body up to sixteen times `handler_bytes` arrives whole through the default
     options, and resumes each time the peer reopens its windows.
+  - On the host's clock and real loopback TCP, an 8 MiB body that is one write arrives
+    whole although the peer starts to read late.
   - A server-side cancel racing the client's in-flight DATA and trailers leaves the
     connection serving its next stream.
   - A handler that fails gets the configured `on_handler_failure` response at once, as

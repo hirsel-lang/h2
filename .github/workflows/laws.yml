@@ -23,9 +23,10 @@ jobs:
       seed: bootstrap-ccd1dfb6
       seed-sha256: abe861cc137cd7ad2eec7a57b116a369d14a0bf628766b9a5f2a165c847eb50d
       tests: |
-        . --grant Tasks --grant Cores=2 --grant Net
+        . --grant Tasks --grant Cores=2 --grant Net --grant Clock
       package-store: vendor
       required: |
+        hirsel.ai/h2@4/conn/a_body_larger_than_the_socket_takes_arrives_whole_on_the_host_clock
         hirsel.ai/h2@4/conn/a_burst_past_the_limit_is_refused_whatever_the_reader_budget
         hirsel.ai/h2@4/conn/a_cancel_racing_in_flight_trailers_keeps_the_connection
         hirsel.ai/h2@4/conn/a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes
@@ -110,7 +111,7 @@ jobs:
         hirsel.ai/h2@4/laws/rfc7541_c4_requests_with_huffman_decode_and_encode
         hirsel.ai/h2@4/laws/rfc7541_c5_responses_without_huffman_decode
         hirsel.ai/h2@4/laws/rfc7541_c6_responses_with_huffman_decode_and_encode
-      floors: '{". --grant Tasks --grant Cores=2 --grant Net": 84}'
+      floors: '{". --grant Tasks --grant Cores=2 --grant Net --grant Clock": 85}'
 
   consumer:
     runs-on: ubuntu-24.04

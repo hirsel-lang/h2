@@ -1,10 +1,10 @@
 //! Concurrent HTTP/2 client and server connection drivers over byte streams.
 
-// The HTTP/2 drivers (H2-DESIGN §4.5): one connection is three tasks. The reader owns the
-// ReadHalf and sends raw chunks to the connection task; the connection task owns the
-// engine.Connection, feeds each chunk to engine.receive until NeedMore and forwards stream
-// events to per-stream bounded channels; the writer owns the WriteHalf and writes the
-// connection task's out buffers one at a time. Module conn extends core conn (D1): it
+// The HTTP/2 drivers (H2-DESIGN §4.5): one connection is three tasks. The reader waits for
+// input and lends the connection task the ReadHalf; the connection task owns the
+// engine.Connection, feeds what it reads to engine.receive until NeedMore, forwards stream
+// events to per-stream bounded channels and writes its out buffer; the writer gets the
+// WriteHalf and what the socket did not take. Module conn extends core conn (D1): it
 // declares none of new, client, send, try_send, receive, try_receive or receive_until.
 // ---------------------------------------------------------------------------------------
 // Configuration and errors.
@@ -41,11 +41,11 @@ pub type Options: send {
     task_bytes: u64,
     /// The reader's and the writer's budgets.
     io_bytes: u64,
-    /// The largest chunk the reader passes on.
+    /// The most one read takes from the socket.
     read_chunk: u64,
     /// The engine output held for the writer before DATA stops being written.
     out_max: u64,
-    /// The connection inbox: reader chunks and stream commands.
+    /// The connection inbox: the lent halves and stream commands.
     inbox_cap: u64,
     /// Pieces queued on one stream's channel before the connection task holds them.
     stream_cap: u64,
@@ -164,11 +164,10 @@ type Ending: send =
     | SendRest(hpack.Fields, hpack.Fields)
 
 type Inbox: send =
-    ReadReady
-    | Chunk(Bytes)
-    | Eof
+/// The socket has something to read, or has ended.
+    Readable(ReadHalf)
     | ReadFailed(NetError)
-    | Written(Result[Bytes, NetError])
+    | Written(WriteHalf, Result[Bytes, NetError])
     | Opening(hpack.Fields, bool, Until, Sender[Result[Stream, Error]])
     | Writing(u32, Bytes, Ending, Done)
     | Consumed(u32, u64)
@@ -468,25 +467,26 @@ pub fn close(take c: Connection, until: Until) -> Result[(), Error] waits {
 // The reader and the writer.
 type ReadJob: send {
     read: ReadHalf,
-    chunk: u64,
     tx: Sender[Inbox],
-    buffers: Receiver[Bytes]
+    halves: Receiver[ReadHalf]
 }
 
+/// Output the socket did not take at once: body from at on.
 type WritePacket: send {
+    write: WriteHalf,
     body: Bytes,
+    at: u64,
     until: Until
 }
 
 type WriteJob: send {
-    write: WriteHalf,
     tx: Sender[Inbox],
     rx: Receiver[WritePacket]
 }
 
 type Link {
-    reader: Task[ReadHalf],
-    writer: Task[WriteHalf],
+    reader: Task[Option[ReadHalf]],
+    writer: Task[Option[WriteHalf]],
     output: Sender[WritePacket]
 }
 
@@ -497,44 +497,28 @@ fn net_error(error: NetError) -> Error {
     }
 }
 
-fn read_loop(take job: ReadJob) -> ReadHalf waits {
-    let ReadJob(read: take start, chunk, tx: take tx, buffers: take buffers) = take job
+/// Waits for the peer without a buffer and lends the connection task the half to read with,
+/// so queued input cannot exhaust any budget but the connection's.
+fn read_loop(take job: ReadJob) -> Option[ReadHalf] waits {
+    let ReadJob(read: take start, tx: take tx, halves: take halves) = take job
     let mut read = take start
     loop {
-        // Park with zero read buffer allocated while the peer is idle.
         match host.recv_ready(mut read, Never) {
             Ok(()) => {},
-            Error(Aborted) => break,
+            Error(Aborted) => return Some(take read),
             Error(error) => {
                 let _ = channel.send(tx, ReadFailed(error))
-                break
+                return Some(take read)
             },
         }
-        if let Error(_) = channel.send(tx, ReadReady) {
-            break
+        if let Error(_) = channel.send(tx, Readable(take read)) {
+            return None
         }
-        // The connection task funds the read buffer and hands it in on demand.
-        // The reader allocates nothing, so queued chunks cannot exhaust io_bytes.
-        let Ok(take buffer) = channel.receive(buffers) else {
-            break
+        let Ok(take back) = channel.receive(halves) else {
+            return None
         }
-        let mut data: Bytes = take buffer
-        match host.recv_bounded(mut read, mut data, chunk, Never) {
-            Ok(0) => {
-                let _ = channel.send(tx, Eof)
-                break
-            },
-            Ok(_) => if let Error(_) = channel.send(tx, Chunk(take data)) {
-                break
-            },
-            Error(Aborted) => break,
-            Error(error) => {
-                let _ = channel.send(tx, ReadFailed(error))
-                break
-            },
-        }
+        read = take back
     }
-    take read
 }
 
 fn write_all(mut w: WriteHalf, b: Bytes, until: Until) -> Result[(), NetError] waits {
@@ -552,45 +536,39 @@ fn write_all(mut w: WriteHalf, b: Bytes, until: Until) -> Result[(), NetError] w
     Ok(())
 }
 
-fn write_loop(take job: WriteJob) -> WriteHalf waits {
-    let WriteJob(write: take start, tx: take tx, rx: take rx) = take job
-    let mut half = take start
-    while let Ok(WritePacket(body: take b, until)) = channel.receive(rx) {
-        match write_all(mut half, b, until) {
-            Ok(()) => {
-                if let Error(_) = channel.send(tx, Written(Ok(take b))) {
-                    break
-                }
-            },
-            Error(error) => {
-                let _ = channel.send(tx, Written(Error(error)))
-                break
-            },
+fn write_loop(take job: WriteJob) -> Option[WriteHalf] waits {
+    let WriteJob(tx: take tx, rx: take rx) = take job
+    while let Ok(WritePacket(write: take w, body: take b, at, until)) = channel.receive(rx) {
+        let mut half = take w
+        let result: Result[
+            Bytes,
+            NetError,
+        ] = match write_all(mut half, list.slice(b, at, list.len(b)), until) {
+            Ok(()) => Ok(take b),
+            Error(Aborted) => return Some(take half),
+            Error(error) => Error(error),
+        }
+        if let Error(_) = channel.send(tx, Written(take half, take result)) {
+            break
         }
     }
-    take half
+    None
 }
 
 fn start_link(
     tasks: Tasks,
     o: Options,
     tx: Sender[Inbox],
-    take buffers: Receiver[Bytes],
+    take halves: Receiver[ReadHalf],
     take r: ReadHalf,
-    take w: WriteHalf,
 ) -> Result[Link, Error] {
     let (take output, take packets): (Sender[WritePacket], Receiver[WritePacket]) = channel.new(1)
-    let job = ReadJob(
-        read: take r,
-        chunk: o.read_chunk,
-        tx: channel.sender(tx),
-        buffers: take buffers,
-    )
+    let job = ReadJob(read: take r, tx: channel.sender(tx), halves: take halves)
     let reader = match task.try_spawn(tasks, bytes o.io_bytes, take job, read_loop) {
         Ok(take t) => take t,
         Error((e, _)) => return Error(NoRoom(e)),
     }
-    let wjob = WriteJob(write: take w, tx: channel.sender(tx), rx: take packets)
+    let wjob = WriteJob(tx: channel.sender(tx), rx: take packets)
     let writer = match task.try_spawn(tasks, bytes o.io_bytes, take wjob, write_loop) {
         Ok(take t) => take t,
         Error((e, _)) => return Error(NoRoom(e)),
@@ -603,26 +581,46 @@ fn start_link(
 /// socket is released.
 fn finish_link(
     take link: Link,
-    writer_idle: bool,
+    take held_read: Option[ReadHalf],
+    take held_write: Option[WriteHalf],
+    inbox: Receiver[Inbox],
     secured: bool,
     clock: Clock,
     deadline: u64,
 ) waits {
     let Link(reader: take r, writer: take w, output: take tx) = take link
     let _ = take tx
+    let mut read = take held_read
+    let mut write = take held_write
     let mut reader = take r
     task.cancel(mut reader)
     let mut writer = take w
-    if !writer_idle {
+    if let None = write {
         task.cancel(mut writer)
     }
-    let read = task.join(take reader)
-    let wrote = task.join(take writer)
+    if let Ok(Some(take half)) = task.join(take reader) {
+        read = Some(take half)
+    }
+    if let Ok(Some(take half)) = task.join(take writer) {
+        write = Some(take half)
+    }
+    // A half can be on its way back.
+    while let Ok(take command) = channel.try_receive(inbox) {
+        match take command {
+            Readable(take half) => {
+                read = Some(take half)
+            },
+            Written(take half, _) => {
+                write = Some(take half)
+            },
+            take other => refuse(take other),
+        }
+    }
     if secured {
         return
     }
-    if let Ok(take read_half) = take read {
-        if let Ok(take write_half) = take wrote {
+    if let Some(take read_half) = take read {
+        if let Some(take write_half) = take write {
             let _ = std.net.finish(take write_half, take read_half, clock, deadline)
         }
     }
@@ -753,7 +751,8 @@ type Machine {
     pool: engine.StreamPool,
     scratch: engine.Scratch,
     out: Bytes,
-    flight: bool,
+    /// None while the writer has a packet.
+    write: Option[WriteHalf],
     secured: bool,
     streams: List[Live],
     handlers: List[Handler],
@@ -778,14 +777,15 @@ type Machine {
     tasks: Tasks,
     clock: Clock,
     tx: Sender[Inbox],
-    /// Hands a read buffer to the reader on ReadReady; None when idle.
-    spare: Sender[Bytes],
+    /// The half the reader lent, and the way back to it. The reader waits for it.
+    read: Option[ReadHalf],
+    lent_read: Sender[ReadHalf],
+    /// None when idle.
     read_buf: Option[Bytes],
     read_cap: u64,
     /// The rest of a read whose first streams are being answered, and where it starts.
-    /// The reader gets no buffer meanwhile, so no later bytes can overtake it.
+    /// Nothing is read meanwhile, so no later bytes can overtake it.
     rest: Option[(Bytes, u64)],
-    read_waiting: bool,
     tick_at: u64,
     settings_at: u64,
     ping_at: u64,
@@ -1817,10 +1817,6 @@ fn take_chunk[S: shareable + send](
             m.read_buf = Some(take buffer)
         }
     }
-    if m.read_waiting {
-        m.read_waiting = false
-        give_read_buffer(mut m)
-    }
     fed
 }
 
@@ -1836,10 +1832,10 @@ fn room(m: Machine) -> u64 {
 
 /// Writes queued heads, DATA and trailers in RFC 9218 priority order (8 urgencies, H2O's
 /// high/low split): non-incremental streams finish lowest-id first; incremental streams
-/// interleave by one frame quantum at a time.
-fn pump(mut m: Machine) {
+/// interleave by one frame quantum at a time. Returns true if more waits for room in out.
+fn pump(mut m: Machine) -> bool {
     let available = room(m)
-    let _ = engine.write_credit(mut m.c, mut m.pool, available, mut m.out)
+    let mut more = engine.write_credit(mut m.c, mut m.pool, available, mut m.out)
     loop {
         let Some(id) = engine.next_scheduled(mut m.c, mut m.pool) else {
             break
@@ -1885,6 +1881,7 @@ fn pump(mut m: Machine) {
                     ending: take ending,
                     done: take done,
                 ))
+                more = true
                 break
             }
             if pos < end && engine.send_room(m.c, m.pool, id) == 0 {
@@ -1933,6 +1930,7 @@ fn pump(mut m: Machine) {
                         if engine.send_room(m.c, m.pool, id) == 0 {
                             engine.unschedule_stream(mut m.c, mut m.pool, id)
                         } else if n == 0 {
+                            more = true
                             break
                         }
                         continue
@@ -1951,6 +1949,7 @@ fn pump(mut m: Machine) {
             _ => reply(done, Ok(())),
         }
     }
+    more
 }
 
 fn put_head(
@@ -1979,23 +1978,70 @@ fn local_ended(m: Machine, id: u32) -> bool {
 
 /// Takes or allocates the on-demand read buffer, starting at min(4 KiB, read_chunk) and
 /// growing up to read_chunk while active.
-fn give_read_buffer(mut m: Machine) {
-    let target = if m.read_cap == 0 {
-        let initial = std.order.min(INIT_READ_BUF, m.o.read_chunk)
-        m.read_cap = initial
-        initial
-    } else {
-        m.read_cap
+fn read_buffer(mut m: Machine) -> Bytes {
+    if m.read_cap == 0 {
+        m.read_cap = std.order.min(INIT_READ_BUF, m.o.read_chunk)
     }
-    let buf = match replace(mut m.read_buf, None) {
+    match replace(mut m.read_buf, None) {
         Some(take b) => {
             let mut reused = take b
             list.clear(mut reused)
             take reused
         },
-        None => list.with_capacity(target),
+        None => list.with_capacity(m.read_cap),
     }
-    let _ = channel.try_send(m.spare, take buf)
+}
+
+/// How long a read may take after its half was ready. It does not wait then, unless the host
+/// was wrong.
+const READ_NS: u64 = 1000000
+
+/// Reads with a lent half: what arrived, empty at the peer's end, or None when nothing had.
+fn read_lent(mut m: Machine, mut half: ReadHalf) -> Result[Option[Bytes], NetError] waits {
+    let until = At(m.clock, int.saturating_add(now(m), READ_NS))
+    let mut data = read_buffer(mut m)
+    match host.recv_bounded(mut half, mut data, m.o.read_chunk, until) {
+        Ok(_) => Ok(Some(take data)),
+        Error(TimedOut) => {
+            m.read_buf = Some(take data)
+            Ok(None)
+        },
+        Error(error) => Error(error),
+    }
+}
+
+/// Returns a lent half to the reader, which waits for the next bytes.
+fn return_read(mut m: Machine) {
+    if let Some(take half) = replace(mut m.read, None) {
+        let _ = channel.try_send(m.lent_read, take half)
+    }
+}
+
+/// Reads with the half the reader lent, and feeds what came.
+fn read_some[S: shareable + send](
+    mut m: Machine,
+    serving: Option[Serving[S]],
+    take lent: ReadHalf,
+) -> Result[Step, Error] waits {
+    let mut half = take lent
+    let got = read_lent(mut m, mut half)
+    m.read = Some(take half)
+    match take got {
+        Ok(Some(take data)) => {
+            if list.len(data) == 0 {
+                let end: Result[(), Error] = match m.peer_goaway {
+                    Some(_) => Ok(()),
+                    None if m.role == Server => Ok(()),
+                    None => Error(Closed),
+                }
+                return Ok(Stop(end))
+            }
+            take_chunk(mut m, serving, take data, 0, PART_STREAMS)?
+            Ok(Go)
+        },
+        Ok(None) => Ok(Go),
+        Error(error) => Error(net_error(error)),
+    }
 }
 
 fn on_command[S: shareable + send](
@@ -2004,29 +2050,12 @@ fn on_command[S: shareable + send](
     take command: Inbox,
 ) -> Result[Step, Error] waits {
     match take command {
-        ReadReady => if unfed(m) {
-            m.read_waiting = true
-        } else {
-            give_read_buffer(mut m)
+        Readable(take lent) => {
+            return read_some(mut m, serving, take lent)
         },
-        Chunk(take data) => take_chunk(mut m, serving, take data, 0, PART_STREAMS)?,
-        Eof => {
-            let end: Result[(), Error] = match m.peer_goaway {
-                Some(_) => Ok(()),
-                None if m.role == Server => Ok(()),
-                None => Error(Closed),
-            }
-            return Ok(Stop(end))
-        },
-        ReadFailed(error) => {
-            // What arrived before the failure still counts.
-            if let Some((take data, at)) = replace(mut m.rest, None) {
-                take_chunk(mut m, serving, take data, at, NEVER)?
-            }
-            return Error(net_error(error))
-        },
-        Written(take result) => {
-            m.flight = false
+        ReadFailed(error) => return Error(net_error(error)),
+        Written(take half, take result) => {
+            m.write = Some(take half)
             match take result {
                 Ok(take sent) => {
                     engine.drained(mut m.c)
@@ -2378,18 +2407,51 @@ fn keep_output(mut m: Machine, take sent: Bytes) {
     }
 }
 
-/// Hands out to the writer when it is idle.
-fn flush(mut m: Machine, link: Link, until: Until) -> Result[(), Error] {
-    if m.flight || list.len(m.out) == 0 {
-        return Ok(())
+/// Writes out. A cleartext socket is tried here first, and the writer gets what it does not
+/// take. TLS always goes to the writer: a send cut short can leave ciphertext behind that
+/// only a later send would flush. On a supplied clock a past deadline sends nothing.
+/// Returns true if all of out went here, so no Written follows.
+fn flush(mut m: Machine, link: Link, t: u64, until: Until) -> Result[bool, Error] waits {
+    if list.len(m.out) == 0 {
+        return Ok(false)
+    }
+    let Some(take idle) = replace(mut m.write, None) else {
+        return Ok(false)
+    }
+    let mut half = take idle
+    let mut at: u64 = 0
+    if !m.secured {
+        match host.send_pair(mut half, m.out, b"", At(m.clock, t)) {
+            Ok(n) => {
+                at = n
+            },
+            Error(TimedOut) => {},
+            Error(error) => {
+                m.write = Some(take half)
+                list.clear(mut m.out)
+                return Error(net_error(error))
+            },
+        }
+        if at == list.len(m.out) {
+            m.write = Some(take half)
+            engine.drained(mut m.c)
+            let sent = replace(mut m.out, list.new())
+            keep_output(mut m, take sent)
+            return Ok(true)
+        }
     }
     let body = replace(mut m.out, list.new())
-    match channel.try_send(link.output, WritePacket(body: take body, until)) {
-        Ok(()) => {
-            m.flight = true
-            Ok(())
-        },
+    match channel.try_send(link.output, WritePacket(write: take half, body: take body, at, until)) {
+        Ok(()) => Ok(false),
         Error(_) => Error(Closed),
+    }
+}
+
+/// The writer has a packet.
+fn writing(m: Machine) -> bool {
+    match m.write {
+        Some(_) => false,
+        None => true,
     }
 }
 
@@ -2425,15 +2487,13 @@ fn run_machine[S: shareable + send](
         on_time(mut m, t)?
         // Encode application output only when this turn can hand it to the writer.
         // The deadline can discard anything still queued without rolling back HPACK.
-        if !m.flight {
-            pump(mut m)
-        }
+        let more = !writing(m) && pump(mut m)
         client_keepalive(mut m, t)?
         sweep(mut m)
         give_back(mut m)
         serve_asks(mut m)
-        flush(mut m, link, Never)?
-        if settled(m) && !m.flight {
+        let again = flush(mut m, link, t, Never)? && more
+        if settled(m) && !writing(m) {
             return Ok(())
         }
         let wake = next_wake(m)
@@ -2446,7 +2506,13 @@ fn run_machine[S: shareable + send](
             give_way(mut m)
             channel.try_receive(inbox)
         } else {
-            channel.receive_until(inbox, until)
+            return_read(mut m)
+            if again {
+                give_way(mut m)
+                channel.try_receive(inbox)
+            } else {
+                channel.receive_until(inbox, until)
+            }
         }
         t = now(m)
         m.fed = 0
@@ -2459,7 +2525,7 @@ fn run_machine[S: shareable + send](
                     Go => {},
                     Stop(take end) => return take end,
                 },
-                Error(Empty) if m.fed > 1 && !m.flight => {
+                Error(Empty) if m.fed > 1 && !writing(m) => {
                     m.fed = 0
                     answered = true
                     give_way(mut m)
@@ -2501,45 +2567,60 @@ fn refuse(take command: Inbox) {
 
 /// Lets the writer finish what it holds and what out holds until deadline, while draining
 /// unread peer input so a blocked peer can finish writing and read our GOAWAY before the
-/// socket closes; true when the writer is idle.
-fn settle_writer(mut m: Machine, link: Link, inbox: Receiver[Inbox], deadline: u64) -> bool waits {
+/// socket closes.
+fn settle_writer(mut m: Machine, link: Link, inbox: Receiver[Inbox], deadline: u64) waits {
     let mut drained_bytes: u64 = 0
     m.rest = None
-    if m.read_waiting {
-        m.read_waiting = false
-        give_read_buffer(mut m)
-    }
     loop {
-        if !m.flight {
+        if !writing(m) {
             if list.len(m.out) == 0 {
-                return true
+                return
             }
+            let t = now(m)
             let until = At(m.clock, deadline)
-            if let Error(_) = flush(mut m, link, until) {
-                return true
+            if let Error(_) = flush(mut m, link, t, until) {
+                return
+            }
+            continue
+        }
+        if drained_bytes < DRAIN_MAX_BYTES {
+            if let Some(take lent) = replace(mut m.read, None) {
+                let mut half = take lent
+                let got = read_lent(mut m, mut half)
+                m.read = Some(take half)
+                match take got {
+                    Ok(Some(take data)) => {
+                        let n = list.len(data)
+                        m.read_buf = Some(take data)
+                        drained_bytes = if n == 0 {
+                            DRAIN_MAX_BYTES
+                        } else {
+                            drained_bytes + n
+                        }
+                    },
+                    Ok(None) => {},
+                    Error(_) => {
+                        drained_bytes = DRAIN_MAX_BYTES
+                    },
+                }
+                if drained_bytes < DRAIN_MAX_BYTES {
+                    return_read(mut m)
+                }
             }
         }
         match channel.receive_until(inbox, At(m.clock, deadline)) {
-            Ok(Written(Ok(_))) => {
-                m.flight = false
+            Ok(Written(take half, take result)) => {
+                m.write = Some(take half)
+                if let Error(_) = take result {
+                    list.clear(mut m.out)
+                }
             },
-            Ok(Written(Error(_))) => {
-                m.flight = false
-                list.clear(mut m.out)
+            Ok(Readable(take half)) => {
+                m.read = Some(take half)
             },
-            Ok(ReadReady) => if drained_bytes < DRAIN_MAX_BYTES {
-                give_read_buffer(mut m)
-            },
-            Ok(Chunk(take data)) => {
-                drained_bytes += list.len(data)
-                let mut reused = take data
-                list.clear(mut reused)
-                m.read_buf = Some(take reused)
-            },
-            Ok(Eof) => {},
             Ok(ReadFailed(_)) => {},
             Ok(take other) => refuse(take other),
-            Error(_) => return false,
+            Error(_) => return,
         }
     }
 }
@@ -2566,12 +2647,14 @@ fn wind_down(mut m: Machine, take link: Link, inbox: Receiver[Inbox], error: Err
         },
         None => grace,
     }
-    let idle = settle_writer(mut m, link, inbox, deadline)
+    settle_writer(mut m, link, inbox, deadline)
     let finish_deadline = match error {
         Timeout => now(m),
         _ => deadline,
     }
-    finish_link(take link, idle, m.secured, m.clock, finish_deadline)
+    let read = replace(mut m.read, None)
+    let write = replace(mut m.write, None)
+    finish_link(take link, take read, take write, inbox, m.secured, m.clock, finish_deadline)
     while let Some(Handler(work: take work, ..)) = list.pop(mut m.handlers) {
         let _ = cancel_handler(m, take work)
     }
@@ -2667,9 +2750,8 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
         }
         check_expiry(engine_state, role, o.on_handler_failure)?
     }
-    // The read buffer is allocated on demand when recv_ready wakes, holding 0 B when idle.
-    let (take spare, take buffers): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
-    let link = match start_link(tasks, o, tx, take buffers, take r, take w) {
+    let (take lent_read, take halves): (Sender[ReadHalf], Receiver[ReadHalf]) = channel.new(1)
+    let link = match start_link(tasks, o, tx, take halves, take r) {
         Ok(take l) => take l,
         Error(e) => {
             if let Some(take ack) = take ready {
@@ -2709,7 +2791,7 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
         pool: take pool,
         scratch: engine.resting_scratch(),
         out: list.new(),
-        flight: false,
+        write: Some(take w),
         secured,
         streams: list.new(),
         handlers: list.new(),
@@ -2729,10 +2811,10 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
         tasks,
         clock,
         tx: take tx,
-        spare: take spare,
+        read: None,
+        lent_read: take lent_read,
         read_buf: None,
         rest: None,
-        read_waiting: false,
         read_cap: 0,
         tick_at: int.saturating_add(t, TICK_NS),
         settings_at: int.saturating_add(t, SETTINGS_TIMEOUT_NS),

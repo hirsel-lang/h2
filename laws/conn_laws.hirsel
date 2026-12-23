@@ -261,9 +261,8 @@ fn a_missed_settings_ack_closes_with_settings_timeout_at_ten_seconds(
 // §3.7): engine reactions are bounded by reaction_max (ENHANCE_YOUR_CALM, 0xb), and DATA
 // by out_max. The peer opens every window to 2^31-1, asks for 8 MiB, reads nothing, then
 // sends PINGs whose ACKs pile up.
-/// Opens the connection as a client that never reads: windows to 2^31-1, GET / on
-/// stream 1, then, once the response is under way, 200 PINGs.
-fn deaf_client(mut w: WriteHalf, clock: Clock) waits {
+/// Preface, every window opened to 2^31-1, and GET / on stream 1.
+fn wide_open_get() -> Bytes {
     let mut b: Bytes = client_preface()
     let mut settings: Bytes = list.new()
     list.push(mut settings, 0)
@@ -275,7 +274,13 @@ fn deaf_client(mut w: WriteHalf, clock: Clock) waits {
     list.append(mut b, raw_frame(8, 0, 0, increment))
     list.append(mut b, raw_frame(4, 1, 0, b""))
     list.append(mut b, raw_frame(1, 5, 1, get_head()))
-    if let Error(_) = put(mut w, b) {
+    take b
+}
+
+/// Opens the connection as a client that never reads: windows to 2^31-1, GET / on
+/// stream 1, then, once the response is under way, 200 PINGs.
+fn deaf_client(mut w: WriteHalf, clock: Clock) waits {
+    if let Error(_) = put(mut w, wide_open_get()) {
         return
     }
     host.sleep_until(clock, 1000000)
@@ -363,6 +368,7 @@ type PageServer: send {
     listener: Listener,
     clock: Clock,
     tasks: Tasks,
+    o: Options,
     page: Page
 }
 
@@ -383,27 +389,31 @@ fn page_handler(page: Page, take s: Stream) waits {
 }
 
 fn serve_page(take job: PageServer) -> Result[(), Error] waits {
-    let PageServer(listener: take l, clock, tasks, page: take page) = take job
+    let PageServer(listener: take l, clock, tasks, o: take o, page: take page) = take job
     let mut listener = take l
     let (take r, take w) = match accept_one(mut listener) {
         Ok(take halves) => take halves,
         Error(e) => return Error(Net(e)),
     }
-    serve_connection(
-        tasks,
-        clock,
-        silent_stderr(),
-        take r,
-        take w,
-        options(),
-        take page,
-        page_handler,
-    )
+    serve_connection(tasks, clock, silent_stderr(), take r, take w, take o, take page, page_handler)
 }
 
-fn read_page(mut r: ReadHalf, mut w: WriteHalf, size: u64) -> Result[(), String] waits {
+fn page(size: u64) -> Page {
+    let mut body: Bytes = list.with_capacity(size)
+    for i in 0u64 .. size {
+        list.push(mut body, page_byte(i))
+    }
+    Page(body: take body)
+}
+
+fn read_page(
+    mut r: ReadHalf,
+    mut w: WriteHalf,
+    size: u64,
+    opened: u64,
+) -> Result[(), String] waits {
     let mut got: u64 = 0
-    let mut window: u64 = 65535
+    let mut window = opened
     loop {
         let Ok(take f) = read_frame(mut r) else {
             return Error("the connection ended at byte \(got) of \(size)")
@@ -469,10 +479,6 @@ fn a_shared_body_larger_than_the_handler_budget_arrives_whole(
             std.sim.net.Config(queue_bytes: 16384, fragment_bytes: 2048, latency_ns: 0),
         )
         let (take listener, addr) = listen_law(world.net)?
-        let mut body: Bytes = list.with_capacity(size)
-        for i in 0u64 .. size {
-            list.push(mut body, page_byte(i))
-        }
         let server = task.spawn(
             tasks,
             bytes options().task_bytes + size,
@@ -480,7 +486,8 @@ fn a_shared_body_larger_than_the_handler_budget_arrives_whole(
                 listener: take listener,
                 clock: world.clock,
                 tasks,
-                page: Page(body: take body),
+                o: options(),
+                page: page(size),
             ),
             serve_page,
         )
@@ -497,7 +504,7 @@ fn a_shared_body_larger_than_the_handler_budget_arrives_whole(
         if let Error(_) = put(mut writer, start) {
             return Error("the peer could not write its request")
         }
-        read_page(mut reader, mut writer, size)?
+        read_page(mut reader, mut writer, size, 65535)?
         let _ = (take reader, take writer)
         if let Ok(Ok(())) = task.join(take server) {} else {
             return Error("the server did not close cleanly after \(size) bytes")
@@ -505,6 +512,52 @@ fn a_shared_body_larger_than_the_handler_budget_arrives_whole(
         let _ = take world
     }
     Ok(())
+}
+
+// On the host's clock the connection writes to its socket itself and the writer gets only what
+// the socket did not take. The body is one write far larger than out_max, no input arrives to
+// wake the connection between its parts, and the peer starts to read only once the socket is
+// full. The socket takes all or nothing of a small output buffer and a part of a large one.
+fn late_reader(tasks: Tasks, n: Net, clock: Clock, out_max: u64) -> Result[(), String] waits {
+    let size: u64 = 8 * MIB
+    let (take listener, addr) = listen_law(n)?
+    let mut o = options()
+    o.out_max = out_max
+    o.handler_bytes += size
+    o.task_bytes += o.handler_bytes + 2 * out_max
+    o.max_concurrent_streams = Some(1)
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes + size,
+        PageServer(listener: take listener, clock, tasks, o: take o, page: page(size)),
+        serve_page,
+    )
+    let Ok(take socket) = host.connect(n, addr, Never) else {
+        return Error("the peer could not connect")
+    }
+    let (take r, take w) = net.split(take socket)
+    let mut reader = take r
+    let mut writer = take w
+    if let Error(_) = put(mut writer, wide_open_get()) {
+        return Error("the peer could not write its request")
+    }
+    host.sleep_until(clock, host.mono_ns(clock) + 50000000)
+    read_page(mut reader, mut writer, size, 0x7fffffff)?
+    let _ = (take reader, take writer)
+    match task.join(take server) {
+        Ok(Ok(())) => Ok(()),
+        _ => Error("the server did not close cleanly"),
+    }
+}
+
+@test
+fn a_body_larger_than_the_socket_takes_arrives_whole_on_the_host_clock(
+    tasks: Tasks,
+    n: Net,
+    clock: Clock,
+) -> Result[(), String] waits {
+    late_reader(tasks, n, clock, 65536)?
+    late_reader(tasks, n, clock, MIB)
 }
 
 // ---------------------------------------------------------------------------------------
