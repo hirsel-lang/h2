@@ -2,7 +2,7 @@ pkg_v1.Workspace(
     members: ["server"],
     root_package: Some(Package(
         name: "hirsel.ai/h2",
-        version: "5.0.0",
+        version: "5.0.1",
         min_hirsel: "0.6.0",
         description: Some(
             "HTTP/2 framing, HPACK, a connection engine, and client and connection drivers for Hirsel",

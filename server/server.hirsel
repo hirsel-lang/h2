@@ -176,7 +176,7 @@ pub fn log_failures(
         (core.Client[h2.conn.HandlerFailure], core.Inbox[h2.conn.HandlerFailure]),
         Capacity,
     ] = conn.new(8, bytes 0)
-    let (take reports, take rx) = take opened ?=> |e| h2.conn.NoRoom(e)
+    let (take reports, take rx) = opened ?=> |e| h2.conn.NoRoom(e)
     match task.try_spawn(tasks, bytes 4096, (err, clock, take rx), report_failures) {
         Ok(take worker) => Ok((take reports, take worker)),
         Error((cap, _)) => Error(h2.conn.NoRoom(cap)),
@@ -418,7 +418,7 @@ pub fn serve[X: cross, S: shareable + send](
         (core.Client[Notice], core.Inbox[Notice]),
         Capacity,
     ] = conn.new(limits.units + list.len(listeners) + 1, bytes 0)
-    let (take tx, take rx) = take opened ?=> |e| h2.conn.NoRoom(e)
+    let (take tx, take rx) = opened ?=> |e| h2.conn.NoRoom(e)
     let mut units: List[Task[bool]] = list.new()
     let mut watchers: List[Task[()]] = list.new()
     let mut members: List[Member] = list.new()
@@ -427,7 +427,7 @@ pub fn serve[X: cross, S: shareable + send](
     while let Some(take seed) = list.pop(mut pending) {
         let index = list.len(units)
         let life_pair: Result[(core.Client[()], core.Inbox[()]), Capacity] = conn.new(1, bytes 0)
-        let (take life, take ended) = take life_pair ?=> |e| h2.conn.NoRoom(e)
+        let (take life, take ended) = life_pair ?=> |e| h2.conn.NoRoom(e)
         let watch = Watch(life: take ended, events: conn.client(tx), index)
         let Ok(take watcher) = task.try_spawn(tasks, bytes 8192, take watch, watch_end) else {
             return Error(h2.conn.Closed)

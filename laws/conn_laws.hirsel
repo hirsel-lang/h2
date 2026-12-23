@@ -640,7 +640,7 @@ fn serve_echo(take job: EchoServer) -> Result[(), Error] waits {
         let mut ca = result.unwrap(std.https.run_ca(v, "h2 law CA", from, to))
         let mut names: List[std.x509_build.San] = list.new()
         list.push(mut names, Dns("h2.test"))
-        list.push(mut certified, result.unwrap(std.https.issue(mut ca, v, "h2.test", take names)))
+        list.push(mut certified, result.unwrap(std.https.issue(mut ca, v, "h2.test", names)))
         let mut pem: Bytes = list.new()
         std.https.push_roots(mut pem, ca)
         let _ = channel.send(roots, take pem)

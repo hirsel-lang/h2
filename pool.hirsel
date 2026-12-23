@@ -300,7 +300,7 @@ fn run_pool[N: cross, S: shareable + send](
         (core.Client[PoolWork], core.Inbox[PoolWork]),
         Capacity,
     ] = conn.new(2 * limits.connections + 1, bytes 0)
-    let (take to, take inbox) = take opened ?=> |e| NoRoom(e)
+    let (take to, take inbox) = opened ?=> |e| NoRoom(e)
 
     let mut live: List[Active] = list.with_capacity(limits.connections)
     let rooms = limits.bytes / LENT_SHARE
