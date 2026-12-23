@@ -180,17 +180,45 @@ fn sim_network(take link: SimLink) waits {
 
 type ServerJob: send {
     listener: Listener,
-    app: App,
-    o: h2.conn.Options
+    tasks: Tasks,
+    clock: Clock,
+    control: h2.conn.Control,
+}
+
+type Seed: cross {
+    clock: Clock,
+    tasks: Tasks,
+}
+
+fn make(take seed: Seed, _index: u64) -> Option[(h2.conn.Options, App)] waits {
+    let mut o = h2.conn.options()
+    o.task_bytes = 8388608
+    Some((take o, App(greeting: string.from("hello"), clock: seed.clock, tasks: seed.tasks)))
 }
 
 fn run_server(take job: ServerJob) -> Result[(), h2.conn.Error] waits {
-    let ServerJob(listener: take l, app: take app, o: take o) = take job
-    let tasks = app.tasks
-    let clock = app.clock
-    let mut listeners: List[Listener] = list.new()
-    list.push(mut listeners, take l)
-    h2.conn.serve(take listeners, clock, tasks, list.new(), take o, take app, greet)
+    let (err, _) = provide.stderr(bytes 0, None)
+    let ServerJob(listener: take l, tasks, clock, control: take control) = take job
+    let limits = h2.conn.ServerLimits(
+        units: 2,
+        unit_bytes: 12582912,
+        connections_per_unit: 1,
+        queue_per_unit: 1,
+        startup_ns: 1000000000,
+        drain_ns: 1000000000,
+    )
+    h2.conn.serve(
+        [take l],
+        clock,
+        tasks,
+        err,
+        list.new(),
+        limits,
+        take control,
+        [Seed(clock, tasks), Seed(clock, tasks)],
+        make,
+        greet,
+    )
 }
 
 /// One GET through the client driver; the body the handler built from its state.
@@ -229,7 +257,7 @@ fn ask(n: Net, tasks: Tasks, clock: Clock, addr: Addr) -> Result[Bytes, h2.conn.
     Ok(take body)
 }
 
-fn served_state(tasks: Tasks) -> Result[(), Exit] waits {
+fn served_state(tasks: Tasks, reserved: Cores) -> Result[(), Exit] waits {
     let (take initial, clock) = std.sim.world.new(7, 0, 0)
     let mut world = take initial
     let plan = std.sim.world.detach(mut world)
@@ -244,16 +272,22 @@ fn served_state(tasks: Tasks) -> Result[(), Exit] waits {
     let Ok((take listener, addr)) = host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 1) else {
         return Error(Exit(status: 6))
     }
-    let mut o = h2.conn.options()
-    o.task_bytes = 8388608
-    let app = App(greeting: string.from("hello"), clock, tasks)
-    // serve keeps task_bytes and four io_bytes for each connection it accepts.
+    let (take ready, take started): (Sender[()], Receiver[()]) = channel.new(1)
+    let (take stop, take rx): (Sender[Until], Receiver[Until]) = channel.new(1)
+    let control = h2.conn.Control(
+        cores: Some(result.unwrap(cores.split(reserved, 2))),
+        ready: take ready,
+        stop: take rx,
+    )
     let server = task.spawn(
         tasks,
-        bytes 16777216,
-        ServerJob(listener: take listener, app: take app, o: take o),
+        bytes 29360128,
+        ServerJob(listener: take listener, clock, tasks, control: take control),
         run_server,
     )
+    let Ok(()) = channel.receive(started) else {
+        return Error(Exit(status: 9))
+    }
     let Ok(take body) = ask(n, tasks, clock, addr) else {
         return Error(Exit(status: 7))
     }
@@ -262,15 +296,15 @@ fn served_state(tasks: Tasks) -> Result[(), Exit] waits {
     if body != b"hello 5000000 5" {
         return Error(Exit(status: 8))
     }
-    // serve runs until its listeners fail, so it is cancelled here.
-    let mut running = take server
-    task.cancel(mut running)
-    let _ = task.join(take running)
+    result.unwrap(channel.send(stop, Never))
+    let Ok(Ok(())) = task.join(take server) else {
+        return Error(Exit(status: 10))
+    }
     let _ = (take ticker, take link)
     Ok(())
 }
 
-pub fn main(tasks: Tasks) -> Result[(), Exit] waits {
+pub fn main(tasks: Tasks, reserved: Cores) -> Result[(), Exit] waits {
     engines()?
-    served_state(tasks)
+    served_state(tasks, reserved)
 }

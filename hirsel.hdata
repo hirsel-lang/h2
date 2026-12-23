@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/h2",
-    version: "4.8.4",
+    version: "4.9.0",
     min_hirsel: "0.5.0",
     description: Some(
         "HTTP/2 framing, HPACK, a connection engine, and client and server drivers for Hirsel",
@@ -16,6 +16,7 @@ pkg_v1.Package(
         ("message.hirsel", "engine"),
         ("engine.hirsel", "engine"),
         ("conn.hirsel", "conn"),
+        ("server.hirsel", "conn"),
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
@@ -54,7 +55,7 @@ pkg_v1.Package(
             ("laws/conn_laws.hirsel", "conn"),
         ],
         root_limit: Some(67108864),
-        grants: [Tasks],
+        grants: [Tasks, Cores(2)],
         runs: [],
     )),
 )

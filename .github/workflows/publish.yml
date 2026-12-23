@@ -21,6 +21,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f
+        with:
+          seed: bootstrap-ccd1dfb6
+          sha256: abe861cc137cd7ad2eec7a57b116a369d14a0bf628766b9a5f2a165c847eb50d
       - name: Configure the preview registry
         run: |
           XDG_CONFIG_HOME="$RUNNER_TEMP/xdg-config"
@@ -41,7 +44,7 @@ jobs:
           HDATA
           printf 'XDG_CONFIG_HOME=%s\n' "$XDG_CONFIG_HOME" >> "$GITHUB_ENV"
       - name: Run the package tests
-        run: hirsel test . --all --frozen --package-store vendor --grant Tasks --rerun --test-timeout 300 -j 2
+        run: hirsel test . --all --frozen --package-store vendor --grant Tasks --grant Cores=2 --rerun --test-timeout 300 -j 2
       - id: oidc
         uses: hirsel-lang/.github/.github/actions/oidc-token-command@cb2721d8d03a49262cef300103c831ff777bc34f
         with:

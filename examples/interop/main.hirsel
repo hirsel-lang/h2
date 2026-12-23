@@ -38,10 +38,35 @@ fn names(
     take all
 }
 
+type Announce: send {
+    ready: Receiver[()],
+    port: u16,
+    out: Stdout,
+}
+
+fn announce(take job: Announce) waits {
+    let Ok(()) = channel.receive(job.ready) else {
+        return
+    }
+    let mut line = string.new()
+    std.string.push_uint(mut line, int.widen(job.port), 10, 0, '0')
+    string.push_char(mut line, '\n')
+    result.unwrap(stdout.write(job.out, line))
+}
+
+fn make_server(take body: Bytes, _index: u64) -> Option[(h2.conn.Options, Bytes)] waits {
+    let mut o = h2.conn.options()
+    o.task_bytes = 4194304
+    o.io_bytes = 262144
+    Some((take o, take body))
+}
+
 fn serve(
     n: Net,
     c: Clock,
     tasks: Tasks,
+    reserved: Cores,
+    err: Stderr,
     d: Dir,
     r: Random,
     out: Stdout,
@@ -78,18 +103,42 @@ fn serve(
     let (listener, addr) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 64))
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
-    let mut line = string.new()
-    std.string.push_uint(mut line, int.widen(addr.port), 10, 0, '0')
-    string.push_char(mut line, '\n')
-    result.unwrap(stdout.write(out, line))
-    // Fund h2load's ten streams per connection with 64 KiB handlers. The connection
-    // budget also has to leave room for concurrent connections under the root allowance.
-    let mut o = h2.conn.options()
-    o.task_bytes = 4194304
-    o.io_bytes = 262144
-    o.handler_bytes = 65536
-    let body: Bytes = b"twin response body"
-    match h2.conn.serve(take listeners, c, tasks, take identities, take o, take body, answer) {
+    let (take ready, take started): (Sender[()], Receiver[()]) = channel.new(1)
+    let (_, take stop): (Sender[Until], Receiver[Until]) = channel.new(1)
+    let control = h2.conn.Control(
+        cores: Some(result.unwrap(cores.split(reserved, 2))),
+        ready: take ready,
+        stop: take stop,
+    )
+    let notify = task.spawn(
+        tasks,
+        bytes 65536,
+        Announce(ready: take started, port: addr.port, out),
+        announce,
+    )
+    let limits = h2.conn.ServerLimits(
+        units: 2,
+        unit_bytes: 134217728,
+        connections_per_unit: 24,
+        queue_per_unit: 8,
+        startup_ns: 10000000000,
+        drain_ns: 5000000000,
+    )
+    let seeds: List[Bytes] = [b"twin response body", b"twin response body"]
+    let result = h2.conn.serve(
+        take listeners,
+        c,
+        tasks,
+        err,
+        take identities,
+        limits,
+        take control,
+        take seeds,
+        make_server,
+        answer,
+    )
+    let _ = task.join(take notify)
+    match take result {
         Ok(()) => Ok(()),
         Error(_) => Error(Exit(status: 1)),
     }
@@ -184,6 +233,8 @@ pub fn main(
     n: Net,
     c: Clock,
     tasks: Tasks,
+    reserved: Cores,
+    err: Stderr,
     d: Dir,
     r: Random,
     out: Stdout,
@@ -191,7 +242,7 @@ pub fn main(
 ) -> Result[(), Exit] waits {
     let mode = arg(argv, 0)
     if mode == "serve" {
-        return serve(n, c, tasks, d, r, out, arg(argv, 1) == "tls")
+        return serve(n, c, tasks, reserved, err, d, r, out, arg(argv, 1) == "tls")
     }
     let mut port: u64 = 0
     for b in string.as_bytes(arg(argv, 1)) {

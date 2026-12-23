@@ -13,23 +13,54 @@ authority, and the `conn` drivers that run it over sockets.
   RFC 9218 priority scheduling, work-coupled stream credit (`release_stream`), anti-DoS budgets, and
   message validation.
 - `conn`: the client (`connect` over TLS, `connect_cleartext` with prior knowledge) and the
-  server (`serve`, `serve_connection`, `serve_connection_with_stop`).
+  server (`serve`, `serve_socket`, `serve_connection`, `serve_connection_with_stop`).
 
 ```
-pub fn serve[S: shareable + send](take listeners: List[Listener], clock: Clock, tasks: Tasks,
-    take identities: List[std.https.Identity], take o: Options, take state: S,
+pub fn serve[X: cross, S: shareable + send](take listeners: List[Listener], clock: Clock,
+    tasks: Tasks, err: Stderr, take identities: List[std.https.Identity], limits: ServerLimits,
+    take control: Control, take seeds: List[X],
+    make: fn(take X, u64) -> Option[(Options, S)] waits,
     handler: fn(S, take Stream) waits) -> Result[(), Error] waits
-pub fn serve_connection[S: shareable + send](tasks: Tasks, clock: Clock, take r: ReadHalf,
+pub fn serve_socket[S: shareable + send](tasks: Tasks, clock: Clock, err: Stderr, take socket: Socket,
+    take server: Option[std.https.Server], take o: Options, take state: Arc[S],
+    handler: fn(S, take Stream) waits, take stop: Receiver[Until]) -> Result[(), Error] waits
+pub fn serve_connection[S: shareable + send](tasks: Tasks, clock: Clock, err: Stderr, take r: ReadHalf,
     take w: WriteHalf, take o: Options, take state: S,
     handler: fn(S, take Stream) waits) -> Result[(), Error] waits
-pub fn serve_connection_with_stop[S: shareable + send](tasks: Tasks, clock: Clock, take r: ReadHalf,
+pub fn serve_connection_with_stop[S: shareable + send](tasks: Tasks, clock: Clock, err: Stderr, take r: ReadHalf,
     take w: WriteHalf, take o: Options, take state: S,
     handler: fn(S, take Stream) waits, take stop: Receiver[Until]) -> Result[(), Error] waits
 ```
 
-A handler is a plain function and captures nothing. Everything it needs (a clock, `Tasks`,
-clients, its service table) comes in `state`, as with `std.http.serve`. The server holds one
-`state` and every handler on every connection is called with a view of it.
+Give `serve` one seed per unit. The plain function `make` receives the seed and its
+zero-based index and returns the connection options and state for that unit. Handlers
+within the unit view the same state. Each listener has one acceptor. Each socket stays
+whole until the unit starts the socket driver. For custom ingress use that function with a
+local TLS server or use `serve_connection` on an established transport.
+
+Every server entry takes `err: Stderr`. A bounded reporter emits at most one line per
+failure kind per second across the group, or per call for standalone connections.
+Each line names the failure status, trap kind and site. A byte-budget failure includes
+the handler limit, requested bytes and available bytes. Request data, header values
+and failure messages stay private. A busy sink can lose reports without blocking
+the connection. Peer cancellations and server shutdown do not count as failures.
+
+Set positive `ServerLimits` for `units`, `unit_bytes`, `connections_per_unit`,
+`queue_per_unit`, `startup_ns` and `drain_ns`. Queued sockets count toward both
+connection and queue limits. The supervisor skips full members and closes a socket
+if none has capacity. `Control.cores` can hold an owned split of a Cores grant to
+reserve one core for each unit. `None` lets the scheduler place them without a reservation.
+A program that calls `serve` declares a `Cores` entry parameter even with `None`.
+Use `--grant Cores=0` for unreserved placement or grant at least one core per dedicated unit.
+
+Use capacity-one channels for `Control.ready` and `Control.stop`. The supervisor
+sends one ready value after every unit has built its TLS server and state. A factory
+returning `None` rolls back the group. Each start uses one certificate snapshot.
+To replace certificates, start a new group on its listeners and wait for readiness
+before draining the old one. Send an absolute `Until` on stop to close admission and
+start two-phase GOAWAY. The earlier of that deadline and `drain_ns` from shutdown
+bounds the wait for live connections. Lost workers trigger the same bounded drain.
+The supervisor cancels remaining work and joins the group before returning.
 
 `engine.new(role, limits, pool)` reserves the idle connection heap reported by
 `engine.reservation(limits)`. A worker can share an `engine.StreamPool` and an `engine.Scratch`
@@ -81,12 +112,12 @@ RFC 9218 priority values and field parsing live in `http_wire.priority`.
 
 ```
 ("h2", Published(package: "hirsel.ai/h2", major: 4, root: "sha256:…", locator: …,
-    authority: [Net, Clock, Tasks, Secret])),
+    authority: [Net, Clock, Tasks, Secret, Cores, Stderr])),
 ```
 
-`h2`, `frame`, `hpack` and `engine` reach nothing. `conn.connect`, `connect_cleartext` and
-`serve_connection` reach `Net`, `Clock` and `Tasks`; `conn.close` reaches `Tasks`. Only
-`conn.serve` reaches `Secret`, through the `std.https.Identity` keys it is given. A consumer
+`h2`, `frame`, `hpack` and `engine` reach nothing. `conn.connect` and `connect_cleartext` reach `Net`, `Clock` and `Tasks`.
+`conn.close` reaches `Tasks`. Server entries also reach `Stderr`. Both
+`conn.serve` and `conn.serve_socket` use `Secret` for TLS. Only `conn.serve` uses `Cores`. A consumer
 that never calls `serve` with identities still writes the row above, because a binding covers
 every kind the package reaches. What the handler reaches through `state` is the caller's
 own authority and is not part of this row.
@@ -218,8 +249,8 @@ connection. The client disables push and advertises zero peer-initiated streams.
 
 A client may fill the window of every stream it has open before a handler reads, so the server
 counts that window against its budget when a request with a body arrives. `task_bytes` has room
-for about 12 such streams with the default options, and for the rest `serve` lends up to an
-eighth of its allowance, or more while widened handlers leave it room, and takes the room back
+for about 12 such streams with the default options, and for the rest each unit lends up to an
+eighth of `unit_bytes`, or more while widened handlers leave it room, and takes the room back
 once they have ended. The connection window covers every advertised stream (and
 `connection_window`, if that is larger), so a handler that does not read holds up no other
 stream. When the server has nothing to lend, that one request gets `REFUSED_STREAM`, which
@@ -230,10 +261,11 @@ give it more `task_bytes` for more of them.
 By default `serve` advertises 26 streams and `serve_connection` 12. That suits a server with
 many connections. For one with few, busy connections, such as a proxy's or a backend's, set
 `task_bytes` to 8 MiB: `serve` then advertises 120 and `serve_connection` 56. Every connection
-reserves that much from the start, so lower `connections_max` to match.
+reserves that much from the start, so lower `connections_per_unit` to match.
 
-`serve` reserves `task_bytes + 4 * io_bytes` from its own allowance for each connection.
-It closes connections beyond `connections_max` on accept. When calling `serve_connection`
+`Options.max_concurrent_streams` defaults to `None`. Set `Some(n)` to advertise exactly
+`n` streams. The server requires that all `n` handlers fit the same budget. Each unit
+reserves `task_bytes + 4 * io_bytes` per connection. When calling `serve_connection`
 directly, give the calling task at least `task_bytes` of its own allowance.
 
 `handler_bytes` bounds what a handler holds, not the size of its reply. `write` copies the
@@ -243,10 +275,10 @@ between the parts. Keep a large body in the shared state, or build and write it 
 piece. If not even 1 KiB fits, `write` returns `NoRoom` with the bytes asked for and left.
 
 A handler that needs more than `handler_bytes` for one request calls `widen(s, n)`, which adds
-`n` bytes to its budget until it ends. Under `serve` the room comes from the allowance of the
-task that calls `serve`; under `serve_connection` it is what the calling task has beyond
+`n` bytes to its budget until it ends. Under `serve` the unit lends this room.
+Under `serve_socket` or `serve_connection` it is what the calling task has beyond
 `task_bytes`. The handlers of one connection can hold 8 MiB of it at once, and all connections
-of one `serve` together half of its allowance, so widened handlers alone never keep a new
+of one unit together half of `unit_bytes`, so widened handlers alone never keep a new
 connection out. Body bytes from `next` count against the handler's budget, and `next` widens it
 by itself when they do not fit. If there is no room, `next` returns `Stream(id, EnhanceYourCalm)`;
 those bytes are lost, and the handler can still answer.
@@ -258,8 +290,8 @@ already holds such room never waits, so ask for all of it at once. `widen` retur
 once, and changes nothing, for more than a connection can ever hold and when other connections
 hold the server's room.
 
-All together, `serve` lends at most five eighths of its allowance: half to handlers, and the
-eighth for windows. Leave the rest for the connections themselves.
+Each unit lends at most five eighths of `unit_bytes`. Up to half can go to handlers.
+The extra eighth is for windows. Leave the rest for the connections themselves.
 
 A peer cannot keep room that others want by standing still or by trickling. While handlers wait
 for room, or for 30 seconds after the server had none left for a request, a peer has to send or
@@ -292,7 +324,7 @@ these with `handler_timeout_ns`: the deadline of a stream ends its handler and i
 
 ## Laws
 
-`hirsel test . --all --locked --test-timeout 300` runs them all:
+`hirsel test . --all --frozen --package-store vendor --grant Tasks --grant Cores=2 --test-timeout 300` runs them all:
 
 - RFC 7541 Appendix C, transcribed.
 - HPACK refusals and the bomb bound.
