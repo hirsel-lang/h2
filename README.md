@@ -19,6 +19,23 @@ A server for many connections on several cores is the package
 [`hirsel.ai/h2_server`](server/README.md) in this repository. It needs `Cores` and `Stderr`;
 this one does not.
 
+## Which package to add
+
+| You write | Add | Rights the program needs |
+|---|---|---|
+| a client | `h2` | `Net`, `Clock`, `Tasks` |
+| a server that accepts its own connections | `h2` | the same, and `Secret` for TLS |
+| a server on several cores | `h2_server`, and `h2` for `Options` and `Stream` | also `Cores` and `Stderr`, and `Secret` for TLS |
+
+```sh
+hirsel add github:hirsel-lang/h2 --allow Net,Clock,Tasks,Secret
+# server on several cores
+hirsel add github:hirsel-lang/h2/server --allow Net,Clock,Tasks,Secret,Cores,Stderr
+```
+
+[`examples/consumer`](examples/consumer/main.hirsel) uses `h2` alone, and
+[`examples/interop`](examples/interop/main.hirsel) both packages.
+
 ```
 pub fn serve_socket[S: shareable + send](tasks: Tasks, clock: Clock,
     take failures: Option[core.Client[HandlerFailure]], take socket: Socket,

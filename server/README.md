@@ -3,6 +3,9 @@
 HTTP/2 server groups for Hirsel: [`hirsel.ai/h2`](../README.md) connections in bounded units on
 several cores. It needs `Cores` and `Stderr` besides the rights of `h2`.
 
+A program adds this package and [`h2`](../README.md#which-package-to-add), whose `Options` and
+`Stream` its factory and handler use. A client needs only `h2`.
+
 ```
 pub fn serve[X: cross, S: shareable + send](take listeners: List[Listener], clock: Clock,
     tasks: Tasks, err: Stderr, take identities: List[std.https.Identity], limits: ServerLimits,
