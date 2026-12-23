@@ -168,7 +168,7 @@ type Inbox: send =
     | Chunk(Bytes)
     | Eof
     | ReadFailed(NetError)
-    | Written(Result[(), NetError])
+    | Written(Result[Bytes, NetError])
     | Opening(hpack.Fields, bool, Until, Sender[Result[Stream, Error]])
     | Writing(u32, Bytes, Ending, Done)
     | Consumed(u32, u64)
@@ -558,7 +558,7 @@ fn write_loop(take job: WriteJob) -> WriteHalf waits {
     while let Ok(WritePacket(body: take b, until)) = channel.receive(rx) {
         match write_all(mut half, b, until) {
             Ok(()) => {
-                if let Error(_) = channel.send(tx, Written(Ok(()))) {
+                if let Error(_) = channel.send(tx, Written(Ok(take b))) {
                     break
                 }
             },
@@ -1542,6 +1542,9 @@ fn sweep(mut m: Machine) {
     if list.len(m.streams) == 0 && list.len(m.handlers) == 0 {
         m.read_buf = None
         m.read_cap = 0
+        if list.len(m.out) == 0 {
+            m.out = list.new()
+        }
     }
 }
 
@@ -2022,10 +2025,13 @@ fn on_command[S: shareable + send](
             }
             return Error(net_error(error))
         },
-        Written(result) => {
+        Written(take result) => {
             m.flight = false
-            match result {
-                Ok(()) => engine.drained(mut m.c),
+            match take result {
+                Ok(take sent) => {
+                    engine.drained(mut m.c)
+                    keep_output(mut m, take sent)
+                },
                 Error(error) => {
                     list.clear(mut m.out)
                     return Error(net_error(error))
@@ -2360,6 +2366,18 @@ fn give_way(mut m: Machine) waits {
     }
 }
 
+/// The largest output buffer a connection keeps between writes: one frame of the default size.
+const KEPT_OUTPUT: u64 = 16384 + frame.HEADER_LEN
+
+/// Keeps a written packet's buffer for the next packet.
+fn keep_output(mut m: Machine, take sent: Bytes) {
+    if list.len(m.out) == 0 && list.capacity(sent) <= KEPT_OUTPUT {
+        let mut empty = take sent
+        list.clear(mut empty)
+        m.out = take empty
+    }
+}
+
 /// Hands out to the writer when it is idle.
 fn flush(mut m: Machine, link: Link, until: Until) -> Result[(), Error] {
     if m.flight || list.len(m.out) == 0 {
@@ -2502,7 +2520,7 @@ fn settle_writer(mut m: Machine, link: Link, inbox: Receiver[Inbox], deadline: u
             }
         }
         match channel.receive_until(inbox, At(m.clock, deadline)) {
-            Ok(Written(Ok(()))) => {
+            Ok(Written(Ok(_))) => {
                 m.flight = false
             },
             Ok(Written(Error(_))) => {

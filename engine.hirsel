@@ -2720,6 +2720,7 @@ pub fn send_data(
         }
         p.streams.rows[i].value.send_length = Some(left - n_take)
     }
+    list.reserve(mut out, n_take + (n_take / max + 1) * frame.HEADER_LEN)
     let mut at = lo
     let stop = lo + n_take
     while at < stop {
