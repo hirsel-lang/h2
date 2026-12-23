@@ -668,10 +668,50 @@ type Live {
     /// What trailers take.
     tail: u64,
     /// This stream's part of Machine.used.
-    share: u64
+    share: u64,
+    /// DATA frames with bytes that came, less the replies written since: with a message in
+    /// each frame, those still to answer.
+    owed: u64,
+    /// The last round that held a reply of this stream, how many replies it still writes
+    /// singly, and how many it will after its handler next keeps a held one waiting.
+    replied: u64,
+    apart: u64,
+    lull: u64,
+    /// The handler has answered again since a reply was first held.
+    steady: bool
+}
+
+/// Replies kept back so that those to messages already here share a write.
+type Held {
+    /// Counts the rounds: a round encodes replies, then lets the handlers run once.
+    round: u64,
+    /// The first round of the output not yet written, and when its replies were first held.
+    first: u64,
+    since: u64,
+    /// When the last round ended, and whether every command that came in it was taken.
+    at: u64,
+    drained: bool,
+    /// The streams with a reply in the output, and those of them answered in this round.
+    streams: u64,
+    again: u64,
+    /// The output's length when it was held. Any other means something else was added.
+    len: u64,
+    /// Something in the output is not to be held.
+    due: bool
 }
 
 const INIT_READ_BUF: u64 = 4096
+
+/// The output a connection holds at most, and for how long, while handlers answer messages
+/// that are already here.
+const HELD_OUTPUT: u64 = 4096
+
+const HELD_NS: u64 = 200000
+
+/// The most replies a stream writes singly after its handler kept a held one waiting. The
+/// first time it is one, as a busy machine can delay any handler, and each time in a row
+/// doubles it.
+const APART: u64 = 32
 
 const DRAIN_MAX_BYTES: u64 = 2097152
 
@@ -751,6 +791,7 @@ type Machine {
     pool: engine.StreamPool,
     scratch: engine.Scratch,
     out: Bytes,
+    held: Held,
     /// None while the writer has a packet.
     write: Option[WriteHalf],
     secured: bool,
@@ -850,6 +891,11 @@ fn make_live(
         ended: false,
         tail: 0,
         share: 0,
+        owed: 0,
+        replied: 0,
+        apart: 0,
+        lull: 1,
+        steady: false,
     )
     let s = Stream(
         tx: channel.sender(m.tx),
@@ -880,6 +926,9 @@ fn deliver(mut m: Machine, i: u64, take item: Item) -> bool {
         m.fed_last = id
     }
     let size = body_size(item)
+    if size > 0 {
+        m.streams[i].owed += 1
+    }
     if deque.len(m.streams[i].held) == 0 {
         match channel.try_send(m.streams[i].tx, take item) {
             Ok(()) => {
@@ -1836,6 +1885,11 @@ fn room(m: Machine) -> u64 {
 fn pump(mut m: Machine) -> bool {
     let available = room(m)
     let mut more = engine.write_credit(mut m.c, mut m.pool, available, mut m.out)
+    if list.len(m.out) != m.held.len {
+        m.held.due = true
+    }
+    // Writes taken up here that end in anything but a reply to hold.
+    let mut others: u64 = 0
     loop {
         let Some(id) = engine.next_scheduled(mut m.c, mut m.pool) else {
             break
@@ -1848,6 +1902,7 @@ fn pump(mut m: Machine) -> bool {
             engine.unschedule_stream(mut m.c, mut m.pool, id)
             continue
         }
+        others += 1
         let Sending(body: take body, at, ending: take queued, done: take done) = take w
         if let SendHead(head, ends) = queued {
             engine.unschedule_stream(mut m.c, mut m.pool, id)
@@ -1946,10 +2001,101 @@ fn pump(mut m: Machine) -> bool {
         engine.unschedule_stream(mut m.c, mut m.pool, id)
         match take ending {
             SendTrailers(take t) => send_head(mut m, id, t, true, done),
+            Open => {
+                if holds_reply(mut m, i) {
+                    others -= 1
+                }
+                reply(done, Ok(()))
+            },
             _ => reply(done, Ok(())),
         }
     }
+    if others > 0 {
+        m.held.due = true
+    }
     more
+}
+
+/// Whether the reply just encoded for stream i can wait for the stream's next one: more
+/// messages are already here, and the handler is not known to be slow.
+fn holds_reply(mut m: Machine, i: u64) -> bool {
+    m.streams[i].owed = int.saturating_sub(m.streams[i].owed, 1)
+    let held = m.streams[i].replied >= m.held.first
+    if held {
+        m.streams[i].replied = m.held.round
+        m.held.again += 1
+        // The reply before this one came in time, or the hold would have ended with it.
+        if m.streams[i].steady {
+            m.streams[i].lull = 1
+        }
+        m.streams[i].steady = true
+    }
+    if m.role == Client || m.streams[i].owed == 0 {
+        return false
+    }
+    if m.streams[i].apart > 0 {
+        m.streams[i].apart -= 1
+        return false
+    }
+    if !held {
+        m.held.streams += 1
+        m.streams[i].steady = false
+        m.streams[i].replied = m.held.round
+        m.held.again += 1
+    }
+    true
+}
+
+/// Whether the output waits one more round. It does only while all of it is replies to
+/// streams that were each answered again in this round and have more to answer, so no reply
+/// waits for anything but its own handler's next one, nor for a handler that waits.
+fn hold_output(mut m: Machine, t: u64) -> bool {
+    if writing(m) {
+        return false
+    }
+    let n = m.held.streams
+    if n > 0 {
+        let begun = m.held.since > 0
+        let slow = begun && int.saturating_sub(t, m.held.at) >= HELD_NS
+        let missed = m.held.again < n
+        if !slow
+            && !missed
+            && !m.held.due
+            && list.len(m.out) < HELD_OUTPUT
+            && (!begun || int.saturating_sub(t, m.held.since) < HELD_NS) {
+            if !begun {
+                m.held.since = std.order.max(t, 1)
+            }
+            m.held.at = t
+            m.held.again = 0
+            m.held.len = list.len(m.out)
+            m.held.round += 1
+            m.held.drained = false
+            return true
+        }
+        if slow || (missed && m.held.drained) {
+            for i in 0 .. list.len(m.streams) {
+                let last = m.streams[i].replied
+                if last >= m.held.first && (slow || last < m.held.round) {
+                    let lull = m.streams[i].lull
+                    m.streams[i].apart = lull
+                    m.streams[i].lull = std.order.min(2 * lull, APART)
+                    let empty = m.streams[i].unread == 0 && deque.len(m.streams[i].held) == 0
+                    if lull == APART || (!slow && empty) {
+                        m.streams[i].owed = 0
+                    }
+                }
+            }
+        }
+    }
+    m.held.round += 1
+    m.held.first = m.held.round
+    m.held.since = 0
+    m.held.streams = 0
+    m.held.again = 0
+    m.held.len = 0
+    m.held.due = false
+    false
 }
 
 fn put_head(
@@ -2492,7 +2638,7 @@ fn run_machine[S: shareable + send](
         sweep(mut m)
         give_back(mut m)
         serve_asks(mut m)
-        let again = flush(mut m, link, t, Never)? && more
+        let again = hold_output(mut m, t) || (flush(mut m, link, t, Never)? && more)
         if settled(m) && !writing(m) {
             return Ok(())
         }
@@ -2533,6 +2679,7 @@ fn run_machine[S: shareable + send](
                     expire_streams(mut m, t)
                 },
                 Error(Empty) => {
+                    m.held.drained = true
                     if answered || m.fed > 0 {
                         break
                     }
@@ -2791,6 +2938,17 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
         pool: take pool,
         scratch: engine.resting_scratch(),
         out: list.new(),
+        held: Held(
+            round: 1,
+            first: 1,
+            since: 0,
+            at: 0,
+            drained: false,
+            streams: 0,
+            again: 0,
+            len: 0,
+            due: false,
+        ),
         write: Some(take w),
         secured,
         streams: list.new(),

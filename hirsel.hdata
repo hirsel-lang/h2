@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/h2",
-    version: "4.9.3",
+    version: "4.9.4",
     min_hirsel: "0.5.0",
     description: Some(
         "HTTP/2 framing, HPACK, a connection engine, and client and server drivers for Hirsel",
@@ -59,6 +59,7 @@ pkg_v1.Package(
             Tasks, Clock, Cores(2),
             Net(Listen(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
             Net(Connect(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535)),
+            Net(Tls("h2.test 1-65535 Roots=sha256:90fdd251a4b339c80cb1e4b06347332e46c90c4483d1008044f206a4062e8c38")),
         ],
         runs: [],
     )),

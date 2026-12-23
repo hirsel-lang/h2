@@ -561,6 +561,360 @@ fn a_body_larger_than_the_socket_takes_arrives_whole_on_the_host_clock(
 }
 
 // ---------------------------------------------------------------------------------------
+// Replies to messages that are already here share a write. Each byte of a request body is one
+// message; its reply is size copies of it. NAP is answered two seconds late.
+const NAP: u8 = 119
+
+const NAP_NS: u64 = 2000000000
+
+type Way: key = Simulated | Clear | Secure
+
+type Echo: shareable + send {
+    clock: Clock,
+    size: u64
+}
+
+type EchoServer: send {
+    listener: Listener,
+    clock: Clock,
+    tasks: Tasks,
+    o: Options,
+    size: u64,
+    roots: Sender[Bytes],
+    way: Way
+}
+
+fn echo_each(e: Echo, take s: Stream) waits {
+    let Ok(Head(..)) = next(s) else {
+        return
+    }
+    let mut head = result.unwrap(hpack.fields(256, 4))
+    hpack.push(mut head, b":status", b"200", false)
+    if let Error(_) = respond(s, head, false) {
+        return
+    }
+    loop {
+        let Ok(Body(take data, end)) = next(s) else {
+            return
+        }
+        for i in 0u64 .. list.len(data) {
+            if data[i] == NAP {
+                host.sleep_until(e.clock, host.mono_ns(e.clock) + NAP_NS)
+            }
+            let mut answer: Bytes = list.with_capacity(e.size)
+            for _ in 0u64 .. e.size {
+                list.push(mut answer, data[i])
+            }
+            if let Error(_) = write(s, answer, false) {
+                return
+            }
+        }
+        if end {
+            let _ = write(s, b"", true)
+            return
+        }
+    }
+}
+
+fn serve_echo(take job: EchoServer) -> Result[(), Error] waits {
+    let EchoServer(
+        listener: take l,
+        clock,
+        tasks,
+        o: take o,
+        size,
+        roots: take roots,
+        way,
+    ) = take job
+    let mut listener = take l
+    let mut certified: List[std.https.Identity] = list.new()
+    if way == Secure {
+        let v = provide.random(6455)
+        let from = option.unwrap(std.time.from_unix_ms(0))
+        let to = option.unwrap(std.time.from_unix_ms(4102444800000))
+        let mut ca = result.unwrap(std.https.run_ca(v, "h2 law CA", from, to))
+        let mut names: List[std.x509_build.San] = list.new()
+        list.push(mut names, Dns("h2.test"))
+        list.push(mut certified, result.unwrap(std.https.issue(mut ca, v, "h2.test", take names)))
+        let mut pem: Bytes = list.new()
+        std.https.push_roots(mut pem, ca)
+        let _ = channel.send(roots, take pem)
+    }
+    let Ok((take socket, _)) = host.accept(mut listener, Never) else {
+        return Error(Closed)
+    }
+    let (take r, take w) = match std.https.server(take certified) {
+        Some(take held) => accept_h2(take socket, held, Never)?,
+        None => net.split(take socket),
+    }
+    let limits = funded_limits(o, Server, true)
+    let (take reports, take _logger) = diagnostics(tasks, clock, silent_stderr())?
+    serve_transport(
+        tasks,
+        clock,
+        take reports,
+        limits,
+        way == Secure,
+        take r,
+        take w,
+        take o,
+        Serving(state: arc.new(Echo(clock, size)), run: echo_each),
+        None,
+        None,
+        0,
+    )
+}
+
+type EchoPeer {
+    r: ReadHalf,
+    w: WriteHalf,
+    server: Task[Result[(), Error]]
+}
+
+/// A peer of an echo server whose connection has a fixed MiB for all it queues.
+fn echo_peer(
+    tasks: Tasks,
+    n: Net,
+    clock: Clock,
+    way: Way,
+    size: u64,
+) -> Result[EchoPeer, String] waits {
+    let (take listener, addr) = listen_law(n)?
+    let mut o = options()
+    o.task_bytes = engine.reservation(h2.limits()) + 2 * o.io_bytes + 2 * o.handler_bytes + MIB
+    o.max_concurrent_streams = Some(2)
+    o.tuning.data_frame_overhead_threshold = 0
+    let (take tell, take told): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        EchoServer(listener: take listener, clock, tasks, o: take o, size, roots: take tell, way),
+        serve_echo,
+    )
+    let Ok(take socket) = host.connect(n, addr, Never) else {
+        return Error("the peer could not connect")
+    }
+    let (take r, take w) = if way == Secure {
+        let Ok(take pem) = channel.receive(told) else {
+            return Error("the server made no certificate")
+        }
+        match tls.connect(n, take socket, "h2.test", Roots(take pem), ["h2"], Never) {
+            Ok((take r, take w, _)) => (take r, take w),
+            Error(_) => return Error("the TLS handshake failed"),
+        }
+    } else {
+        net.split(take socket)
+    }
+    Ok(EchoPeer(r: take r, w: take w, server: take server))
+}
+
+/// Preface with every window open, then an open POST-less request on each stream.
+fn echo_start(streams: u32) -> Bytes {
+    let mut b = wide_open_get()
+    list.truncate(mut b, list.len(b) - 9 - list.len(get_head()))
+    for i in 0u32 .. streams {
+        list.append(mut b, raw_frame(1, 4, 2 * i + 1, get_head()))
+    }
+    take b
+}
+
+fn message(stream: u32, byte: u8) -> Bytes {
+    let mut one: Bytes = list.new()
+    list.push(mut one, byte)
+    raw_frame(0, 0, stream, one)
+}
+
+/// The next reply on any stream: its stream and byte. DATA must hold whole replies of one byte.
+fn next_reply(mut p: EchoPeer, size: u64) -> Result[(u32, u8), String] waits {
+    loop {
+        let Ok(take f) = read_frame(mut p.r) else {
+            return Error("the connection ended before a reply")
+        }
+        if f.kind == 3 || f.kind == 7 {
+            return Error("the server sent frame kind \(f.kind)")
+        }
+        if f.kind != 0 {
+            continue
+        }
+        if list.len(f.payload) != size {
+            return Error("a reply had \(list.len(f.payload)) bytes")
+        }
+        for i in 1u64 .. size {
+            if f.payload[i] != f.payload[0] {
+                return Error("a reply was mixed with another")
+            }
+        }
+        return Ok((f.stream, f.payload[0]))
+    }
+}
+
+/// Stream 1's handler has a second message but sleeps on it: its first reply may not wait for
+/// the second, nor for stream 3, which always has more to answer.
+fn first_reply_leaves(tasks: Tasks, n: Net, clock: Clock, way: Way) -> Result[(), String] waits {
+    let mut p = echo_peer(tasks, n, clock, way, 20)?
+    let mut start = echo_start(2)
+    for _ in 0u64 .. 12 {
+        list.append(mut start, message(3, 98))
+    }
+    list.append(mut start, message(1, 97))
+    list.append(mut start, message(1, NAP))
+    for _ in 0u64 .. 12 {
+        list.append(mut start, message(3, 98))
+    }
+    let began = host.mono_ns(clock)
+    if let Error(_) = put(mut p.w, start) {
+        return Error("the peer could not write its requests")
+    }
+    loop {
+        let (stream, byte) = next_reply(mut p, 20)?
+        if stream == 1 {
+            if byte != 97 || host.mono_ns(clock) - began >= NAP_NS {
+                return Error("the first reply waited for the second")
+            }
+            break
+        }
+        if let Error(_) = put(mut p.w, message(3, 98)) {
+            return Error("the peer could not go on")
+        }
+    }
+    loop {
+        let (stream, byte) = next_reply(mut p, 20)?
+        if stream == 1 {
+            return if byte == NAP {
+                Ok(())
+            } else {
+                Error("the second reply was wrong")
+            }
+        }
+    }
+}
+
+@test
+fn a_reply_leaves_while_its_handler_waits_and_another_stream_is_busy(
+    tasks: Tasks,
+    n: Net,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let world = law_world_with(
+        tasks,
+        std.sim.net.Config(queue_bytes: 65536, fragment_bytes: 65536, latency_ns: 0),
+    )
+    first_reply_leaves(tasks, world.net, world.clock, Simulated)?
+    first_reply_leaves(tasks, n, clock, Clear)?
+    first_reply_leaves(tasks, n, clock, Secure)
+}
+
+// The network cuts every write and every read at a length it picks, so one burst's reads say
+// little. A reply written alone needs a read of its own though, and over 16 bursts of 16
+// messages, each burst past the eight pieces a stream's channel takes, the replies need fewer
+// than three reads for four.
+@test
+fn replies_to_messages_already_here_share_writes(tasks: Tasks) -> Result[(), String] waits {
+    let world = law_world_with(
+        tasks,
+        std.sim.net.Config(queue_bytes: 65536, fragment_bytes: 65536, latency_ns: 0),
+    )
+    let mut p = echo_peer(tasks, world.net, world.clock, Simulated, 20)?
+    if let Error(_) = put(mut p.w, echo_start(1)) {
+        return Error("the peer could not write its request")
+    }
+    let _ = await_frame(mut p.r, 1, 1)?
+    let mut burst: Bytes = list.new()
+    for i in 0u8 .. 16 {
+        list.append(mut burst, message(1, i))
+    }
+    let mut reads = 0u64
+    for turn in 0u64 .. 16 {
+        if let Error(_) = put(mut p.w, burst) {
+            return Error("the peer could not write its messages")
+        }
+        let mut got: Bytes = list.with_capacity(65536)
+        while list.len(got) < 16 * 29 {
+            match host.recv_bounded(mut p.r, mut got, 65536, Never) {
+                Ok(n) if n > 0 => {
+                    reads += 1
+                },
+                _ => return Error("the connection ended after \(list.len(got)) bytes"),
+            }
+        }
+        for i in 0u64 .. 16 {
+            if got[29 * i + 3] != 0 || got[29 * i + 9] != int.truncate(i) {
+                return Error("reply \(i) of burst \(turn) is wrong")
+            }
+        }
+    }
+    if reads >= 192 {
+        return Error("256 replies took \(reads) reads")
+    }
+    Ok(())
+}
+
+// 16 MB of small replies to a peer that first reads nothing, then a little at a time, then all.
+// The connection has a fixed MiB for what it queues, so output kept past out_max ends it.
+fn slow_echo(
+    tasks: Tasks,
+    n: Net,
+    clock: Clock,
+    way: Way,
+    returns: bool,
+) -> Result[(), String] waits {
+    let size: u64 = 1000
+    let count: u64 = 16384
+    let mut p = echo_peer(tasks, n, clock, way, size)?
+    let mut start = echo_start(1)
+    for i in 0u64 .. count {
+        list.append(mut start, message(1, int.truncate(i % 101)))
+    }
+    list.append(mut start, raw_frame(0, 1, 1, b""))
+    if let Error(_) = put(mut p.w, start) {
+        return Error("the peer could not write its messages")
+    }
+    host.sleep_until(clock, host.mono_ns(clock) + 100000000)
+    if returns {
+        for i in 0u64 .. count {
+            if i < 100 {
+                host.sleep_until(clock, host.mono_ns(clock) + 1000000)
+            }
+            let (_, byte) = next_reply(mut p, size)?
+            if byte != int.truncate(i % 101) {
+                return Error("reply \(i) of \(count) is out of order")
+            }
+        }
+        let Ok(take last) = read_frame(mut p.r) else {
+            return Error("the connection ended before END_STREAM")
+        }
+        if last.kind != 0 || last.flags & 1 == 0 || list.len(last.payload) != 0 {
+            return Error("the stream did not end after its last reply")
+        }
+    }
+    let EchoPeer(r: take r, w: take w, server: take server) = take p
+    let _ = (take r, take w)
+    match task.join(take server) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Error(_)) if !returns => Ok(()),
+        Ok(Error(_)) => Error("the server did not close cleanly"),
+        Error(_) => Error("the connection outgrew its budget"),
+    }
+}
+
+@test
+fn small_replies_to_a_slow_or_stopped_reader_stay_bounded_and_in_order(
+    tasks: Tasks,
+    n: Net,
+    clock: Clock,
+) -> Result[(), String] waits {
+    for returns in [true, false] {
+        slow_echo(tasks, n, clock, Clear, returns)?
+        slow_echo(tasks, n, clock, Secure, returns)?
+    }
+    let world = law_world_with(
+        tasks,
+        std.sim.net.Config(queue_bytes: 16384, fragment_bytes: 2048, latency_ns: 0),
+    )
+    slow_echo(tasks, world.net, world.clock, Simulated, true)
+}
+
+// ---------------------------------------------------------------------------------------
 // D6 (RFC 9113 §5.1, "closed"): the server resets a stream with CANCEL while the client's
 // DATA and trailers for it are already on the way. They get minimal processing; the
 // connection lives and answers the next request.

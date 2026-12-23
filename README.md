@@ -144,6 +144,12 @@ One connection is three tasks:
   not take all of it does the writer get the `WriteHalf` and the rest, and it reports
   `Written`. TLS output, and output on a supplied clock, always goes through the writer. When
   all of `out` is written, the connection task calls `engine.drained`.
+- A server's replies to messages that have already arrived share a write. The connection task
+  keeps `out` for another run of the ready handlers only while all of it is replies to streams
+  that each answered again in the last run and have more messages here, it is under 4 KiB, and
+  the first reply in it is under 200 µs old. A stream whose handler did not answer in its run,
+  or took 200 µs, writes its next reply singly, then two, up to 32 while that repeats. Clients
+  never keep output back.
 - `respond`, `write` and `finish` each wait for the connection task and can each cost a write
   to the transport. `finish_with(s, head, body, trailers)` hands over everything left of a
   message at once, so a response that fits the windows and `out_max` leaves in one write.
@@ -352,6 +358,9 @@ these with `handler_timeout_ns`: the deadline of a stream ends its handler and i
     options, and resumes each time the peer reopens its windows.
   - On the host's clock and real loopback TCP, an 8 MiB body that is one write arrives
     whole although the peer starts to read late.
+  - A reply leaves while its handler sleeps on the next message and another stream is busy,
+    and 16 MB of small replies reach a peer that reads late, slowly or never within a fixed
+    budget and in order. Both run over cleartext and TLS on the host's clock.
   - A server-side cancel racing the client's in-flight DATA and trailers leaves the
     connection serving its next stream.
   - A handler that fails gets the configured `on_handler_failure` response at once, as

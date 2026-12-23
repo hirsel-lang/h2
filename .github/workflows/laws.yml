@@ -39,6 +39,7 @@ jobs:
         hirsel.ai/h2@4/conn/a_quiet_connection_leaves_no_timer_and_still_answers
         hirsel.ai/h2@4/conn/a_read_with_more_requests_than_one_turn_keeps_every_stream_in_order
         hirsel.ai/h2@4/conn/a_refused_second_unit_rolls_back_without_readiness
+        hirsel.ai/h2@4/conn/a_reply_leaves_while_its_handler_waits_and_another_stream_is_busy
         hirsel.ai/h2@4/conn/a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound
         hirsel.ai/h2@4/conn/a_response_handed_over_at_once_resumes_after_its_window_opens
         hirsel.ai/h2@4/conn/a_shared_body_larger_than_the_handler_budget_arrives_whole
@@ -56,7 +57,9 @@ jobs:
         hirsel.ai/h2@4/conn/peer_cancellation_releases_the_clock_blocked_handlers_slot
         hirsel.ai/h2@4/conn/peer_ping_interval_tolerates_two_strikes_then_sends_debug_goaway
         hirsel.ai/h2@4/conn/reading_a_queued_head_unblocks_data_and_request_trailers
+        hirsel.ai/h2@4/conn/replies_to_messages_already_here_share_writes
         hirsel.ai/h2@4/conn/rfc9218_priority_orders_data_on_the_wire
+        hirsel.ai/h2@4/conn/small_replies_to_a_slow_or_stopped_reader_stay_bounded_and_in_order
         hirsel.ai/h2@4/conn/trapped_connections_release_their_slots_and_loans_in_each_unit
         hirsel.ai/h2@4/conn/two_phase_goaway_completes_accepted_streams_and_caps_ping_at_one_second
         hirsel.ai/h2@4/conn/handlers_wait_their_turn_for_room_and_a_silent_peer_loses_it
@@ -111,7 +114,7 @@ jobs:
         hirsel.ai/h2@4/laws/rfc7541_c4_requests_with_huffman_decode_and_encode
         hirsel.ai/h2@4/laws/rfc7541_c5_responses_without_huffman_decode
         hirsel.ai/h2@4/laws/rfc7541_c6_responses_with_huffman_decode_and_encode
-      floors: '{". --grant Tasks --grant Cores=2 --grant Net --grant Clock": 85}'
+      floors: '{". --grant Tasks --grant Cores=2 --grant Net --grant Clock": 88}'
 
   consumer:
     runs-on: ubuntu-24.04
