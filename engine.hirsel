@@ -947,8 +947,11 @@ fn take_pending_priority(mut c: Connection, id: u32) -> Option[http_wire.priorit
 }
 
 /// Parses all Priority header fields in f onto http_wire.priority.default() (RFC 9218 §5).
-fn priority_from_fields(f: hpack.Fields) -> http_wire.priority.Priority {
+fn priority_from_fields(shape: Shape, f: hpack.Fields) -> http_wire.priority.Priority {
     let mut prio = http_wire.priority.default()
+    if !shape.prioritized {
+        return prio
+    }
     for i in 0u64 .. hpack.count(f) {
         if is(hpack.name(f, i), "priority") {
             prio = http_wire.priority.parse_onto(hpack.value(f, i), prio)
@@ -2152,7 +2155,7 @@ fn block_without_record(
     }
     let prio = match pending_prio {
         Some(priority) => priority,
-        None => priority_from_fields(decoded),
+        None => priority_from_fields(shape, decoded),
     }
     let i = insert(mut c, mut p, id, Open, false, prio)
     c.work_head = occupy(mut p.work, c.work_head, WorkSlot(id, reset: false))
@@ -2506,7 +2509,7 @@ fn open_core(
     let id = c.local_next
     c.local_next += 2
     write_fields_with(mut c, id, f, end_stream, mut send_block, mut out)
-    let prio = priority_from_fields(f)
+    let prio = priority_from_fields(shape, f)
     let i = insert(mut c, mut p, id, Open, true, prio)
     p.streams.rows[i].value.send_phase = BodyNext
     p.streams.rows[i].value.send_length = shape.content_length

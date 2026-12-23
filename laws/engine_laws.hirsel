@@ -1112,6 +1112,74 @@ fn refuses(
     Ok(())
 }
 
+/// RFC 9110 §5.6.2 tchar without the uppercase letters, which RFC 9113 §8.2 forbids.
+const NAME_BYTES: String = "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyz"
+
+/// RFC 9113 §8.2.1 for each byte value at each place of names and values of several lengths,
+/// with the field at the very end of the list and with more bytes behind it.
+@test
+pub fn engine_field_bytes_are_judged_at_every_place() -> Result[(), String] {
+    let p = server(h2.limits(), 65535)
+    let trailers = hpack.empty_fields()
+    let mut f = hpack.empty_fields()
+    let lens: Inline[u64, 7] = [1, 2, 15, 16, 17, 32, 37]
+    for len in lens {
+        for at in 0u64 .. len {
+            for i in 0u64 .. 256 {
+                let c: u8 = int.truncate(i)
+                let mut b: Bytes = list.new()
+                for _ in 0u64 .. len {
+                    list.push(mut b, b'n')
+                }
+                b[at] = c
+                let name_fault: Option[engine.Fault] = if c >= b'A' && c <= b'Z' {
+                    Some(UppercaseName)
+                } else if at == 0 && c == b':' {
+                    Some(PseudoAfterRegular)
+                } else if std.list.find_byte(string.as_bytes(NAME_BYTES), 0, 51, c) == None {
+                    Some(BadName)
+                } else {
+                    None
+                }
+                let edge = at == 0 || at + 1 == len
+                let value_fault: Option[
+                    engine.Fault,
+                ] = if c == 0 || c == b'\r' || c == b'\n' || (edge && (c == b' ' || c == b'\t')) {
+                    Some(BadValue)
+                } else {
+                    None
+                }
+                for behind in 0u64 .. 2 {
+                    for (as_name, want) in [(true, name_fault), (false, value_fault)] {
+                        hpack.clear(mut f)
+                        hpack.push(mut f, b":status", b"200", false)
+                        hpack.push(mut f, b"x", b"y z", false)
+                        if as_name {
+                            hpack.push(mut f, b, b"", false)
+                        } else {
+                            hpack.push(mut f, b"v", b, false)
+                        }
+                        if behind == 1 {
+                            hpack.push(mut f, b"last", b"Some Text, 16 bytes or more", false)
+                        }
+                        let got = match engine.check_terminal_headers(p.c, f, trailers) {
+                            Ok(_) => None,
+                            Error(Message(fault)) => Some(fault),
+                            Error(_) => return fail("field bytes", string.from("another refusal")),
+                        }
+                        if got != want {
+                            return fail(
+                                "field bytes", "byte \(i) at \(at) of \(len), name \(as_name), behind \(behind)",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 @test
 pub fn engine_send_validation_refuses_every_fault() -> Result[(), String] {
     let get_head = common("GET")

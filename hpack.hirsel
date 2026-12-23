@@ -85,6 +85,69 @@ pub fn sensitive(f: Fields, i: u64) -> bool {
     f.spans[i].sensitive
 }
 
+/// True only when every name is a nonempty run of a-z, 0-9 and hyphens after an optional
+/// colon, and no value holds a byte below 0x20 or begins or ends with a space.
+/// False means only that the fields need checking one by one.
+pkg fn plain(f: Fields) -> bool noalloc {
+    let n = list.len(f.buf)
+    if n < 32 {
+        return false
+    }
+    let space: Simd[u8, 32] = simd.splat(0x20)
+    let last: Simd[u8, 32] = list.lanes(f.buf, n - 32)
+    let mut control = simd.lt(last, space)
+    let mut done = 0u64
+    while done + 32 < n {
+        let chunk: Simd[u8, 32] = list.lanes(f.buf, done)
+        control = control | simd.lt(chunk, space)
+        done += 32
+    }
+    if simd.any(control) {
+        return false
+    }
+    let a: Simd[u8, 16] = simd.splat(b'a')
+    let zero: Simd[u8, 16] = simd.splat(b'0')
+    let hyphen: Simd[u8, 16] = simd.splat(b'-')
+    let letters: Simd[u8, 16] = simd.splat(26)
+    let digits: Simd[u8, 16] = simd.splat(10)
+    let mut at = 0u64
+    for i in 0u64 .. list.len(f.spans) {
+        let span = f.spans[i]
+        if at < span.name_end && f.buf[at] == b':' {
+            at += 1
+        }
+        if at == span.name_end {
+            return false
+        }
+        while at < span.name_end {
+            let from = if at + 16 <= n {
+                at
+            } else {
+                n - 16
+            }
+            let end = if from + 16 < span.name_end {
+                from + 16
+            } else {
+                span.name_end
+            }
+            let b: Simd[u8, 16] = list.lanes(f.buf, from)
+            let named = simd.lt(simd.wrapping_sub(b, a), letters)
+                | simd.lt(simd.wrapping_sub(b, zero), digits)
+                | simd.eq(b, hyphen)
+            let odd = (simd.bitmask(named) ^ 0xffff) >> (at - from)
+            if odd & ((1u64 << (end - at)) - 1) != 0 {
+                return false
+            }
+            at = end
+        }
+        if at < span.value_end && (f.buf[at] == 0x20 || f.buf[span.value_end - 1] == 0x20) {
+            return false
+        }
+        at = span.value_end
+    }
+    true
+}
+
 /// RFC 7541 §4.1 / RFC 9113 §10.5.1: the sum over fields of name + value + 32.
 pub fn size(f: Fields) -> u64 {
     list.len(f.buf) + FIELD_OVERHEAD * list.len(f.spans)

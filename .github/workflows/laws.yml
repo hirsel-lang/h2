@@ -67,6 +67,7 @@ jobs:
         hirsel.ai/h2@4/laws/engine_connection_overrun_is_flow_control
         hirsel.ai/h2@4/laws/engine_continuation_flood_is_calm
         hirsel.ai/h2@4/laws/engine_credit_release_is_independent_of_response_output
+        hirsel.ai/h2@4/laws/engine_field_bytes_are_judged_at_every_place
         hirsel.ai/h2@4/laws/engine_fragmentation_invariance
         hirsel.ai/h2@4/laws/engine_goaway_reports_unprocessed_streams
         hirsel.ai/h2@4/laws/engine_goaway_sent_gives_minimal_processing

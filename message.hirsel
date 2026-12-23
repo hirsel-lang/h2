@@ -24,11 +24,13 @@ pub type Fault: key =
 type Kind: key = RequestHead | ResponseHead | TrailerBlock
 
 /// What a valid head tells the stream: the response status (0 for a request), the
-/// declared content-length, and whether a request is HEAD (its response has no content).
+/// declared content-length, whether a request is HEAD (its response has no content), and
+/// whether a priority field is present.
 type Shape: key {
     status: u16,
     content_length: Option[u64],
-    head: bool
+    head: bool,
+    prioritized: bool
 }
 
 /// Per byte of a field name: 0 when RFC 9113 §8.2.1 allows it, 1 when it does not.
@@ -124,17 +126,19 @@ fn pseudo(n: Bytes) -> Option[u64] {
 }
 
 /// The ordinary fields with a rule of their own; Hop is connection-specific.
-type Known: key = Plain | Te | Host | ContentLength | Hop
+type Known: key = Plain | Te | Host | ContentLength | Priority | Hop
 
 fn known(n: Bytes) -> Known {
     match list.len(n) {
         2 if is(n, "te") => Te,
         4 if is(n, "host") => Host,
         7 if is(n, "upgrade") => Hop,
-        10 if is(n, "connection") || is(n, "keep-alive") => Hop,
-        14 if is(n, "content-length") => ContentLength,
-        16 if is(n, "proxy-connection") => Hop,
-        17 if is(n, "transfer-encoding") => Hop,
+        8 if n[0] == b'p' && is(n, "priority") => Priority,
+        10 if n[0] == b'c' && is(n, "connection") => Hop,
+        10 if n[0] == b'k' && is(n, "keep-alive") => Hop,
+        14 if n[0] == b'c' && is(n, "content-length") => ContentLength,
+        16 if n[0] == b'p' && is(n, "proxy-connection") => Hop,
+        17 if n[0] == b't' && is(n, "transfer-encoding") => Hop,
         _ => Plain,
     }
 }
@@ -226,7 +230,12 @@ fn check_request(
     }
     if let Some(i) = at[3] {
         let authority = hpack.value(f, i)
-        if !unbroken(authority) || (http && !std.http.valid_authority(authority)) {
+        let sound = if http {
+            std.http.valid_authority(authority)
+        } else {
+            unbroken(authority)
+        }
+        if !sound {
             return Error(BadValue)
         }
         if let Some(h) = host {
@@ -254,11 +263,14 @@ fn check_fields(f: hpack.Fields, kind: Kind) -> Result[Shape, Fault] {
     let mut connect = false
     let mut head = false
     let mut path_empty = false
+    let mut prioritized = false
+    let plain = hpack.plain(f)
     for i in 0u64 .. hpack.count(f) {
         let n = hpack.name(f, i)
-        let v = hpack.value(f, i)
-        check_name(n)?
-        check_value(v)?
+        if !plain {
+            check_name(n)?
+            check_value(hpack.value(f, i))?
+        }
         if n[0] == 0x3a {
             if regular {
                 return Error(PseudoAfterRegular)
@@ -277,6 +289,7 @@ fn check_fields(f: hpack.Fields, kind: Kind) -> Result[Shape, Fault] {
                 return Error(DuplicatePseudo)
             }
             at[p] = Some(i)
+            let v = hpack.value(f, i)
             if p == 0 && !token(v) {
                 return Error(BadValue)
             }
@@ -303,12 +316,15 @@ fn check_fields(f: hpack.Fields, kind: Kind) -> Result[Shape, Fault] {
         regular = true
         match known(n) {
             Plain => {},
+            Priority => {
+                prioritized = true
+            },
             Hop => return Error(ConnectionSpecific),
-            Te => if !is(v, "trailers") {
+            Te => if !is(hpack.value(f, i), "trailers") {
                 return Error(TeNotTrailers)
             },
             ContentLength => {
-                let Some(x) = decimal(v) else {
+                let Some(x) = decimal(hpack.value(f, i)) else {
                     return Error(BadContentLength)
                 }
                 if let Some(y) = length {
@@ -356,5 +372,5 @@ fn check_fields(f: hpack.Fields, kind: Kind) -> Result[Shape, Fault] {
         },
         TrailerBlock => {},
     }
-    Ok(Shape(status, content_length: length, head))
+    Ok(Shape(status, content_length: length, head, prioritized))
 }
