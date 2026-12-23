@@ -389,7 +389,16 @@ fn serve_page(take job: PageServer) -> Result[(), Error] waits {
         Ok(take halves) => take halves,
         Error(e) => return Error(Net(e)),
     }
-    serve_connection(tasks, clock, silent_stderr(), take r, take w, options(), take page, page_handler)
+    serve_connection(
+        tasks,
+        clock,
+        silent_stderr(),
+        take r,
+        take w,
+        options(),
+        take page,
+        page_handler,
+    )
 }
 
 fn read_page(mut r: ReadHalf, mut w: WriteHalf, size: u64) -> Result[(), String] waits {
@@ -2178,13 +2187,31 @@ fn serve_twice(take job: ServeTwice) -> (Result[(), Error], Result[(), Error]) w
     let first = match accept_one(mut listener) {
         Ok(
             (take r, take w),
-        ) => serve_connection(tasks, clock, silent_stderr(), take r, take w, clone(o), clock, handler),
+        ) => serve_connection(
+            tasks,
+            clock,
+            silent_stderr(),
+            take r,
+            take w,
+            clone(o),
+            clock,
+            handler,
+        ),
         Error(e) => Error(Net(e)),
     }
     let second = match accept_one(mut listener) {
         Ok(
             (take r, take w),
-        ) => serve_connection(tasks, clock, silent_stderr(), take r, take w, take o, clock, handler),
+        ) => serve_connection(
+            tasks,
+            clock,
+            silent_stderr(),
+            take r,
+            take w,
+            take o,
+            clock,
+            handler,
+        ),
         Error(e) => Error(Net(e)),
     }
     (take first, take second)
@@ -4432,7 +4459,10 @@ fn trapped_connections_release_their_slots_and_loans_in_each_unit(
         take life,
         take _ended,
     ): (core.Client[()], core.Inbox[()]) = result.unwrap(conn.new(1, bytes 0))
-    let (take reports, take _logger) = result.unwrap(diagnostics(tasks, world.clock, silent_stderr()))
+    let (
+        take reports,
+        take _logger,
+    ) = result.unwrap(diagnostics(tasks, world.clock, silent_stderr()))
     let mut members: List[Member] = list.new()
     let mut units: List[Task[bool]] = list.new()
     for index in 0u64 .. limits.units {
@@ -4520,7 +4550,10 @@ fn losing_a_busy_unit_wakes_the_supervisor_and_reclaims_the_socket(
         Watch(life: take ended, events: conn.client(events), notice: Exited(0)),
         watch_end,
     )
-    let (take reports, take _logger) = result.unwrap(diagnostics(tasks, world.clock, silent_stderr()))
+    let (
+        take reports,
+        take _logger,
+    ) = result.unwrap(diagnostics(tasks, world.clock, silent_stderr()))
     let launch: Launch[
         GroupSeed,
         Clock,
