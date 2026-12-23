@@ -742,6 +742,37 @@ pub fn engine_cancel_race_is_ignored() -> Result[(), String] {
     Ok(())
 }
 
+/// RFC 9113 §5.1: what the peer sent before it saw our RST_STREAM is ignored. bug: the rest of a
+/// few refused uploads counted as a flood and ended the connection under every other request.
+@test
+pub fn engine_refused_uploads_in_flight_are_no_flood() -> Result[(), String] {
+    let l = h2.limits()
+    let mut p = server(l, 65535)
+    remote_headers(mut p, 1, common("POST"), false)
+    // Eight uploads, each longer than declared from its first frame, each filling its window of
+    // 65,535 bytes in frames of 1 KiB: 512 frames.
+    for k in 1u32 .. 9 {
+        remote_headers(mut p, 2 * k + 1, with(common("POST"), "content-length: 4\n"), false)
+        for _ in 0u64 .. 63 {
+            remote_data(mut p, 2 * k + 1, xs(1024), false)
+        }
+        remote_data(mut p, 2 * k + 1, xs(1023), true)
+        engine.drained(mut p.c)
+    }
+    if let Some(_) = p.err {
+        return fail(string.from("refused"), string.from("late DATA killed the connection"))
+    }
+    list.clear(mut p.events)
+    remote_data(mut p, 1, b"last", true)
+    if list.len(p.events) != 1 {
+        return fail(string.from("refused"), string.from("the other upload did not go on"))
+    }
+    let Data(stream: 1, end_stream: true, ..) = p.events[0] else {
+        return fail(string.from("refused"), string.from("the other upload did not finish"))
+    }
+    Ok(())
+}
+
 // Floods end in ENHANCE_YOUR_CALM after a count derived from Limits.
 fn calm(p: Peer) -> bool {
     conn_failed(p, EnhanceYourCalm)

@@ -790,6 +790,14 @@ fn drop_slot(mut c: Connection, mut p: StreamPool, i: u64) {
     c.stream_head = vacate(mut p.streams, c.stream_head, i)
 }
 
+/// The window the peer has on a stream it has just opened.
+fn peer_window(c: Connection) -> i64 {
+    if c.acked {
+        return int.narrow(c.l.tuning.initial_window_size)
+    }
+    DEFAULT_WINDOW
+}
+
 fn insert(
     mut c: Connection,
     mut p: StreamPool,
@@ -798,11 +806,7 @@ fn insert(
     local: bool,
     prio: http_wire.priority.Priority,
 ) -> u64 {
-    let recv: i64 = if c.acked {
-        int.narrow(c.l.tuning.initial_window_size)
-    } else {
-        DEFAULT_WINDOW
-    }
+    let recv = peer_window(c)
     let send: i64 = int.widen(c.peer.initial_window_size)
     c
         .stream_head = occupy(
@@ -1026,8 +1030,14 @@ fn stream_error(
 ) -> Result[Event, ConnError] {
     let code = stream_code(why)
     frame.write_rst_stream(id, h2.code_wire(code), mut out)
+    let mut window = peer_window(c)
     if let Some(i) = find(c, p, id) {
+        window = p.streams.rows[i].value.recv_window
         drop_slot(mut c, mut p, i)
+    }
+    // After END_STREAM nothing more is on its way.
+    if why != Closed && why != HalfClosed {
+        expect_late(mut c, window)
     }
     remember_reset(mut c, id)
     if why != Refused {
@@ -1802,6 +1812,16 @@ fn expect_answer(mut c: Connection, mut p: StreamPool, i: u64) {
     restore_data_budget(mut c, kept)
     p.streams.rows[i].value.small_free = true
     p.streams.rows[i].value.small_held = 0
+}
+
+/// Already on its way to a stream we reset may be DATA up to its window, a head, trailers and one
+/// WINDOW_UPDATE.
+fn expect_late(mut c: Connection, window: i64) {
+    if window > 0 {
+        let more = int.saturating_add(c.late_bytes, int.narrow(window))
+        c.late_bytes = order.min(more, c.l.tuning.connection_window)
+    }
+    c.late_frames = int.saturating_add(c.late_frames, 3)
 }
 
 /// A frame of length flow-controlled bytes for a closed stream. What was in flight when we
@@ -2817,14 +2837,7 @@ pub fn reset(
         return Error(NotOpen(state(c, p, stream)))
     }
     frame.write_rst_stream(stream, h2.code_wire(code), mut out)
-    // Already on its way may be DATA up to the stream's window, a head, trailers and one
-    // WINDOW_UPDATE.
-    let window = p.streams.rows[i].value.recv_window
-    if window > 0 {
-        let more = int.saturating_add(c.late_bytes, int.narrow(window))
-        c.late_bytes = order.min(more, c.l.tuning.connection_window)
-    }
-    c.late_frames = int.saturating_add(c.late_frames, 3)
+    expect_late(mut c, p.streams.rows[i].value.recv_window)
     p.streams.rows[i].value.state = Closed
     drop_slot(mut c, mut p, i)
     remember_reset(mut c, stream)

@@ -3,7 +3,7 @@ pkg_v1.Lock(
     packages: [
         ("hirsel.ai/h2@5", LockRow(
             kind: Member(
-                version: "5.0.3",
+                version: "5.0.4",
                 dir: ".",
             ),
             edges: ["hirsel.ai/http_wire@1", "std@1"],
