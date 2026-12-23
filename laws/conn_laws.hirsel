@@ -3689,18 +3689,13 @@ fn a_peer_that_does_not_read_loses_lent_room_and_a_handler_at_work_keeps_it(
     Ok(())
 }
 
-type Caller: send {
-    peer: RoomPeer,
-    clock: Clock
-}
-
 /// A client whose handler holds 4 MiB of room.
-fn caller(world: Loopback, addr: Addr, who: String) -> Result[Caller, String] waits {
+fn caller(world: Loopback, addr: Addr, who: String) -> Result[RoomPeer, String] waits {
     let mut peer = room_peer(world.net, addr)?
     advance(world, SECOND / 4)
     expect_order(mut peer, 1, true, b"4", b'y', who)?
     advance(world, SECOND / 4)
-    Ok(Caller(peer: take peer, clock: world.clock))
+    Ok(take peer)
 }
 
 /// Body bytes that a phone on a poor link moves in a second, with all its streams.
@@ -3716,73 +3711,185 @@ fn dashes(n: u64) -> Bytes {
 
 /// Eight uploads of 4 MiB at once in turn, the first of which holds 4 MiB of room. The others
 /// wait for more than is left, and can send no more than their windows. The first finishes.
-fn phone_uploads(take job: Caller) -> Result[(), String] waits {
-    let Caller(peer: take peer, clock) = take job
-    let mut p = take peer
-    let mut left: List[u64] = list.new()
-    list.push(mut left, 4 * MIB)
-    for i in 1u32 .. 8 {
-        give_order(mut p, 2 * i + 1, true, b"8")?
-        list.push(mut left, 61440)
-    }
-    let part = PHONE / 2
-    let data = dashes(part)
-    let mut at = host.mono_ns(clock) + SECOND / 4
-    let mut i: u64 = 0
-    while left[0] > 0 {
-        if left[i] > 0 {
-            at += SECOND / 2
-            host.sleep_until(clock, at)
-            give_order(mut p, 2 * int.narrow(i) + 1, false, data)?
-            left[i] -= part
-        }
-        i = (i + 1) % 8
-    }
-    expect_order(mut p, 1, false, b".", b'.', "the phone's whole upload")
+type PhoneUpload {
+    peer: RoomPeer,
+    left: List[u64],
+    turn: u64,
+    at: Option[u64]
 }
 
 /// Four downloads of 2 MiB at once, the first of which holds 4 MiB of room. The phone opens
 /// its windows by what has come through its link, and the first response arrives whole.
-fn phone_downloads(take job: Caller) -> Result[(), String] waits {
-    let Caller(peer: take peer, clock) = take job
-    let mut p = take peer
-    for i in 0u32 .. 4 {
-        give_order(mut p, 2 * i + 1, i > 0, b"wwwwwwwwwwwwwwww.")?
+type PhoneDownload {
+    peer: RoomPeer,
+    unread: List[Frame],
+    next: u64,
+    owed: (u32, u64),
+    got: u64,
+    at: Option[u64]
+}
+
+/// Two phones on one clock. A phone's bytes on TCP are invisible to the clock, so its step
+/// ends only once they have arrived, and time never passes in the middle of one.
+type Phones {
+    up: PhoneUpload,
+    down: PhoneDownload
+}
+
+/// Collects what the server sent before it answered a PING.
+fn phone_fence(mut p: RoomPeer, mut frames: List[Frame], who: String) -> Result[(), String] waits {
+    if let Error(_) = put(mut p.write, raw_frame(6, 0, 0, b"phonetcp")) {
+        return Error("\(who) lost its connection")
     }
-    let mut got: u64 = 0
-    let mut at = host.mono_ns(clock) + SECOND / 4
     loop {
-        let Ok(take f) = read_frame(mut p.read) else {
-            return Error("the phone's connection ended after \(got) bytes")
+        let f = phone_frame(mut p, who)?
+        if f.kind == 6 && f.flags == 1 && f.payload == b"phonetcp" {
+            return Ok(())
         }
+        list.push(mut frames, take f)
+    }
+}
+
+fn phone_frame(mut p: RoomPeer, who: String) -> Result[Frame, String] waits {
+    let Ok(take f) = read_frame(mut p.read) else {
+        return Error("\(who) lost its connection")
+    }
+    if f.kind == 7 {
+        return Error("\(who) got a GOAWAY")
+    }
+    Ok(take f)
+}
+
+fn start_phones(
+    clock: Clock,
+    take sender: RoomPeer,
+    take reader: RoomPeer,
+) -> Result[Phones, String] waits {
+    let start = host.mono_ns(clock) + SECOND / 4
+    let mut up = take sender
+    let mut left: List[u64] = list.new()
+    list.push(mut left, 4 * MIB)
+    for i in 1u32 .. 8 {
+        give_order(mut up, 2 * i + 1, true, b"8")?
+        list.push(mut left, 61440)
+    }
+    let mut down = take reader
+    for i in 0u32 .. 4 {
+        give_order(mut down, 2 * i + 1, i > 0, b"wwwwwwwwwwwwwwww.")?
+    }
+    let mut phones = Phones(
+        up: PhoneUpload(peer: take up, left: take left, turn: 0, at: Some(start + SECOND / 2)),
+        down: PhoneDownload(
+            peer: take down,
+            unread: list.new(),
+            next: 0,
+            owed: (0, 0),
+            got: 0,
+            at: Some(start),
+        ),
+    )
+    receive_part(mut phones.down, start)?
+    Ok(take phones)
+}
+
+fn send_part(mut u: PhoneUpload, now: u64) -> Result[(), String] waits {
+    while u.left[u.turn] == 0 {
+        u.turn = (u.turn + 1) % 8
+    }
+    let part = PHONE / 2
+    give_order(mut u.peer, 2 * int.narrow(u.turn) + 1, false, dashes(part))?
+    let mut answers: List[Frame] = list.new()
+    phone_fence(mut u.peer, mut answers, "the phone that uploads")?
+    for f in answers {
         if f.kind == 3 && f.stream == 1 {
-            return Error("the phone's download was reset after \(got) bytes")
+            return Error("the phone's upload was reset with \(u.left[0]) bytes left")
         }
-        if f.kind != 0 {
+    }
+    u.left[u.turn] -= part
+    u.turn = (u.turn + 1) % 8
+    u.at = Some(now + SECOND / 2)
+    if u.left[0] == 0 {
+        expect_order(mut u.peer, 1, false, b".", b'.', "the phone's whole upload")?
+        u.at = None
+    }
+    Ok(())
+}
+
+/// Waits for the next DATA frame and sets the time at which the link has carried it.
+fn receive_part(mut d: PhoneDownload, now: u64) -> Result[(), String] waits {
+    loop {
+        if d.next == list.len(d.unread) {
+            d.unread = list.new()
+            d.next = 0
+            let f = phone_frame(mut d.peer, "the phone that downloads")?
+            list.push(mut d.unread, take f)
+        }
+        let (
+            kind,
+            flags,
+            stream,
+        ) = (d.unread[d.next].kind, d.unread[d.next].flags, d.unread[d.next].stream)
+        let n = list.len(d.unread[d.next].payload)
+        d.next += 1
+        if kind == 3 && stream == 1 {
+            return Error("the phone's download was reset after \(d.got) bytes")
+        }
+        if kind != 0 {
             continue
         }
-        let n = list.len(f.payload)
-        if f.stream == 1 {
-            got += n
-            if f.flags & 1 != 0 {
-                break
+        if stream == 1 {
+            d.got += n
+            if flags & 1 != 0 {
+                d.at = None
+                return if d.got == 2 * MIB {
+                    Ok(())
+                } else {
+                    Error("the phone's download ended after \(d.got) bytes")
+                }
             }
         }
         if n > 0 {
-            at = std.order.max(at, host.mono_ns(clock)) + n * SECOND / PHONE
-            host.sleep_until(clock, at)
-            let mut more: Bytes = list.new()
-            put_u32(mut more, int.narrow(n))
-            if let Error(_) = put(mut p.write, raw_frame(8, 0, 0, more)) {
-                return Error("the phone's connection ended after \(got) bytes")
-            }
-            let _ = put(mut p.write, raw_frame(8, 0, f.stream, more))
+            d.owed = (stream, n)
+            d.at = Some(now + n * SECOND / PHONE)
+            return Ok(())
         }
     }
-    if got == 2 * MIB {
-        Ok(())
-    } else {
-        Error("the phone's download ended after \(got) bytes")
+}
+
+fn open_windows(mut d: PhoneDownload) -> Result[(), String] waits {
+    let (stream, n) = d.owed
+    let mut more: Bytes = list.new()
+    put_u32(mut more, int.narrow(n))
+    let mut out = raw_frame(8, 0, 0, more)
+    list.append(mut out, raw_frame(8, 0, stream, more))
+    if let Error(_) = put(mut d.peer.write, out) {
+        return Error("the phone's connection ended after \(d.got) bytes")
+    }
+    phone_fence(mut d.peer, mut d.unread, "the phone that downloads")
+}
+
+/// Moves the clock, and each phone when its next step is due.
+fn pass(world: Loopback, mut phones: Phones, by: u64) -> Result[(), String] waits {
+    let until = host.mono_ns(world.clock) + by
+    loop {
+        let mut now = until
+        if let Some(at) = phones.up.at {
+            now = std.order.min(now, at)
+        }
+        if let Some(at) = phones.down.at {
+            now = std.order.min(now, at)
+        }
+        advance(world, now - host.mono_ns(world.clock))
+        if phones.up.at == Some(now) {
+            send_part(mut phones.up, now)?
+        }
+        if phones.down.at == Some(now) {
+            open_windows(mut phones.down)?
+            receive_part(mut phones.down, now)?
+        }
+        if now == until {
+            return Ok(())
+        }
     }
 }
 
@@ -3808,27 +3915,28 @@ fn trickle(mut p: RoomPeer) -> Result[bool, String] waits {
 fn insist(
     mut p: RoomPeer,
     world: Loopback,
+    mut phones: Phones,
     mut slow: RoomPeer,
     mut live: bool,
 ) -> Result[u64, String] waits {
     let start = host.mono_ns(world.clock)
     let mut first = true
     loop {
-        advance(world, SECOND / 4)
+        pass(world, mut phones, SECOND / 4)?
         if live {
             live = trickle(mut slow)?
         }
         let answer = order(mut p, 1, first, b"8")?
-        advance(world, SECOND / 4)
+        pass(world, mut phones, SECOND / 4)?
         if answer == b'y' {
             break
         }
         first = false
-        advance(world, SECOND / 4)
+        pass(world, mut phones, SECOND / 4)?
         if live {
             live = trickle(mut slow)?
         }
-        advance(world, SECOND / 4)
+        pass(world, mut phones, SECOND / 4)?
     }
     Ok(host.mono_ns(world.clock) - start)
 }
@@ -3847,18 +3955,17 @@ fn slow_clients_keep_room_on_a_full_server_and_still_or_trickling_ones_lose_it(
     let reader = caller(world, rooms.addr, "the phone that downloads")?
     let mut slow = caller(world, rooms.addr, "the peer that trickles")?
     let still = caller(world, rooms.addr, "the peer that stands still")?
-    let up = task.spawn(tasks, bytes 1048576, take sender, phone_uploads)
-    let down = task.spawn(tasks, bytes 1048576, take reader, phone_downloads)
+    let mut phones = start_phones(world.clock, take sender, take reader)?
     for _ in 0u64 .. 20 {
-        advance(world, SECOND / 4)
-        if !trickle(mut slow.peer)? {
+        pass(world, mut phones, SECOND / 4)?
+        if !trickle(mut slow)? {
             return Error("a trickling peer lost its room before anyone asked")
         }
-        advance(world, SECOND / 4)
+        pass(world, mut phones, SECOND / 4)?
     }
     let mut a = room_peer(world.net, rooms.addr)?
     let mut live = true
-    let waited = insist(mut a, world, mut slow.peer, mut live)?
+    let waited = insist(mut a, world, mut phones, mut slow, mut live)?
     if waited < 19 * SECOND || waited > 32 * SECOND {
         return Error("the room of the two was free after \(waited) ns")
     }
@@ -3870,21 +3977,11 @@ fn slow_clients_keep_room_on_a_full_server_and_still_or_trickling_ones_lose_it(
     give_order(mut a, 1, false, work)?
     sync_room(mut a)?
     let mut b = room_peer(world.net, rooms.addr)?
-    let asked = insist(mut b, world, mut slow.peer, mut live)?
-    let mut phones: List[Task[Result[(), String]]] = list.new()
-    list.push(mut phones, take up)
-    list.push(mut phones, take down)
-    while let Some(take phone) = list.pop(mut phones) {
-        match task.try_join(take phone) {
-            Ok(Ok(Ok(()))) => {},
-            Ok(Ok(Error(e))) => return Error("\(e), \(asked) ns after the last call"),
-            Ok(Error(_)) => return Error("a phone's task failed"),
-            Error(take pending) => {
-                list.push(mut phones, take pending)
-                advance(world, SECOND)
-            },
-        }
+    let _ = insist(mut b, world, mut phones, mut slow, mut live)?
+    while phones.up.at != None || phones.down.at != None {
+        pass(world, mut phones, SECOND)?
     }
+    let _ = take phones
     let _ = (take a, take b, take still, take slow)
     stop_rooms(take rooms)
     let _ = take world
