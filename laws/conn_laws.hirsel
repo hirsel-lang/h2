@@ -1,4 +1,4 @@
-// The drivers against scripted peers on the simulated network and clock. Each peer writes
+// Scripted peers use a virtual clock and either simulated sockets or loopback TCP. Each writes
 // and reads raw RFC 9113 frames built here by hand, so the expected bytes and codes come
 // from the RFC, not from the engine.
 type LawLink: send {
@@ -3356,13 +3356,60 @@ fn expect_order(
     }
 }
 
+// A TCP packet in flight is invisible to clock.idle. Keep time still until the
+// peer has seen the frame that starts the timed part of the law.
+type Loopback {
+    clock: Clock,
+    net: Net,
+    advance: Sender[u64],
+    done: Receiver[()],
+    ticker: Task[()]
+}
+
+fn tick_loopback(take job: (ClockHand, Receiver[u64], Sender[()])) waits {
+    let (take initial, take requests, take done) = take job
+    let mut hand = take initial
+    let mut now = 0u64
+    while let Ok(until) = channel.receive(requests) {
+        while now < until {
+            now = match core.clock.idle(mut hand) {
+                Some(at) => std.order.min(at, until),
+                None => until,
+            }
+            core.clock.advance_to(mut hand, now)
+        }
+        let _ = core.clock.idle(mut hand)
+        if let Error(_) = channel.send(done, ()) {
+            return
+        }
+    }
+}
+
+fn loopback(tasks: Tasks, n: Net) -> Loopback {
+    let (clock, take hand) = provide.clock(0, 0)
+    let (take advance, take requests): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let (take reply, take done): (Sender[()], Receiver[()]) = channel.new(1)
+    let ticker = task.spawn(
+        tasks,
+        bytes 65536,
+        (take hand, take requests, take reply),
+        tick_loopback,
+    )
+    Loopback(clock, net: n, advance: take advance, done: take done, ticker: take ticker)
+}
+
+fn advance(world: Loopback, by: u64) waits {
+    result.unwrap(channel.send(world.advance, host.mono_ns(world.clock) + by))
+    result.unwrap(channel.receive(world.done))
+}
+
 type Rooms {
     server: Task[Result[(), Error]],
     addr: Addr
 }
 
 fn start_rooms(
-    world: LawWorld,
+    world: Loopback,
     tasks: Tasks,
     budget: u64,
     handler: fn(Clock, take Stream) waits,
@@ -3404,8 +3451,9 @@ fn room_config() -> std.sim.net.Config {
 @test
 fn widened_room_is_capped_and_never_keeps_other_connections_out(
     tasks: Tasks,
+    n: Net,
 ) -> Result[(), String] waits {
-    let world = law_world_with(tasks, room_config())
+    let world = loopback(tasks, n)
     // Half of 24 MiB is lent at most, so 12 MiB pays for the connections.
     let rooms = start_rooms(world, tasks, 24 * MIB, room_handler)?
     let mut a = room_peer(world.net, rooms.addr)?
@@ -3425,8 +3473,8 @@ fn widened_room_is_capped_and_never_keeps_other_connections_out(
 }
 
 @test
-fn widened_room_is_back_when_the_handler_ends(tasks: Tasks) -> Result[(), String] waits {
-    let world = law_world_with(tasks, room_config())
+fn widened_room_is_back_when_the_handler_ends(tasks: Tasks, n: Net) -> Result[(), String] waits {
+    let world = loopback(tasks, n)
     let rooms = start_rooms(world, tasks, 16 * MIB, room_handler)?
     let mut a = room_peer(world.net, rooms.addr)?
     let mut id: u32 = 1
@@ -3456,30 +3504,58 @@ fn widened_room_is_back_when_the_handler_ends(tasks: Tasks) -> Result[(), String
     Ok(())
 }
 
+// A PING acknowledgement fences earlier writes, including those still in the kernel.
+fn sync_room(mut peer: RoomPeer) -> Result[(), String] waits {
+    if let Error(_) = put(mut peer.write, raw_frame(6, 0, 0, b"roomtime")) {
+        return Error("the peer could not send PING")
+    }
+    loop {
+        let Ok(take f) = read_frame(mut peer.read) else {
+            return Error("the peer closed before acknowledging PING")
+        }
+        if f.kind == 6 && f.flags == 1 && f.payload == b"roomtime" {
+            return Ok(())
+        }
+        if f.kind == 3
+            || f.kind == 7
+            || f.kind == 0 && (list.len(f.payload) == 0 || f.payload[0] != b'w') {
+            return Error("a stream answered or ended before its turn")
+        }
+    }
+}
+
 // Handlers of one connection wait for each other's room in turn. A deadline ends the wait,
 // and a peer that sends nothing for the room it has keeps the others waiting 20 seconds.
 @test
 fn handlers_wait_their_turn_for_room_and_a_silent_peer_loses_it(
     tasks: Tasks,
+    n: Net,
 ) -> Result[(), String] waits {
-    let world = law_world_with(tasks, room_config())
+    let world = loopback(tasks, n)
     let rooms = start_rooms(world, tasks, 24 * MIB, room_handler)?
     let mut a = room_peer(world.net, rooms.addr)?
     expect_order(mut a, 1, true, b"8", b'y', "one handler borrows everything")?
     let start = host.mono_ns(world.clock)
-    // Pause briefly in virtual time between orders so each handler enters widen before the
-    // next opens, fixing their turn order independently of handler scheduling.
+    // The PING and idle round let each handler enter widen before the next opens.
     give_order(mut a, 3, true, b"d1")?
-    host.sleep_until(world.clock, host.mono_ns(world.clock) + 10000000)
+    sync_room(mut a)?
+    advance(world, 10000000)
     give_order(mut a, 5, true, b"5")?
-    host.sleep_until(world.clock, host.mono_ns(world.clock) + 10000000)
+    sync_room(mut a)?
+    advance(world, 10000000)
     give_order(mut a, 7, true, b"4")?
-    host.sleep_until(world.clock, host.mono_ns(world.clock) + 10000000)
+    sync_room(mut a)?
+    advance(world, 10000000)
     give_order(mut a, 9, true, b"3")?
+    sync_room(mut a)?
+    advance(world, SECOND)
     expect_answer(mut a, 3, b'!', "a deadline ends the wait")?
     if host.mono_ns(world.clock) - start > 2 * SECOND {
         return Error("the waiting handler outlived its deadline")
     }
+    advance(world, start + 19 * SECOND - 1 - host.mono_ns(world.clock))
+    sync_room(mut a)?
+    advance(world, 3 * SECOND)
     // The room goes on before the silent stream's reset is written, or after.
     let one = next_answer(mut a)?
     let other = next_answer(mut a)?
@@ -3511,8 +3587,9 @@ fn handlers_wait_their_turn_for_room_and_a_silent_peer_loses_it(
 @test
 fn every_advertised_stream_can_wait_for_room_and_a_small_request_does_not(
     tasks: Tasks,
+    n: Net,
 ) -> Result[(), String] waits {
-    let world = law_world_with(tasks, room_config())
+    let world = loopback(tasks, n)
     let rooms = start_rooms(world, tasks, 24 * MIB, room_handler)?
     let mut a = room_peer(world.net, rooms.addr)?
     let last = 2 * advertised_streams(mut a.read)? - 1
@@ -3556,8 +3633,9 @@ fn every_advertised_stream_can_wait_for_room_and_a_small_request_does_not(
 @test
 fn a_peer_that_does_not_read_loses_lent_room_and_a_handler_at_work_keeps_it(
     tasks: Tasks,
+    n: Net,
 ) -> Result[(), String] waits {
-    let world = law_world_with(tasks, room_config())
+    let world = loopback(tasks, n)
     let rooms = start_rooms(world, tasks, 24 * MIB, room_handler)?
     let mut a = room_peer(world.net, rooms.addr)?
     // Its other streams may go on: the connection's window is open, only stream 1's is not.
@@ -3569,6 +3647,10 @@ fn a_peer_that_does_not_read_loses_lent_room_and_a_handler_at_work_keeps_it(
     expect_order(mut a, 1, true, b"8w", b'y', "the first handler borrows everything")?
     let start = host.mono_ns(world.clock)
     give_order(mut a, 3, true, b"8")?
+    sync_room(mut a)?
+    advance(world, 19 * SECOND - 1)
+    sync_room(mut a)?
+    advance(world, 4 * SECOND)
     let mut reset = false
     loop {
         match next_answer(mut a)? {
@@ -3589,6 +3671,8 @@ fn a_peer_that_does_not_read_loses_lent_room_and_a_handler_at_work_keeps_it(
     }
     give_order(mut a, 3, false, b"s")?
     give_order(mut a, 5, true, b"8")?
+    sync_room(mut a)?
+    advance(world, 20 * SECOND)
     expect_answer(mut a, 3, b's', "a handler at work for 20 seconds")?
     expect_order(mut a, 3, false, b".", b'.', "its response")?
     expect_answer(mut a, 5, b'y', "the next in line")?
@@ -3604,9 +3688,11 @@ type Caller: send {
 }
 
 /// A client whose handler holds 4 MiB of room.
-fn caller(world: LawWorld, addr: Addr, who: String) -> Result[Caller, String] waits {
+fn caller(world: Loopback, addr: Addr, who: String) -> Result[Caller, String] waits {
     let mut peer = room_peer(world.net, addr)?
+    advance(world, SECOND / 4)
     expect_order(mut peer, 1, true, b"4", b'y', who)?
+    advance(world, SECOND / 4)
     Ok(Caller(peer: take peer, clock: world.clock))
 }
 
@@ -3634,7 +3720,7 @@ fn phone_uploads(take job: Caller) -> Result[(), String] waits {
     }
     let part = PHONE / 2
     let data = dashes(part)
-    let mut at = host.mono_ns(clock)
+    let mut at = host.mono_ns(clock) + SECOND / 4
     let mut i: u64 = 0
     while left[0] > 0 {
         if left[i] > 0 {
@@ -3657,7 +3743,7 @@ fn phone_downloads(take job: Caller) -> Result[(), String] waits {
         give_order(mut p, 2 * i + 1, i > 0, b"wwwwwwwwwwwwwwww.")?
     }
     let mut got: u64 = 0
-    let mut at = host.mono_ns(clock)
+    let mut at = host.mono_ns(clock) + SECOND / 4
     loop {
         let Ok(take f) = read_frame(mut p.read) else {
             return Error("the phone's connection ended after \(got) bytes")
@@ -3693,28 +3779,51 @@ fn phone_downloads(take job: Caller) -> Result[(), String] waits {
     }
 }
 
-/// Holds 4 MiB of room and sends 512 bytes a second until the stream or connection ends.
-fn trickles(take job: Caller) -> Result[(), String] waits {
-    let Caller(peer: take peer, clock) = take job
-    let mut p = take peer
-    let data = dashes(256)
+// Deliver 256 bytes half a virtual second apart. The response to PING
+// confirms that TCP has delivered the bytes before the next timer tick.
+fn trickle(mut p: RoomPeer) -> Result[bool, String] waits {
+    give_order(mut p, 1, false, dashes(256))?
+    result.unwrap(put(mut p.write, raw_frame(6, 0, 0, b"trickles")))
     loop {
-        host.sleep_until(clock, host.mono_ns(clock) + SECOND / 2)
-        if let Error(_) = give_order(mut p, 1, false, data) {
-            return Ok(())
+        let Ok(take f) = read_frame(mut p.read) else {
+            return Error("the trickling connection closed before its stream ended")
+        }
+        if f.kind == 3 && f.stream == 1 {
+            return Ok(false)
+        }
+        if f.kind == 6 && f.flags == 1 && f.payload == b"trickles" {
+            return Ok(true)
         }
     }
 }
 
-/// Asks for 8 MiB each second until there is room; returns how long that took.
-fn insist(mut p: RoomPeer, clock: Clock) -> Result[u64, String] waits {
-    let start = host.mono_ns(clock)
+/// Asks for 8 MiB each second until there is room, with 250 ms each way.
+fn insist(
+    mut p: RoomPeer,
+    world: Loopback,
+    mut slow: RoomPeer,
+    mut live: bool,
+) -> Result[u64, String] waits {
+    let start = host.mono_ns(world.clock)
     let mut first = true
-    while order(mut p, 1, first, b"8")? != b'y' {
+    loop {
+        advance(world, SECOND / 4)
+        if live {
+            live = trickle(mut slow)?
+        }
+        let answer = order(mut p, 1, first, b"8")?
+        advance(world, SECOND / 4)
+        if answer == b'y' {
+            break
+        }
         first = false
-        host.sleep_until(clock, host.mono_ns(clock) + SECOND)
+        advance(world, SECOND / 4)
+        if live {
+            live = trickle(mut slow)?
+        }
+        advance(world, SECOND / 4)
     }
-    Ok(host.mono_ns(clock) - start)
+    Ok(host.mono_ns(world.clock) - start)
 }
 
 // Four clients hold all the room of a server, over links with a round trip of 500 ms. While
@@ -3723,22 +3832,26 @@ fn insist(mut p: RoomPeer, clock: Clock) -> Result[u64, String] waits {
 @test
 fn slow_clients_keep_room_on_a_full_server_and_still_or_trickling_ones_lose_it(
     tasks: Tasks,
+    n: Net,
 ) -> Result[(), String] waits {
-    let world = law_world_with(
-        tasks,
-        std.sim.net.Config(queue_bytes: 16384, fragment_bytes: 2048, latency_ns: SECOND / 4),
-    )
+    let world = loopback(tasks, n)
     let rooms = start_rooms(world, tasks, 32 * MIB, room_handler)?
     let sender = caller(world, rooms.addr, "the phone that uploads")?
     let reader = caller(world, rooms.addr, "the phone that downloads")?
-    let slow = caller(world, rooms.addr, "the peer that trickles")?
+    let mut slow = caller(world, rooms.addr, "the peer that trickles")?
     let still = caller(world, rooms.addr, "the peer that stands still")?
     let up = task.spawn(tasks, bytes 1048576, take sender, phone_uploads)
     let down = task.spawn(tasks, bytes 1048576, take reader, phone_downloads)
-    let trickle = task.spawn(tasks, bytes 1048576, take slow, trickles)
-    host.sleep_until(world.clock, host.mono_ns(world.clock) + 10 * SECOND)
+    for _ in 0u64 .. 20 {
+        advance(world, SECOND / 4)
+        if !trickle(mut slow.peer)? {
+            return Error("a trickling peer lost its room before anyone asked")
+        }
+        advance(world, SECOND / 4)
+    }
     let mut a = room_peer(world.net, rooms.addr)?
-    let waited = insist(mut a, world.clock)?
+    let mut live = true
+    let waited = insist(mut a, world, mut slow.peer, mut live)?
     if waited < 19 * SECOND || waited > 32 * SECOND {
         return Error("the room of the two was free after \(waited) ns")
     }
@@ -3748,19 +3861,24 @@ fn slow_clients_keep_room_on_a_full_server_and_still_or_trickling_ones_lose_it(
         list.push(mut work, b's')
     }
     give_order(mut a, 1, false, work)?
+    sync_room(mut a)?
     let mut b = room_peer(world.net, rooms.addr)?
-    let asked = insist(mut b, world.clock)?
+    let asked = insist(mut b, world, mut slow.peer, mut live)?
     let mut phones: List[Task[Result[(), String]]] = list.new()
     list.push(mut phones, take up)
     list.push(mut phones, take down)
     while let Some(take phone) = list.pop(mut phones) {
-        match task.join(take phone) {
-            Ok(Ok(())) => {},
-            Ok(Error(e)) => return Error("\(e), \(asked) ns after the last call"),
-            Error(_) => return Error("a phone's task failed"),
+        match task.try_join(take phone) {
+            Ok(Ok(Ok(()))) => {},
+            Ok(Ok(Error(e))) => return Error("\(e), \(asked) ns after the last call"),
+            Ok(Error(_)) => return Error("a phone's task failed"),
+            Error(take pending) => {
+                list.push(mut phones, take pending)
+                advance(world, SECOND)
+            },
         }
     }
-    let _ = (take a, take b, take still, take trickle)
+    let _ = (take a, take b, take still, take slow)
     stop_rooms(take rooms)
     let _ = take world
     Ok(())
@@ -3772,23 +3890,29 @@ fn slow_clients_keep_room_on_a_full_server_and_still_or_trickling_ones_lose_it(
 @test
 fn idle_streams_keep_borrowed_room_until_another_connection_needs_it(
     tasks: Tasks,
+    n: Net,
 ) -> Result[(), String] waits {
-    let world = law_world_with(tasks, room_config())
+    let world = loopback(tasks, n)
     let rooms = start_rooms(world, tasks, 16 * MIB, room_handler)?
     // Three connections cost less than 7 MiB. The windows of two clients' streams borrow 3 MiB
     // more, which leaves less than the 8 that a third client asks for.
     let mut a = room_peer(world.net, rooms.addr)?
-    let mut c = room_peer(world.net, rooms.addr)?
     let count = advertised_streams(mut a.read)?
+    let mut c = room_peer(world.net, rooms.addr)?
+    if advertised_streams(mut c.read)? != count {
+        return Error("the two peers received different stream limits")
+    }
     for i in 0u32 .. count - 1 {
         give_order(mut a, 2 * i + 1, true, b"")?
         give_order(mut c, 2 * i + 1, true, b"")?
     }
-    host.sleep_until(world.clock, host.mono_ns(world.clock) + 30 * SECOND)
+    sync_room(mut a)?
+    sync_room(mut c)?
+    advance(world, 30 * SECOND)
     expect_order(mut a, 2 * count - 1, true, b".", b'.', "nobody else wants room")?
     let mut b = room_peer(world.net, rooms.addr)?
     expect_order(mut b, 1, true, b"8", b'n', "while the others' streams are open")?
-    host.sleep_until(world.clock, host.mono_ns(world.clock) + 23 * SECOND)
+    advance(world, 23 * SECOND)
     expect_order(mut b, 1, false, b"8", b'y', "23 seconds later")?
     if let Error(_) = put(mut a.write, raw_frame(6, 0, 0, b"finished")) {
         return Error("the idle client's connection ended")
@@ -3998,7 +4122,12 @@ fn send_some(
 
 /// Uploads count bodies of size bytes at once and checks every answer. One refused as
 /// unprocessed is sent again when another has finished. Returns how many were refused.
-fn upload_all(mut p: RoomPeer, count: u64, size: u64) -> Result[u64, String] waits {
+fn upload_all(
+    world: Loopback,
+    mut p: RoomPeer,
+    count: u64,
+    size: u64,
+) -> Result[u64, String] waits {
     let mut open: List[Upload] = list.new()
     let mut window: u64 = 65535
     let mut id: u32 = 1
@@ -4006,6 +4135,7 @@ fn upload_all(mut p: RoomPeer, count: u64, size: u64) -> Result[u64, String] wai
     let mut parked: u64 = 0
     let mut refused: u64 = 0
     let mut finished: u64 = 0
+    let mut pending = false
     while finished < count {
         while start > 0 {
             if let Error(_) = put(mut p.write, raw_frame(1, 4, id, get_head())) {
@@ -4018,8 +4148,17 @@ fn upload_all(mut p: RoomPeer, count: u64, size: u64) -> Result[u64, String] wai
         if send_some(mut p, mut open, mut window, size)? {
             continue
         }
+        if !pending {
+            result.unwrap(put(mut p.write, raw_frame(6, 0, 0, b"uploaded")))
+            pending = true
+        }
         let Ok(take f) = read_frame(mut p.read) else {
             return Error("the connection ended after \(finished) uploads")
+        }
+        if f.kind == 6 && f.flags == 1 && f.payload == b"uploaded" {
+            pending = false
+            advance(world, SECOND)
+            continue
         }
         if f.kind == 7 {
             return Error("GOAWAY after \(finished) uploads")
@@ -4068,12 +4207,13 @@ fn upload_all(mut p: RoomPeer, count: u64, size: u64) -> Result[u64, String] wai
 @test
 fn every_advertised_stream_can_upload_at_once_to_handlers_that_read_late(
     tasks: Tasks,
+    n: Net,
 ) -> Result[(), String] waits {
-    let world = law_world_with(tasks, room_config())
+    let world = loopback(tasks, n)
     let rooms = start_rooms(world, tasks, 24 * MIB, late_handler)?
     let mut a = room_peer(world.net, rooms.addr)?
     let count: u64 = int.widen(advertised_streams(mut a.read)?)
-    let refused = upload_all(mut a, count, 60000)?
+    let refused = upload_all(world, mut a, count, 60000)?
     if refused != 0 {
         return Error("\(refused) uploads were refused beside a budget that holds them all")
     }
@@ -4087,12 +4227,13 @@ fn every_advertised_stream_can_upload_at_once_to_handlers_that_read_late(
 @test
 fn uploads_a_small_server_cannot_hold_are_refused_unprocessed_and_the_rest_finish(
     tasks: Tasks,
+    n: Net,
 ) -> Result[(), String] waits {
-    let world = law_world_with(tasks, room_config())
+    let world = loopback(tasks, n)
     let rooms = start_rooms(world, tasks, 3 * MIB, late_handler)?
     let mut a = room_peer(world.net, rooms.addr)?
     let count: u64 = int.widen(advertised_streams(mut a.read)?)
-    if upload_all(mut a, count, 60000)? == 0 {
+    if upload_all(world, mut a, count, 60000)? == 0 {
         return Error("a server of 3 MiB accepted \(count) uploads it cannot hold")
     }
     let _ = take a
@@ -4106,8 +4247,9 @@ fn uploads_a_small_server_cannot_hold_are_refused_unprocessed_and_the_rest_finis
 @test
 fn room_lent_for_unread_bodies_is_back_when_the_streams_end(
     tasks: Tasks,
+    n: Net,
 ) -> Result[(), String] waits {
-    let world = law_world_with(tasks, room_config())
+    let world = loopback(tasks, n)
     let rooms = start_rooms(world, tasks, 16 * MIB, room_handler)?
     let mut a = room_peer(world.net, rooms.addr)?
     let count: u64 = int.widen(advertised_streams(mut a.read)?)
@@ -4135,7 +4277,8 @@ fn room_lent_for_unread_bodies_is_back_when_the_streams_end(
     if let Error(_) = put(mut a.write, ends) {
         return Error("the connection ended before the requests did")
     }
-    host.sleep_until(world.clock, host.mono_ns(world.clock) + 6 * SECOND)
+    let _ = await_frame(mut a.read, 0, last)?
+    advance(world, 6 * SECOND)
     expect_order(mut b, 1, false, b"8", b'y', "after the other connection's streams ended")?
     let _ = (take a, take b)
     stop_rooms(take rooms)
@@ -4216,9 +4359,10 @@ fn group(
 @test
 fn a_refused_second_unit_rolls_back_without_readiness(
     tasks: Tasks,
+    n: Net,
     reserved: Cores,
 ) -> Result[(), String] waits {
-    let world = law_world(tasks)
+    let world = loopback(tasks, n)
     let (take listener, addr) = listen_law(world.net)?
     let Group(
         ready: take ready,
@@ -4254,8 +4398,11 @@ fn accepted_socket(n: Net, mut listener: Listener, addr: Addr) -> Socket waits {
 }
 
 @test
-fn a_full_unit_queue_is_skipped_then_overload_is_closed(tasks: Tasks) -> Result[(), String] waits {
-    let world = law_world(tasks)
+fn a_full_unit_queue_is_skipped_then_overload_is_closed(
+    tasks: Tasks,
+    n: Net,
+) -> Result[(), String] waits {
+    let world = loopback(tasks, n)
     let (take l, addr) = listen_law(world.net)?
     let mut listener = take l
     let (
@@ -4304,8 +4451,9 @@ fn a_full_unit_queue_is_skipped_then_overload_is_closed(tasks: Tasks) -> Result[
 @test
 fn group_drain_sends_both_goaways_and_joins_a_stuck_connection(
     tasks: Tasks,
+    n: Net,
 ) -> Result[(), String] waits {
-    let world = law_world(tasks)
+    let world = loopback(tasks, n)
     let (take listener, addr) = listen_law(world.net)?
     let Group(
         ready: take ready,
@@ -4343,7 +4491,12 @@ fn group_drain_sends_both_goaways_and_joins_a_stuck_connection(
         }
         list.push(mut held, (take reader, take writer))
     }
-    let Ok(Error(Timeout)) = task.join(take server) else {
+    advance(world, deadline - host.mono_ns(world.clock) - 1)
+    let Error(take pending) = task.try_join(take server) else {
+        return Error("the group abandoned a stuck handler before the deadline")
+    }
+    advance(world, 1)
+    let Ok(Error(Timeout)) = task.join(take pending) else {
         return Error("a stuck handler did not force the group deadline")
     }
     if host.mono_ns(world.clock) != deadline {
@@ -4442,11 +4595,9 @@ fn large_call(
 @test
 fn trapped_connections_release_their_slots_and_loans_in_each_unit(
     tasks: Tasks,
+    n: Net,
 ) -> Result[(), String] waits {
-    let world = law_world_with(
-        tasks,
-        std.sim.net.Config(queue_bytes: 65536, fragment_bytes: 1460, latency_ns: 0),
-    )
+    let world = loopback(tasks, n)
     let (take l, addr) = listen_law(world.net)?
     let mut listener = take l
     let mut limits = group_limits()
@@ -4532,8 +4683,9 @@ fn trapped_connections_release_their_slots_and_loans_in_each_unit(
 @test
 fn losing_a_busy_unit_wakes_the_supervisor_and_reclaims_the_socket(
     tasks: Tasks,
+    n: Net,
 ) -> Result[(), String] waits {
-    let world = law_world(tasks)
+    let world = loopback(tasks, n)
     let (take l, addr) = listen_law(world.net)?
     let mut listener = take l
     let (

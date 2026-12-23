@@ -55,7 +55,11 @@ pkg_v1.Package(
             ("laws/conn_laws.hirsel", "conn"),
         ],
         root_limit: Some(67108864),
-        grants: [Tasks, Cores(2)],
+        grants: [
+            Tasks, Cores(2),
+            Net(Listen(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+            Net(Connect(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535)),
+        ],
         runs: [],
     )),
 )

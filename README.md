@@ -324,7 +324,7 @@ these with `handler_timeout_ns`: the deadline of a stream ends its handler and i
 
 ## Laws
 
-`hirsel test . --all --frozen --package-store vendor --grant Tasks --grant Cores=2 --test-timeout 300` runs them all:
+`hirsel test . --all --frozen --package-store vendor --grant Tasks --grant Cores=2 --grant Net --test-timeout 300` runs them all:
 
 - RFC 7541 Appendix C, transcribed.
 - HPACK refusals and the bomb bound.
@@ -338,7 +338,9 @@ these with `handler_timeout_ns`: the deadline of a stream ends its handler and i
 - Requests an HTTP/1.1 hop would read as another request line, host or body length, sent
   whole and cut at every byte.
 - Flood counts, exact funding, send-side validation and GOAWAY.
-- `conn`, over `std.sim` sockets:
+- Worker groups accept real TCP connections on ephemeral loopback ports. A virtual clock
+  keeps the loan, stream and drain deadlines independent of wall time.
+- Single-connection drivers over `std.sim` sockets:
   - Every advertised stream can keep its handler allowance live at once. The next
     stream gets `REFUSED_STREAM`.
   - A missed SETTINGS ACK closes the connection with `SETTINGS_TIMEOUT` at exactly 10 s.
