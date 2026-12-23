@@ -1,0 +1,524 @@
+//! HTTP/2 server groups: units on cores, one accept loop per listener, certificates for all.
+
+/// Lines about one kind of failure are at least this far apart.
+const SECOND_NS: u64 = 1000000000
+
+const NEVER: u64 = 0xffffffffffffffff
+
+/// The queue counts against the member's connection limit. Times are durations in ns.
+pub type ServerLimits: cross {
+    units: u64,
+    unit_bytes: u64,
+    connections_per_unit: u64,
+    queue_per_unit: u64,
+    startup_ns: u64,
+    drain_ns: u64,
+}
+
+/// Give ready one free slot. Closing stop without sending leaves the group running.
+pub type Control: send {
+    cores: Option[Cores],
+    ready: Sender[()],
+    stop: Receiver[Until],
+}
+
+type Material: cross = DnsName(String) | CertificateDer(Bytes) | PrivateKey(Secret[Bytes])
+
+type Notice: cross =
+    Install(core.Client[Material])
+    | Pool(u64, h2.conn.PoolEvent)
+    | Exited(u64)
+    | Arrival(Socket)
+    | ListenerLost(NetError)
+    | StopAt(u64)
+
+fn pool_notice(index: u64, take event: h2.conn.PoolEvent) -> Notice {
+    Pool(index, take event)
+}
+
+type Launch[X: cross, S: shareable + send]: cross {
+    index: u64,
+    tasks: Tasks,
+    clock: Clock,
+    limits: ServerLimits,
+    parts: u64,
+    room: u64,
+    events: core.Client[Notice],
+    life: core.Client[()],
+    failures: core.Client[h2.conn.HandlerFailure],
+    seed: X,
+    make: fn(take X, u64) -> Option[(h2.conn.Options, S)] waits,
+    handler: fn(S, take h2.conn.Stream) waits,
+}
+
+fn install_generation(to: core.Client[Material], identities: List[std.https.Identity]) -> bool {
+    for identity in identities {
+        for name in identity.names {
+            if let Error(_) = conn.try_send(to, DnsName(clone(name))) {
+                return false
+            }
+        }
+        for der in identity.chain {
+            if let Error(_) = conn.try_send(to, CertificateDer(clone(der))) {
+                return false
+            }
+        }
+        if let Error(_) = conn.try_send(to, PrivateKey(secret.share(identity.key))) {
+            return false
+        }
+    }
+    true
+}
+
+fn generation(
+    events: core.Client[Notice],
+    parts: u64,
+    room: u64,
+) -> Option[std.https.Server] waits {
+    let opened: Result[
+        (core.Client[Material], core.Inbox[Material]),
+        Capacity,
+    ] = conn.new(parts, bytes room)
+    let Ok((take to, take inbox)) = take opened else {
+        return None
+    }
+    if let Error(_) = conn.send(events, Install(take to)) {
+        return None
+    }
+    let mut identities: List[std.https.Identity] = list.new()
+    let mut names: List[String] = list.new()
+    let mut chain: List[Bytes] = list.new()
+    for _ in 0u64 .. parts {
+        let Ok(take part) = conn.receive(inbox) else {
+            return None
+        }
+        match take part {
+            DnsName(take name) => list.push(mut names, take name),
+            CertificateDer(take der) => list.push(mut chain, take der),
+            PrivateKey(
+                take key,
+            ) => list.push(
+                mut identities,
+                std.https.Identity(
+                    names: replace(mut names, list.new()),
+                    chain: replace(mut chain, list.new()),
+                    key: take key,
+                ),
+            ),
+        }
+    }
+    std.https.server(take identities)
+}
+
+/// Learns from its last client closing that a unit is gone, which a trap does too.
+type Watch: send {
+    life: core.Inbox[()],
+    events: core.Client[Notice],
+    index: u64,
+}
+
+fn watch_end(take watch: Watch) waits {
+    let Watch(life: take life, events: take events, index) = take watch
+    let _ = conn.receive(life)
+    let _ = conn.send(events, Exited(index))
+}
+
+fn report_failures(take job: (Stderr, Clock, core.Inbox[h2.conn.HandlerFailure])) waits {
+    let (err, clock, take rx) = take job
+    let mut next: Inline[u64, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    while let Ok(note) = conn.receive(rx) {
+        let (slot, reason): (u64, String) = match note.reason {
+            Arithmetic => (0, "Overflow"),
+            Index => (1, "Bounds"),
+            Divide => (2, "Division"),
+            Missing => (3, "Unwrap"),
+            Application => (4, "Fail"),
+            Budget => (5, "Capacity"),
+            Steps => (6, "OutOfTime"),
+            Depth => (7, "Stack"),
+        }
+        let at = host.mono_ns(clock)
+        if at < next[slot] {
+            continue
+        }
+        next[slot] = int.saturating_add(at, SECOND_NS)
+        let status: String = match note.status {
+            ResetStatus(8) => "CANCEL",
+            ResetStatus(2) => "INTERNAL_ERROR",
+            ResetStatus(n) => "RST_STREAM(\(n))",
+            InternalStatus => "INTERNAL",
+            TerminalHeaders => "TRAILERS",
+        }
+        let mut line = string.from("HTTP/2 handler status=\(status) reason=\(reason)@\(note.site)")
+        if note.reason == Budget {
+            string.push(
+                mut line, " knob=handler_bytes limit=\(note.limit) amount=\(note.requested) available=\(note.available)",
+            )
+        }
+        if note.dropped > 0 {
+            string.push(mut line, " dropped=\(note.dropped)")
+        }
+        string.push_char(mut line, '\n')
+        let _ = stderr.write(err, line)
+    }
+}
+
+/// Writes failed handlers to stderr, for serve_connection and serve_socket as serve does it
+/// itself: at most one line a second for each kind, with the trap's site and, over budget, the
+/// bytes, how many reports were dropped before it, and nothing of the request or the handler's text. It writes for as long as the
+/// caller keeps the task.
+pub fn log_failures(
+    tasks: Tasks,
+    clock: Clock,
+    err: Stderr,
+) -> Result[(core.Client[h2.conn.HandlerFailure], Task[()]), h2.conn.Error] {
+    let opened: Result[
+        (core.Client[h2.conn.HandlerFailure], core.Inbox[h2.conn.HandlerFailure]),
+        Capacity,
+    ] = conn.new(8, bytes 0)
+    let (take reports, take rx) = take opened ?=> |e| h2.conn.NoRoom(e)
+    match task.try_spawn(tasks, bytes 4096, (err, clock, take rx), report_failures) {
+        Ok(take worker) => Ok((take reports, take worker)),
+        Error((cap, _)) => Error(h2.conn.NoRoom(cap)),
+    }
+}
+
+fn run_unit[X: cross, S: shareable + send](take launch: Launch[X, S]) -> bool waits {
+    let Launch(
+        index,
+        tasks,
+        clock,
+        limits,
+        parts,
+        room,
+        events: take events,
+        life: take life,
+        failures: take failures,
+        seed: take seed,
+        make,
+        handler,
+    ) = take launch
+    let server = if parts == 0 {
+        None
+    } else {
+        let Some(take held) = generation(events, parts, room) else {
+            return false
+        }
+        Some(take held)
+    }
+    let Some((take o, take state)) = make(take seed, index) else {
+        return false
+    }
+    let ended = h2.conn.serve_pool(
+        tasks,
+        clock,
+        h2.conn.PoolLimits(bytes: limits.unit_bytes, connections: limits.connections_per_unit),
+        take server,
+        take o,
+        take state,
+        handler,
+        Some(take failures),
+        take events,
+        index,
+        pool_notice,
+    )
+    drop(take life)
+    result.is_ok(ended)
+}
+
+type AcceptJob: send {
+    listener: Listener,
+    events: core.Client[Notice],
+}
+
+fn accept_loop(take job: AcceptJob) waits {
+    let AcceptJob(listener: take l, events: take events) = take job
+    let mut listener = take l
+    loop {
+        match host.accept(mut listener, Never) {
+            Ok((take socket, _)) => if let Error(_) = conn.send(events, Arrival(take socket)) {
+                return
+            },
+            Error(e) => {
+                let _ = conn.send(events, ListenerLost(e))
+                return
+            },
+        }
+    }
+}
+
+type Shutdown: send {
+    stop: Receiver[Until],
+    events: core.Client[Notice],
+}
+
+fn watch_stop(take job: Shutdown) waits {
+    if let Ok(until) = channel.receive(job.stop) {
+        let at = match until {
+            At(_, t) => t,
+            Never => NEVER,
+        }
+        let _ = conn.send(job.events, StopAt(at))
+    }
+}
+
+type Member {
+    to: core.Client[h2.conn.PoolWork],
+    outstanding: u64,
+    queued: u64,
+}
+
+fn dispatch(
+    mut members: List[Member],
+    mut cursor: u64,
+    limits: ServerLimits,
+    take socket: Socket,
+) -> bool {
+    let mut pending = h2.conn.pool_socket(take socket)
+    for _ in 0u64 .. list.len(members) {
+        let i = cursor
+        cursor = (i + 1) % list.len(members)
+        if members[i].outstanding >= limits.connections_per_unit
+            || members[i].queued >= limits.queue_per_unit {
+            continue
+        }
+        match conn.try_send(members[i].to, take pending) {
+            Ok(()) => {
+                members[i].outstanding += 1
+                members[i].queued += 1
+                return true
+            },
+            Error(Full(take back)) => {
+                pending = take back
+            },
+            Error(_) => return false,
+        }
+    }
+    true
+}
+
+fn start_member(
+    events: core.Inbox[Notice],
+    identities: List[std.https.Identity],
+    clock: Clock,
+    deadline: u64,
+) -> Result[Member, h2.conn.Error] waits {
+    loop {
+        if host.mono_ns(clock) >= deadline {
+            return Error(h2.conn.Timeout)
+        }
+        match conn.receive_until(events, At(clock, deadline)) {
+            Ok(Install(take to)) => if !install_generation(to, identities) {
+                return Error(h2.conn.Closed)
+            },
+            Ok(
+                Pool(_, h2.conn.Online(take to)),
+            ) => return Ok(Member(to: take to, outstanding: 0, queued: 0)),
+            Error(Empty) => return Error(h2.conn.Timeout),
+            _ => return Error(h2.conn.Closed),
+        }
+    }
+}
+
+fn cancel_all(mut children: List[Task[()]]) waits {
+    for i in 0u64 .. list.len(children) {
+        task.cancel(mut children[i])
+    }
+    while let Some(take child) = list.pop(mut children) {
+        let _ = task.join(take child)
+    }
+}
+
+fn drain_group(
+    members: List[Member],
+    mut units: List[Task[bool]],
+    events: core.Inbox[Notice],
+    clock: Clock,
+    deadline: u64,
+    ended: u64,
+) -> Result[(), h2.conn.Error] waits {
+    let mut remaining = list.len(units) - ended
+    let mut failed = false
+    for member in members {
+        if let Error(_) = conn.try_send(member.to, h2.conn.pool_drain(deadline)) {
+            failed = true
+        }
+    }
+    while remaining > 0 && host.mono_ns(clock) < deadline {
+        match conn.receive_until(events, At(clock, deadline)) {
+            Ok(Exited(_)) => {
+                remaining -= 1
+            },
+            Ok(_) => {},
+            Error(_) => break,
+        }
+    }
+    if remaining > 0 {
+        for i in 0u64 .. list.len(units) {
+            task.cancel(mut units[i])
+        }
+    }
+    while let Some(take child) = list.pop(mut units) {
+        match task.join(take child) {
+            Ok(true) => {},
+            _ => {
+                failed = true
+            },
+        }
+    }
+    if remaining > 0 {
+        return Error(h2.conn.Timeout)
+    }
+    if failed {
+        return Error(h2.conn.Closed)
+    }
+    Ok(())
+}
+
+/// Starts one helper per seed in order. All helpers use the same certificate snapshot.
+/// A failed start unwinds every helper and closes ready without a value. A lost
+/// member stops admission and drains its peers. Excess sockets are closed on accept.
+pub fn serve[X: cross, S: shareable + send](
+    take listeners: List[Listener],
+    clock: Clock,
+    tasks: Tasks,
+    err: Stderr,
+    take identities: List[std.https.Identity],
+    limits: ServerLimits,
+    take control: Control,
+    take seeds: List[X],
+    make: fn(take X, u64) -> Option[(h2.conn.Options, S)] waits,
+    handler: fn(S, take h2.conn.Stream) waits,
+) -> Result[(), h2.conn.Error] waits {
+    if list.len(listeners) == 0
+        || limits.units == 0
+        || list.len(seeds) != limits.units
+        || limits.unit_bytes == 0
+        || limits.connections_per_unit == 0
+        || limits.queue_per_unit == 0
+        || limits.startup_ns == 0
+        || limits.drain_ns == 0 {
+        return Error(h2.conn.Closed)
+    }
+    let Control(cores: take placement, ready: take ready, stop: take stop) = take control
+    let (take failures, take _logger) = log_failures(tasks, clock, err)?
+    let start_by = int.saturating_add(host.mono_ns(clock), limits.startup_ns)
+    let mut parts = 0u64
+    let mut room = 0u64
+    for identity in identities {
+        parts += list.len(identity.names) + list.len(identity.chain) + 1
+        for name in identity.names {
+            room += (list.len(string.as_bytes(name)) + 7) / 8 * 8
+        }
+        for der in identity.chain {
+            room += (list.len(der) + 7) / 8 * 8
+        }
+    }
+    let opened: Result[
+        (core.Client[Notice], core.Inbox[Notice]),
+        Capacity,
+    ] = conn.new(limits.units + list.len(listeners) + 1, bytes 0)
+    let (take tx, take rx) = take opened ?=> |e| h2.conn.NoRoom(e)
+    let mut units: List[Task[bool]] = list.new()
+    let mut watchers: List[Task[()]] = list.new()
+    let mut members: List[Member] = list.new()
+    let mut pending = take seeds
+    list.reverse(mut pending)
+    while let Some(take seed) = list.pop(mut pending) {
+        let index = list.len(units)
+        let life_pair: Result[(core.Client[()], core.Inbox[()]), Capacity] = conn.new(1, bytes 0)
+        let (take life, take ended) = take life_pair ?=> |e| h2.conn.NoRoom(e)
+        let watch = Watch(life: take ended, events: conn.client(tx), index)
+        let Ok(take watcher) = task.try_spawn(tasks, bytes 8192, take watch, watch_end) else {
+            return Error(h2.conn.Closed)
+        }
+        list.push(mut watchers, take watcher)
+        let launch = Launch(
+            index,
+            tasks,
+            clock,
+            limits,
+            parts,
+            room,
+            events: conn.client(tx),
+            life: take life,
+            failures: conn.client(failures),
+            seed: take seed,
+            make,
+            handler,
+        )
+        let run: fn(take Launch[X, S]) -> bool waits = run_unit
+        let child = match placement {
+            None => task.spawn_unit(tasks, bytes limits.unit_bytes, take launch, run),
+            Some(c) => task.spawn_unit_on(tasks, c, bytes limits.unit_bytes, take launch, run),
+        }
+        match take child {
+            Ok(take unit) => list.push(mut units, take unit),
+            Error((cap, _)) => return Error(h2.conn.NoRoom(cap)),
+        }
+        let member = start_member(rx, identities, clock, start_by)?
+        list.push(mut members, take member)
+    }
+    let mut ingress: List[Task[()]] = list.new()
+    let shutdown = Shutdown(stop: take stop, events: conn.client(tx))
+    let Ok(take forward) = task.try_spawn(tasks, bytes 8192, take shutdown, watch_stop) else {
+        return Error(h2.conn.Closed)
+    }
+    list.push(mut ingress, take forward)
+    let mut pending_listeners = take listeners
+    while let Some(take listener) = list.pop(mut pending_listeners) {
+        let job = AcceptJob(listener: take listener, events: conn.client(tx))
+        let Ok(take acceptor) = task.try_spawn(tasks, bytes 65536, take job, accept_loop) else {
+            return Error(h2.conn.Closed)
+        }
+        list.push(mut ingress, take acceptor)
+    }
+    if host.mono_ns(clock) >= start_by {
+        return Error(h2.conn.Timeout)
+    }
+    if let Error(_) = channel.try_send(ready, ()) {
+        return Error(h2.conn.Closed)
+    }
+    let mut cursor = 0u64
+    let mut ended = 0u64
+    let mut reason: Result[(), h2.conn.Error] = Error(h2.conn.Closed)
+    let mut until = NEVER
+    while let Ok(take notice) = conn.receive(rx) {
+        match take notice {
+            Arrival(take socket) => if !dispatch(mut members, mut cursor, limits, take socket) {
+                break
+            },
+            Pool(i, h2.conn.Dequeued) => {
+                members[i].queued -= 1
+            },
+            Pool(i, h2.conn.Released) => {
+                members[i].outstanding -= 1
+            },
+            ListenerLost(e) => {
+                reason = Error(
+                    match e {
+                        TimedOut => h2.conn.Timeout,
+                        _ => h2.conn.Net(e),
+                    },
+                )
+                break
+            },
+            Exited(_) => {
+                ended = 1
+                break
+            },
+            StopAt(at) => {
+                until = at
+                reason = Ok(())
+                break
+            },
+            _ => break,
+        }
+    }
+    let deadline = std.order.min(until, int.saturating_add(host.mono_ns(clock), limits.drain_ns))
+    cancel_all(mut ingress)
+    let drained = drain_group(members, mut units, rx, clock, deadline, ended)
+    cancel_all(mut watchers)
+    reason?
+    take drained
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The h2.conn interop law: h2spec (strict, all 147 cases) against serve over TLS and over
+# The h2.conn and h2_server interop law: h2spec (strict, all 147 cases) against h2_server.serve over TLS and over
 # prior-knowledge cleartext, h2load against both, and the client against nghttpd over both.
 # Needs hirsel, h2spec, nghttpd, h2load and openssl on PATH (or H2SPEC / NGHTTP2_BIN).
 set -Eeuo pipefail
@@ -15,16 +15,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
-packed=$(cd "$root" && hirsel pack . --frozen --package-store vendor -o .interop.hpkg)
-mv "$root/.interop.hpkg" "$scratch/h2.hpkg"
-read -r _ _ digest <<< "${packed%%$'\n'*}"
-if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
-    printf '%s\n' "$packed" >&2
-    exit 1
-fi
+# pack <package directory> <name>: packs it to $scratch/<name>.hpkg and sets digest.
+pack() {
+    local packed
+    packed=$(cd "$root" && hirsel pack "$1" --frozen --package-store vendor -o .interop.hpkg)
+    mv "$root/.interop.hpkg" "$scratch/$2.hpkg"
+    read -r _ _ digest <<< "${packed%%$'\n'*}"
+    if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+        printf '%s\n' "$packed" >&2
+        exit 1
+    fi
+}
+pack . h2
+h2=$digest
+pack server h2_server
 mkdir "$scratch/consumer" "$scratch/run" "$scratch/run/docs"
-mv "$scratch/h2.hpkg" "$scratch/consumer/"
-sed "s/@H2_ROOT@/$digest/" "$root/examples/interop/hirsel.hdata.in" > "$scratch/consumer/hirsel.hdata"
+mv "$scratch/h2.hpkg" "$scratch/h2_server.hpkg" "$scratch/consumer/"
+sed "s/@H2_ROOT@/$h2/; s/@H2_SERVER_ROOT@/$digest/" "$root/examples/interop/hirsel.hdata.in" > "$scratch/consumer/hirsel.hdata"
 cp "$root/examples/interop/main.hirsel" "$scratch/consumer/"
 (cd "$scratch/consumer" && hirsel lock .)
 run=$scratch/run

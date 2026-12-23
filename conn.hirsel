@@ -764,7 +764,7 @@ const BORROW_MIN: u64 = 262144
 
 /// Where a connection borrows room for its handlers: the server task that holds its handle.
 type Lender: send {
-    tx: core.Client[Work],
+    tx: core.Client[PoolWork],
     answers: core.Inbox[Option[Capacity]],
     register: Sender[Sender[Inbox]],
     index: u64
@@ -796,7 +796,9 @@ const TURN_COMMANDS: u64 = 32
 const PART_STREAMS: u64 = 4
 
 type Machine {
-    reports: Option[core.Client[FailureReport]],
+    failures: Option[core.Client[HandlerFailure]],
+    /// Reports lost since one was delivered.
+    dropped: u64,
     role: h2.Role,
     o: Options,
     c: engine.Connection,
@@ -1398,17 +1400,34 @@ fn waiting(mut m: Machine, id: u32) waits {
     calm(mut m, i)
 }
 
-type Reason: key = Arithmetic | Index | Divide | Missing | Application | Budget | Steps | Depth
+/// Why a handler ended: the kind of its trap, or the allowance it went over.
+pub type FailureReason: key =
+    Arithmetic
+    | Index
+    | Divide
+    | Missing
+    | Application
+    | Budget
+    | Steps
+    | Depth
 
-type FailureStatus: key = ResetStatus(u32) | InternalStatus | TerminalHeaders
+/// What the peer was sent for it: RST_STREAM with this code, trailers with grpc-status 13, or
+/// other trailers.
+pub type FailureStatus: key = ResetStatus(u32) | InternalStatus | TerminalHeaders
 
-type FailureReport: cross {
-    reason: Reason,
+/// A handler that failed. It holds no header value, body byte or other content from the peer,
+/// and not the handler's own failure text. site is the trap's place in the program.
+pub type HandlerFailure: cross {
+    reason: FailureReason,
     site: u64,
     status: FailureStatus,
+    /// These three are for Budget, in bytes.
     limit: u64,
     requested: u64,
     available: u64,
+    /// The connection's reports since the last one that arrived which found the queue full or
+    /// its receiver gone. Reporting never waits, so such reports are dropped and counted here.
+    dropped: u64,
 }
 
 fn failure_status(expiry: Expiry) -> FailureStatus {
@@ -1425,70 +1444,17 @@ fn failure_status(expiry: Expiry) -> FailureStatus {
     }
 }
 
-fn report_failures(take job: (Stderr, Clock, core.Inbox[FailureReport])) waits {
-    let (err, clock, take rx) = take job
-    let mut next: Inline[u64, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
-    while let Ok(note) = conn.receive(rx) {
-        let (slot, reason): (u64, String) = match note.reason {
-            Arithmetic => (0, "Overflow"),
-            Index => (1, "Bounds"),
-            Divide => (2, "Division"),
-            Missing => (3, "Unwrap"),
-            Application => (4, "Fail"),
-            Budget => (5, "Capacity"),
-            Steps => (6, "OutOfTime"),
-            Depth => (7, "Stack"),
-        }
-        let at = host.mono_ns(clock)
-        if at < next[slot] {
-            continue
-        }
-        next[slot] = int.saturating_add(at, TICK_NS)
-        let status: String = match note.status {
-            ResetStatus(8) => "CANCEL",
-            ResetStatus(2) => "INTERNAL_ERROR",
-            ResetStatus(n) => "RST_STREAM(\(n))",
-            InternalStatus => "INTERNAL",
-            TerminalHeaders => "TRAILERS",
-        }
-        let mut line = string.from("HTTP/2 handler status=\(status) reason=\(reason)@\(note.site)")
-        if note.reason == Budget {
-            string.push(
-                mut line, " knob=handler_bytes limit=\(note.limit) amount=\(note.requested) available=\(note.available)",
-            )
-        }
-        string.push_char(mut line, '\n')
-        let _ = stderr.write(err, line)
-    }
-}
-
-fn diagnostics(
-    tasks: Tasks,
-    clock: Clock,
-    err: Stderr,
-) -> Result[(core.Client[FailureReport], Task[()]), Error] {
-    let opened: Result[
-        (core.Client[FailureReport], core.Inbox[FailureReport]),
-        Capacity,
-    ] = conn.new(8, bytes 0)
-    let (take reports, take rx) = take opened ?=> |e| NoRoom(e)
-    match task.try_spawn(tasks, bytes 4096, (err, clock, take rx), report_failures) {
-        Ok(take worker) => Ok((take reports, take worker)),
-        Error((cap, _)) => Error(NoRoom(cap)),
-    }
-}
-
-fn failed(m: Machine, joined: Result[(), JoinError]) -> bool {
+fn failed(mut m: Machine, joined: Result[(), JoinError]) -> bool {
     let Error(Failed(causes)) = joined else {
         return false
     }
-    let Some(reports) = m.reports else {
+    let Some(to) = m.failures else {
         return true
     }
     for cause in causes {
         let mut requested = 0u64
         let mut available = 0u64
-        let reason: Reason = match cause.kind {
+        let reason: FailureReason = match cause.kind {
             Overflow => Arithmetic,
             Bounds => Index,
             Division => Divide,
@@ -1503,26 +1469,30 @@ fn failed(m: Machine, joined: Result[(), JoinError]) -> bool {
             OutOfTime(_) => Steps,
             Stack => Depth,
         }
-        let report = FailureReport(
+        let report = HandlerFailure(
             reason,
             site: site_word(cause.site),
             status: failure_status(m.o.on_handler_failure),
             limit: m.o.handler_bytes,
             requested,
             available,
+            dropped: m.dropped,
         )
         // A blocked diagnostic sink must not block connection progress or drain.
-        let _ = conn.try_send(reports, report)
+        m.dropped = match conn.try_send(to, report) {
+            Ok(()) => 0,
+            Error(_) => m.dropped + 1,
+        }
         break
     }
     true
 }
 
 /// Cancels and joins a handler, which returns its allowance; true when it had failed.
-fn cancel_handler(m: Machine, take worker: Task[()]) -> bool waits {
+fn cancel_handler(mut m: Machine, take worker: Task[()]) -> bool waits {
     let mut handler = take worker
     task.cancel(mut handler)
-    failed(m, task.join(take handler))
+    failed(mut m, task.join(take handler))
 }
 
 /// An early end refuses queued output, cancels and joins the server handler, and only
@@ -1536,7 +1506,7 @@ fn end_live(mut m: Machine, i: u64, error: Error) waits {
             let mut child = take worker
             task.cancel(mut child)
             drop_live(mut m, i, error)
-            let _ = failed(m, task.join(take child))
+            let _ = failed(mut m, task.join(take child))
         } else {
             drop_live(mut m, i, error)
         }
@@ -2343,7 +2313,7 @@ fn on_command[S: shareable + send](
             }
         },
         HandlerDone(id) => if let Some(take handler) = take_handler(mut m, id) {
-            if failed(m, task.join(take handler)) {
+            if failed(mut m, task.join(take handler)) {
                 if let Some(i) = find(m, id) {
                     terminate(mut m, i, true)
                 }
@@ -2550,7 +2520,7 @@ fn reap(mut m: Machine) waits {
         }
         if gone {
             let handler_failed = match take_handler(mut m, m.streams[i].id) {
-                Some(take worker) => cancel_handler(m, take worker),
+                Some(take worker) => cancel_handler(mut m, take worker),
                 None => false,
             }
             if handler_failed {
@@ -2888,7 +2858,7 @@ fn wind_down(mut m: Machine, take link: Link, inbox: Receiver[Inbox], error: Err
     let write = replace(mut m.write, None)
     finish_link(take link, take read, take write, inbox, m.secured, m.clock, finish_deadline)
     while let Some(Handler(work: take work, ..)) = list.pop(mut m.handlers) {
-        let _ = cancel_handler(m, take work)
+        let _ = cancel_handler(mut m, take work)
     }
     while let Ok(take other) = channel.try_receive(inbox) {
         refuse(take other)
@@ -2918,7 +2888,7 @@ type Start[S: shareable + send]: send {
     read: ReadHalf,
     write: WriteHalf,
     serving: Option[Serving[S]],
-    reports: Option[core.Client[FailureReport]],
+    failures: Option[core.Client[HandlerFailure]],
     stop: Option[Receiver[Until]],
     lender: Option[Lender],
     lend_max: u64,
@@ -2952,7 +2922,7 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
         read: take r,
         write: take w,
         serving: take serving,
-        reports: take reports,
+        failures: take failures,
         stop: take stop,
         lender: take lender,
         lend_max,
@@ -3016,7 +2986,8 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
     let body_share = body_charge(o)
     let handler_share = handler_charge(o)
     let mut m = Machine(
-        reports: take reports,
+        failures: take failures,
+        dropped: 0,
         role,
         o: take o,
         c: take engine_state,
@@ -3222,7 +3193,7 @@ fn machine_start[S: shareable + send](
     take w: WriteHalf,
     take o: Options,
     take serving: Option[Serving[S]],
-    take reports: Option[core.Client[FailureReport]],
+    take failures: Option[core.Client[HandlerFailure]],
     take stop: Option[Receiver[Until]],
     take lender: Option[Lender],
     lend_max: u64,
@@ -3244,7 +3215,7 @@ fn machine_start[S: shareable + send](
             read: take r,
             write: take w,
             serving: take serving,
-            reports: take reports,
+            failures: take failures,
             stop: take stop,
             lender: take lender,
             lend_max,
@@ -3353,10 +3324,14 @@ pub fn connect_cleartext(
 /// A handler that fails ends its stream with Options.on_handler_failure. Returns Ok when
 /// the peer closes or a GOAWAY exchange settles, else the connection's error; live
 /// handlers are then cancelled.
+///
+/// With failures, each handler that fails is also reported there. The connection never waits
+/// for that queue: a report that finds it full or its receiver gone is dropped, and the next
+/// one that arrives says how many were (HandlerFailure.dropped).
 pub fn serve_connection[S: shareable + send](
     tasks: Tasks,
     clock: Clock,
-    err: Stderr,
+    take failures: Option[core.Client[HandlerFailure]],
     take r: ReadHalf,
     take w: WriteHalf,
     take o: Options,
@@ -3364,13 +3339,12 @@ pub fn serve_connection[S: shareable + send](
     handler: fn(S, take Stream) waits,
 ) -> Result[(), Error] waits {
     let limits = funded_limits(o, Server, true)
-    let (take reports, take _logger) = diagnostics(tasks, clock, err)?
     let lend_max = beyond(o)
     let serving = Serving(state: arc.new(take state), run: handler)
     serve_transport(
         tasks,
         clock,
-        take reports,
+        take failures,
         limits,
         false,
         take r,
@@ -3389,7 +3363,7 @@ pub fn serve_connection[S: shareable + send](
 pub fn serve_connection_with_stop[S: shareable + send](
     tasks: Tasks,
     clock: Clock,
-    err: Stderr,
+    take failures: Option[core.Client[HandlerFailure]],
     take r: ReadHalf,
     take w: WriteHalf,
     take o: Options,
@@ -3398,13 +3372,12 @@ pub fn serve_connection_with_stop[S: shareable + send](
     take stop: Receiver[Until],
 ) -> Result[(), Error] waits {
     let limits = funded_limits(o, Server, true)
-    let (take reports, take _logger) = diagnostics(tasks, clock, err)?
     let lend_max = beyond(o)
     let serving = Serving(state: arc.new(take state), run: handler)
     serve_transport(
         tasks,
         clock,
-        take reports,
+        take failures,
         limits,
         false,
         take r,
@@ -3425,7 +3398,7 @@ fn beyond(o: Options) -> u64 {
 fn serve_transport[S: shareable + send](
     tasks: Tasks,
     clock: Clock,
-    take reports: core.Client[FailureReport],
+    take failures: Option[core.Client[HandlerFailure]],
     limits: h2.Limits,
     secured: bool,
     take r: ReadHalf,
@@ -3449,7 +3422,7 @@ fn serve_transport[S: shareable + send](
         take w,
         take o,
         Some(take serving),
-        Some(take reports),
+        take failures,
         take stop,
         take lender,
         lend_max,

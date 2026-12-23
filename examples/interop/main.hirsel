@@ -105,7 +105,7 @@ fn serve(
     list.push(mut listeners, take listener)
     let (take ready, take started): (Sender[()], Receiver[()]) = channel.new(1)
     let (_, take stop): (Sender[Until], Receiver[Until]) = channel.new(1)
-    let control = h2.conn.Control(
+    let control = h2_server.Control(
         cores: Some(result.unwrap(cores.split(reserved, 2))),
         ready: take ready,
         stop: take stop,
@@ -116,7 +116,7 @@ fn serve(
         Announce(ready: take started, port: addr.port, out),
         announce,
     )
-    let limits = h2.conn.ServerLimits(
+    let limits = h2_server.ServerLimits(
         units: 2,
         unit_bytes: 134217728,
         connections_per_unit: 24,
@@ -125,7 +125,7 @@ fn serve(
         drain_ns: 5000000000,
     )
     let seeds: List[Bytes] = [b"twin response body", b"twin response body"]
-    let result = h2.conn.serve(
+    let result = h2_server.serve(
         take listeners,
         c,
         tasks,

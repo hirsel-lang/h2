@@ -22,99 +22,116 @@ jobs:
     with:
       seed: bootstrap-ccd1dfb6
       seed-sha256: abe861cc137cd7ad2eec7a57b116a369d14a0bf628766b9a5f2a165c847eb50d
+      paths: |
+        .
+        server
       tests: |
-        . --grant Tasks --grant Cores=2 --grant Net --grant Clock
+        . --grant Tasks --grant Net --grant Clock
+        server --grant Tasks --grant Cores=2 --grant Net --grant Clock
       package-store: vendor
       required: |
-        hirsel.ai/h2@4/conn/a_body_larger_than_the_socket_takes_arrives_whole_on_the_host_clock
-        hirsel.ai/h2@4/conn/a_burst_past_the_limit_is_refused_whatever_the_reader_budget
-        hirsel.ai/h2@4/conn/a_cancel_racing_in_flight_trailers_keeps_the_connection
-        hirsel.ai/h2@4/conn/a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes
-        hirsel.ai/h2@4/conn/a_connection_on_its_own_lends_only_what_its_caller_holds_beyond_task_bytes
-        hirsel.ai/h2@4/conn/a_failed_handler_ends_its_stream_with_the_configured_response
-        hirsel.ai/h2@4/conn/a_full_unit_queue_is_skipped_then_overload_is_closed
-        hirsel.ai/h2@4/conn/a_handler_over_budget_is_reported_once_and_the_connection_continues
-        hirsel.ai/h2@4/conn/a_missed_settings_ack_closes_with_settings_timeout_at_ten_seconds
-        hirsel.ai/h2@4/conn/a_peer_that_stops_reading_is_calmed_within_the_connection_budget
-        hirsel.ai/h2@4/conn/a_quiet_connection_leaves_no_timer_and_still_answers
-        hirsel.ai/h2@4/conn/a_read_with_more_requests_than_one_turn_keeps_every_stream_in_order
-        hirsel.ai/h2@4/conn/a_refused_second_unit_rolls_back_without_readiness
-        hirsel.ai/h2@4/conn/a_reply_leaves_while_its_handler_waits_and_another_stream_is_busy
-        hirsel.ai/h2@4/conn/a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound
-        hirsel.ai/h2@4/conn/a_response_handed_over_at_once_resumes_after_its_window_opens
-        hirsel.ai/h2@4/conn/a_shared_body_larger_than_the_handler_budget_arrives_whole
-        hirsel.ai/h2@4/conn/certificate_replacement_keeps_each_generation_consistent_across_units
-        hirsel.ai/h2@4/conn/client_keepalive_runs_only_while_a_stream_is_active
-        hirsel.ai/h2@4/conn/deadline_after_data_discards_queued_writes_and_sends_grpc_trailers
-        hirsel.ai/h2@4/conn/deadline_before_head_sends_grpc_trailers_only
-        hirsel.ai/h2@4/conn/default_options_fund_every_advertised_stream
-        hirsel.ai/h2@4/conn/early_stream_ends_cancel_handlers_waiting_outside_stream_io
-        hirsel.ai/h2@4/conn/goaway_is_flushed_while_peer_is_blocked_writing_a_reset_flood
-        hirsel.ai/h2@4/conn/group_drain_sends_both_goaways_and_joins_a_stuck_connection
-        hirsel.ai/h2@4/conn/losing_a_busy_unit_wakes_the_supervisor_and_reclaims_the_socket
-        hirsel.ai/h2@4/conn/one_way_black_hole_honors_deadline_keeps_reverse_and_concurrent_streams_and_recovers
-        hirsel.ai/h2@4/conn/one_way_black_hole_keepalive_and_abort_fail_fast_and_recover
-        hirsel.ai/h2@4/conn/peer_cancellation_releases_the_clock_blocked_handlers_slot
-        hirsel.ai/h2@4/conn/peer_ping_interval_tolerates_two_strikes_then_sends_debug_goaway
-        hirsel.ai/h2@4/conn/reading_a_queued_head_unblocks_data_and_request_trailers
-        hirsel.ai/h2@4/conn/replies_to_messages_already_here_share_writes
-        hirsel.ai/h2@4/conn/rfc9218_priority_orders_data_on_the_wire
-        hirsel.ai/h2@4/conn/small_replies_to_a_slow_or_stopped_reader_stay_bounded_and_in_order
-        hirsel.ai/h2@4/conn/trapped_connections_release_their_slots_and_loans_in_each_unit
-        hirsel.ai/h2@4/conn/two_phase_goaway_completes_accepted_streams_and_caps_ping_at_one_second
-        hirsel.ai/h2@4/conn/handlers_wait_their_turn_for_room_and_a_silent_peer_loses_it
-        hirsel.ai/h2@4/conn/widened_room_is_back_when_the_handler_ends
-        hirsel.ai/h2@4/conn/widened_room_is_capped_and_never_keeps_other_connections_out
-        hirsel.ai/h2@4/conn/a_peer_that_does_not_read_loses_lent_room_and_a_handler_at_work_keeps_it
-        hirsel.ai/h2@4/conn/every_advertised_stream_can_wait_for_room_and_a_small_request_does_not
-        hirsel.ai/h2@4/conn/idle_streams_keep_borrowed_room_until_another_connection_needs_it
-        hirsel.ai/h2@4/conn/every_advertised_stream_can_upload_at_once_to_handlers_that_read_late
-        hirsel.ai/h2@4/conn/room_lent_for_unread_bodies_is_back_when_the_streams_end
-        hirsel.ai/h2@4/conn/slow_clients_keep_room_on_a_full_server_and_still_or_trickling_ones_lose_it
-        hirsel.ai/h2@4/conn/uploads_a_small_server_cannot_hold_are_refused_unprocessed_and_the_rest_finish
-        hirsel.ai/h2@4/laws/absprio_rfc9218_signals_and_scheduling_order
-        hirsel.ai/h2@4/laws/engine_a4_work_coupled_credit_caps_live_work
-        hirsel.ai/h2@4/laws/engine_anti_dos_reset_malformed_and_data_frame_budgets
-        hirsel.ai/h2@4/laws/engine_cancel_race_is_ignored
-        hirsel.ai/h2@4/laws/engine_conforms_to_the_stream_model
-        hirsel.ai/h2@4/laws/engine_connection_overrun_is_flow_control
-        hirsel.ai/h2@4/laws/engine_continuation_flood_is_calm
-        hirsel.ai/h2@4/laws/engine_credit_release_is_independent_of_response_output
-        hirsel.ai/h2@4/laws/engine_field_bytes_are_judged_at_every_place
-        hirsel.ai/h2@4/laws/engine_fragmentation_invariance
-        hirsel.ai/h2@4/laws/engine_goaway_reports_unprocessed_streams
-        hirsel.ai/h2@4/laws/engine_goaway_sent_gives_minimal_processing
-        hirsel.ai/h2@4/laws/engine_head_state_tracks_partial_headers_and_continuations
-        hirsel.ai/h2@4/laws/engine_idle_memory_is_within_16kib_cap
-        hirsel.ai/h2@4/laws/engine_no_content_response_keeps_its_content_length
-        hirsel.ai/h2@4/laws/engine_ping_backlog_is_calm
-        hirsel.ai/h2@4/laws/engine_quiet_tables_follow_the_acknowledgement
-        hirsel.ai/h2@4/laws/engine_rapid_reset_is_calm
-        hirsel.ai/h2@4/laws/engine_receive_credit_is_exact
-        hirsel.ai/h2@4/laws/engine_receive_windows_match_the_shadow
-        hirsel.ai/h2@4/laws/engine_refuses_requests_an_http1_hop_would_read_differently
-        hirsel.ai/h2@4/laws/engine_reservation_is_exact
-        hirsel.ai/h2@4/laws/engine_send_validation_refuses_every_fault
-        hirsel.ai/h2@4/laws/engine_send_windows_match_the_shadow
-        hirsel.ai/h2@4/laws/engine_settings_ack_reclaims_hpack_history
-        hirsel.ai/h2@4/laws/engine_storms_without_tick_are_calm
-        hirsel.ai/h2@4/laws/engine_two_phase_goaway_completes_accepted_and_rejects_above
-        hirsel.ai/h2@4/laws/engine_unread_streams_leave_connection_credit_for_the_rest
-        hirsel.ai/h2@4/laws/engine_worker_pool_reuses_slots_without_hot_allocations
-        hirsel.ai/h2@4/laws/frame_encoders_match_rfc9113_layouts
-        hirsel.ai/h2@4/laws/frame_header_drops_the_reserved_bit
-        hirsel.ai/h2@4/laws/h2spec_twin
-        hirsel.ai/h2@4/laws/hpack_bomb_stops_storing_and_stays_in_sync
-        hirsel.ai/h2@4/laws/hpack_encode_decode_agree_under_table_changes
-        hirsel.ai/h2@4/laws/hpack_refuses_desyncing_blocks
-        hirsel.ai/h2@4/laws/hpack_static_lookup_parity_all_entries_and_misses
-        hirsel.ai/h2@4/laws/hpack_test_case_stories_decode_to_upstream_header_lists
-        hirsel.ai/h2@4/laws/rfc7541_c2_literal_fields_decode
-        hirsel.ai/h2@4/laws/rfc7541_c3_requests_without_huffman_decode
-        hirsel.ai/h2@4/laws/rfc7541_c4_requests_with_huffman_decode_and_encode
-        hirsel.ai/h2@4/laws/rfc7541_c5_responses_without_huffman_decode
-        hirsel.ai/h2@4/laws/rfc7541_c6_responses_with_huffman_decode_and_encode
-      floors: '{". --grant Tasks --grant Cores=2 --grant Net --grant Clock": 88}'
+        hirsel.ai/h2@5/conn/a_body_larger_than_the_socket_takes_arrives_whole_on_the_host_clock
+        hirsel.ai/h2@5/conn/a_burst_past_the_limit_is_refused_whatever_the_reader_budget
+        hirsel.ai/h2@5/conn/a_cancel_racing_in_flight_trailers_keeps_the_connection
+        hirsel.ai/h2@5/conn/a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes
+        hirsel.ai/h2@5/conn/a_connection_on_its_own_lends_only_what_its_caller_holds_beyond_task_bytes
+        hirsel.ai/h2@5/conn/a_failed_handler_ends_its_stream_with_the_configured_response
+        hirsel.ai/h2@5/conn/a_handler_over_budget_is_reported_once_and_the_connection_continues
+        hirsel.ai/h2@5/conn/a_missed_settings_ack_closes_with_settings_timeout_at_ten_seconds
+        hirsel.ai/h2@5/conn/a_peer_that_stops_reading_is_calmed_within_the_connection_budget
+        hirsel.ai/h2@5/conn/a_quiet_connection_leaves_no_timer_and_still_answers
+        hirsel.ai/h2@5/conn/a_read_with_more_requests_than_one_turn_keeps_every_stream_in_order
+        hirsel.ai/h2@5/conn/a_reply_leaves_while_its_handler_waits_and_another_stream_is_busy
+        hirsel.ai/h2@5/conn/a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound
+        hirsel.ai/h2@5/conn/a_response_handed_over_at_once_resumes_after_its_window_opens
+        hirsel.ai/h2@5/conn/a_shared_body_larger_than_the_handler_budget_arrives_whole
+        hirsel.ai/h2@5/conn/client_keepalive_runs_only_while_a_stream_is_active
+        hirsel.ai/h2@5/conn/deadline_after_data_discards_queued_writes_and_sends_grpc_trailers
+        hirsel.ai/h2@5/conn/deadline_before_head_sends_grpc_trailers_only
+        hirsel.ai/h2@5/conn/default_options_fund_every_advertised_stream
+        hirsel.ai/h2@5/conn/early_stream_ends_cancel_handlers_waiting_outside_stream_io
+        hirsel.ai/h2@5/conn/goaway_is_flushed_while_peer_is_blocked_writing_a_reset_flood
+        hirsel.ai/h2@5/conn/one_way_black_hole_honors_deadline_keeps_reverse_and_concurrent_streams_and_recovers
+        hirsel.ai/h2@5/conn/one_way_black_hole_keepalive_and_abort_fail_fast_and_recover
+        hirsel.ai/h2@5/conn/peer_cancellation_releases_the_clock_blocked_handlers_slot
+        hirsel.ai/h2@5/conn/peer_ping_interval_tolerates_two_strikes_then_sends_debug_goaway
+        hirsel.ai/h2@5/conn/reading_a_queued_head_unblocks_data_and_request_trailers
+        hirsel.ai/h2@5/conn/replies_to_messages_already_here_share_writes
+        hirsel.ai/h2@5/conn/rfc9218_priority_orders_data_on_the_wire
+        hirsel.ai/h2@5/conn/small_replies_to_a_slow_or_stopped_reader_stay_bounded_and_in_order
+        hirsel.ai/h2@5/conn/trapped_connections_release_their_slots_and_loans_in_each_unit
+        hirsel.ai/h2@5/conn/two_phase_goaway_completes_accepted_streams_and_caps_ping_at_one_second
+        hirsel.ai/h2@5/laws/absprio_rfc9218_signals_and_scheduling_order
+        hirsel.ai/h2@5/laws/engine_a4_work_coupled_credit_caps_live_work
+        hirsel.ai/h2@5/laws/engine_anti_dos_reset_malformed_and_data_frame_budgets
+        hirsel.ai/h2@5/laws/engine_cancel_race_is_ignored
+        hirsel.ai/h2@5/laws/engine_conforms_to_the_stream_model
+        hirsel.ai/h2@5/laws/engine_connection_overrun_is_flow_control
+        hirsel.ai/h2@5/laws/engine_continuation_flood_is_calm
+        hirsel.ai/h2@5/laws/engine_credit_release_is_independent_of_response_output
+        hirsel.ai/h2@5/laws/engine_field_bytes_are_judged_at_every_place
+        hirsel.ai/h2@5/laws/engine_fragmentation_invariance
+        hirsel.ai/h2@5/laws/engine_goaway_reports_unprocessed_streams
+        hirsel.ai/h2@5/laws/engine_goaway_sent_gives_minimal_processing
+        hirsel.ai/h2@5/laws/engine_head_state_tracks_partial_headers_and_continuations
+        hirsel.ai/h2@5/laws/engine_idle_memory_is_within_16kib_cap
+        hirsel.ai/h2@5/laws/engine_no_content_response_keeps_its_content_length
+        hirsel.ai/h2@5/laws/engine_ping_backlog_is_calm
+        hirsel.ai/h2@5/laws/engine_quiet_tables_follow_the_acknowledgement
+        hirsel.ai/h2@5/laws/engine_rapid_reset_is_calm
+        hirsel.ai/h2@5/laws/engine_receive_credit_is_exact
+        hirsel.ai/h2@5/laws/engine_receive_windows_match_the_shadow
+        hirsel.ai/h2@5/laws/engine_refuses_requests_an_http1_hop_would_read_differently
+        hirsel.ai/h2@5/laws/engine_reservation_is_exact
+        hirsel.ai/h2@5/laws/engine_send_validation_refuses_every_fault
+        hirsel.ai/h2@5/laws/engine_send_windows_match_the_shadow
+        hirsel.ai/h2@5/laws/engine_settings_ack_reclaims_hpack_history
+        hirsel.ai/h2@5/laws/engine_storms_without_tick_are_calm
+        hirsel.ai/h2@5/laws/engine_two_phase_goaway_completes_accepted_and_rejects_above
+        hirsel.ai/h2@5/laws/engine_unread_streams_leave_connection_credit_for_the_rest
+        hirsel.ai/h2@5/laws/engine_worker_pool_reuses_slots_without_hot_allocations
+        hirsel.ai/h2@5/laws/frame_encoders_match_rfc9113_layouts
+        hirsel.ai/h2@5/laws/frame_header_drops_the_reserved_bit
+        hirsel.ai/h2@5/laws/h2spec_twin
+        hirsel.ai/h2@5/laws/hpack_bomb_stops_storing_and_stays_in_sync
+        hirsel.ai/h2@5/laws/hpack_encode_decode_agree_under_table_changes
+        hirsel.ai/h2@5/laws/hpack_refuses_desyncing_blocks
+        hirsel.ai/h2@5/laws/hpack_static_lookup_parity_all_entries_and_misses
+        hirsel.ai/h2@5/laws/hpack_test_case_stories_decode_to_upstream_header_lists
+        hirsel.ai/h2@5/laws/rfc7541_c2_literal_fields_decode
+        hirsel.ai/h2@5/laws/rfc7541_c3_requests_without_huffman_decode
+        hirsel.ai/h2@5/laws/rfc7541_c4_requests_with_huffman_decode_and_encode
+        hirsel.ai/h2@5/laws/rfc7541_c5_responses_without_huffman_decode
+        hirsel.ai/h2@5/laws/rfc7541_c6_responses_with_huffman_decode_and_encode
+        hirsel.ai/h2_server@1/h2_server/a_full_unit_queue_is_skipped_then_overload_is_closed
+        hirsel.ai/h2_server@1/h2_server/a_peer_that_does_not_read_loses_lent_room_and_a_handler_at_work_keeps_it
+        hirsel.ai/h2_server@1/h2_server/a_refused_second_unit_rolls_back_without_readiness
+        hirsel.ai/h2_server@1/h2_server/certificate_replacement_keeps_each_generation_consistent_across_units
+        hirsel.ai/h2_server@1/h2_server/every_advertised_stream_can_upload_at_once_to_handlers_that_read_late
+        hirsel.ai/h2_server@1/h2_server/every_advertised_stream_can_wait_for_room_and_a_small_request_does_not
+        hirsel.ai/h2_server@1/h2_server/failures_are_logged_once_a_second_for_each_kind_with_the_budget_and_nothing_private
+        hirsel.ai/h2_server@1/h2_server/group_drain_sends_both_goaways_and_joins_a_stuck_connection
+        hirsel.ai/h2_server@1/h2_server/handlers_wait_their_turn_for_room_and_a_silent_peer_loses_it
+        hirsel.ai/h2_server@1/h2_server/idle_streams_keep_borrowed_room_until_another_connection_needs_it
+        hirsel.ai/h2_server@1/h2_server/losing_a_busy_unit_wakes_the_supervisor_and_reclaims_the_socket
+        hirsel.ai/h2_server@1/h2_server/room_lent_for_unread_bodies_is_back_when_the_streams_end
+        hirsel.ai/h2_server@1/h2_server/slow_clients_keep_room_on_a_full_server_and_still_or_trickling_ones_lose_it
+        hirsel.ai/h2_server@1/h2_server/uploads_a_small_server_cannot_hold_are_refused_unprocessed_and_the_rest_finish
+        hirsel.ai/h2_server@1/h2_server/widened_room_is_back_when_the_handler_ends
+        hirsel.ai/h2_server@1/h2_server/widened_room_is_capped_and_never_keeps_other_connections_out
+      floors: '{". --grant Tasks --grant Net --grant Clock": 73, "server --grant Tasks --grant Cores=2 --grant Net --grant Clock": 16}'
+
+  # What hirsel add asks for: h2 alone must never need Cores or Stderr.
+  released-toolchain:
+    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@cb2721d8d03a49262cef300103c831ff777bc34f
+    with:
+      seed: bootstrap-ccd1dfb6
+      seed-sha256: abe861cc137cd7ad2eec7a57b116a369d14a0bf628766b9a5f2a165c847eb50d
+      package-store: vendor
+      package-paths: |
+        .
+        server
+      package-allow: '{".": "Net,Clock,Tasks,Secret", "server": "Net,Clock,Tasks,Secret,Cores,Stderr"}'
 
   consumer:
     runs-on: ubuntu-24.04
@@ -126,29 +143,34 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: hirsel-lang/testing
-          ref: ef46bf1a799aa2c40d8b6fa366a746e4e3738c39
+          ref: 02eddeefc9f4614852c04878fe5962b3736ef8ec
           path: ci-testing
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f
         with:
           seed: bootstrap-ccd1dfb6
           sha256: abe861cc137cd7ad2eec7a57b116a369d14a0bf628766b9a5f2a165c847eb50d
+      # A package inside this checkout would have to be a member of its workspace.
       - name: Build the consumer check tool
-        working-directory: ci-testing/tools/consumer
-        run: hirsel build . --frozen --grant LaunchDir=consumer -o check-tool
-      - name: Pack h2
-        run: hirsel pack . --frozen --package-store vendor -o examples/consumer/h2.hpkg > examples/consumer/H2.pack
-      - name: Stage the consumer
-        run: ./ci-testing/tools/consumer/check-tool --hirsel-dir=consumer "${{ github.workspace }}/examples/consumer" -- stage H2
-      - name: Lock, build, run and audit the consumer
-        working-directory: examples/consumer
         run: |
+          cp -R ci-testing/tools/consumer "$RUNNER_TEMP/check"
+          cd "$RUNNER_TEMP/check"
+          hirsel build . --frozen --grant LaunchDir=consumer -o check-tool
+      - name: Pack h2
+        run: |
+          hirsel pack . --frozen --package-store vendor -o examples/consumer/h2.hpkg > examples/consumer/H2.pack
+          cp -R examples/consumer "$RUNNER_TEMP/consumer"
+      - name: Stage the consumer
+        run: '"$RUNNER_TEMP/check/check-tool" --hirsel-dir=consumer "$RUNNER_TEMP/consumer" -- stage H2'
+      - name: Lock, build, run and audit the consumer
+        run: |
+          cd "$RUNNER_TEMP/consumer"
           hirsel lock .
-          hirsel test . --frozen --entry main --grant Tasks --grant Cores=2 -o check-consumer
+          hirsel test . --frozen --entry main --grant Tasks -o check-consumer
           ./check-consumer
           hirsel audit . --frozen --json > audit.json
       - name: Check the audit
-        run: ./ci-testing/tools/consumer/check-tool --hirsel-dir=consumer "${{ github.workspace }}/examples/consumer" -- audit h2
+        run: '"$RUNNER_TEMP/check/check-tool" --hirsel-dir=consumer "$RUNNER_TEMP/consumer" -- audit h2'
 
   interop:
     runs-on: ubuntu-24.04
@@ -167,5 +189,5 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nghttp2-client nghttp2-server
           go install github.com/summerwind/h2spec/cmd/h2spec@af83a65f0b6273ef38bf778d400d98892e7653d8
-      - name: Run h2spec, h2load and nghttpd against h2.conn
+      - name: Run h2spec, h2load and nghttpd against h2.conn and h2_server
         run: H2SPEC="$(go env GOPATH)/bin/h2spec" tools/interop

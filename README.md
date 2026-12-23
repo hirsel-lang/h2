@@ -13,54 +13,41 @@ authority, and the `conn` drivers that run it over sockets.
   RFC 9218 priority scheduling, work-coupled stream credit (`release_stream`), anti-DoS budgets, and
   message validation.
 - `conn`: the client (`connect` over TLS, `connect_cleartext` with prior knowledge) and the
-  server (`serve`, `serve_socket`, `serve_connection`, `serve_connection_with_stop`).
+  server of one connection (`serve_connection`, `serve_connection_with_stop`, `serve_socket`).
+
+A server for many connections on several cores is the package
+[`hirsel.ai/h2_server`](server/README.md) in this repository. It needs `Cores` and `Stderr`;
+this one does not.
 
 ```
-pub fn serve[X: cross, S: shareable + send](take listeners: List[Listener], clock: Clock,
-    tasks: Tasks, err: Stderr, take identities: List[std.https.Identity], limits: ServerLimits,
-    take control: Control, take seeds: List[X],
-    make: fn(take X, u64) -> Option[(Options, S)] waits,
-    handler: fn(S, take Stream) waits) -> Result[(), Error] waits
-pub fn serve_socket[S: shareable + send](tasks: Tasks, clock: Clock, err: Stderr, take socket: Socket,
+pub fn serve_socket[S: shareable + send](tasks: Tasks, clock: Clock,
+    take failures: Option[core.Client[HandlerFailure]], take socket: Socket,
     take server: Option[std.https.Server], take o: Options, take state: Arc[S],
     handler: fn(S, take Stream) waits, take stop: Receiver[Until]) -> Result[(), Error] waits
-pub fn serve_connection[S: shareable + send](tasks: Tasks, clock: Clock, err: Stderr, take r: ReadHalf,
+pub fn serve_connection[S: shareable + send](tasks: Tasks, clock: Clock,
+    take failures: Option[core.Client[HandlerFailure]], take r: ReadHalf,
     take w: WriteHalf, take o: Options, take state: S,
     handler: fn(S, take Stream) waits) -> Result[(), Error] waits
-pub fn serve_connection_with_stop[S: shareable + send](tasks: Tasks, clock: Clock, err: Stderr, take r: ReadHalf,
+pub fn serve_connection_with_stop[S: shareable + send](tasks: Tasks, clock: Clock,
+    take failures: Option[core.Client[HandlerFailure]], take r: ReadHalf,
     take w: WriteHalf, take o: Options, take state: S,
     handler: fn(S, take Stream) waits, take stop: Receiver[Until]) -> Result[(), Error] waits
 ```
 
-Give `serve` one seed per unit. The plain function `make` receives the seed and its
-zero-based index and returns the connection options and state for that unit. Handlers
-within the unit view the same state. Each listener has one acceptor. Each socket stays
-whole until the unit starts the socket driver. For custom ingress use that function with a
-local TLS server or use `serve_connection` on an established transport.
+`serve_connection` takes an established transport. `serve_socket` takes an accepted socket and,
+for TLS, a `std.https.Server`.
 
-Every server entry takes `err: Stderr`. A bounded reporter emits at most one line per
-failure kind per second across the group, or per call for standalone connections.
-Each line names the failure status, trap kind and site. A byte-budget failure includes
-the handler limit, requested bytes and available bytes. Request data, header values
-and failure messages stay private. A busy sink can lose reports without blocking
-the connection. Peer cancellations and server shutdown do not count as failures.
+`failures` is an inbox the caller made, or `None` for no reports. Each handler that fails is
+reported there as a `HandlerFailure`: the kind and site of its trap, what the peer was sent,
+and for a byte budget the handler's limit, the bytes asked for and those left. It holds no
+header value, body byte or other content from the peer, and not the failure's own text. The
+connection never waits for the inbox. A report that finds it full, or its receiver gone, is
+dropped, and the next one that arrives says in `dropped` how many were. Peer cancellations and
+server shutdown do not count as failures. `h2_server.log_failures` writes such reports to
+stderr.
 
-Set positive `ServerLimits` for `units`, `unit_bytes`, `connections_per_unit`,
-`queue_per_unit`, `startup_ns` and `drain_ns`. Queued sockets count toward both
-connection and queue limits. The supervisor skips full members and closes a socket
-if none has capacity. `Control.cores` can hold an owned split of a Cores grant to
-reserve one core for each unit. `None` lets the scheduler place them without a reservation.
-A program that calls `serve` declares a `Cores` entry parameter even with `None`.
-Use `--grant Cores=0` for unreserved placement or grant at least one core per dedicated unit.
-
-Use capacity-one channels for `Control.ready` and `Control.stop`. The supervisor
-sends one ready value after every unit has built its TLS server and state. A factory
-returning `None` rolls back the group. Each start uses one certificate snapshot.
-To replace certificates, start a new group on its listeners and wait for readiness
-before draining the old one. Send an absolute `Until` on stop to close admission and
-start two-phase GOAWAY. The earlier of that deadline and `drain_ns` from shutdown
-bounds the wait for live connections. Lost workers trigger the same bounded drain.
-The supervisor cancels remaining work and joins the group before returning.
+`serve_pool`, `PoolLimits`, `PoolWork`, `PoolEvent`, `pool_socket` and `pool_drain` exist for
+`h2_server`, which runs one pool in each of its units. Programs should call `h2_server.serve`.
 
 `engine.new(role, limits, pool)` reserves the idle connection heap reported by
 `engine.reservation(limits)`. A worker can share an `engine.StreamPool` and an `engine.Scratch`
@@ -111,14 +98,14 @@ RFC 9218 priority values and field parsing live in `http_wire.priority`.
 ## Capability row
 
 ```
-("h2", Published(package: "hirsel.ai/h2", major: 4, root: "sha256:…", locator: …,
-    authority: [Net, Clock, Tasks, Secret, Cores, Stderr])),
+("h2", Published(package: "hirsel.ai/h2", major: 5, root: "sha256:…", locator: …,
+    authority: [Net, Clock, Tasks, Secret])),
 ```
 
 `h2`, `frame`, `hpack` and `engine` reach nothing. `conn.connect` and `connect_cleartext` reach `Net`, `Clock` and `Tasks`.
-`conn.close` reaches `Tasks`. Server entries also reach `Stderr`. Both
-`conn.serve` and `conn.serve_socket` use `Secret` for TLS. Only `conn.serve` uses `Cores`. A consumer
-that never calls `serve` with identities still writes the row above, because a binding covers
+So do the server entries, and `conn.close` reaches `Tasks`. `conn.serve_socket` and
+`conn.serve_pool` also use `Secret`, for TLS. A consumer
+that never serves TLS still writes the row above, because a binding covers
 every kind the package reaches. What the handler reaches through `state` is the caller's
 own authority and is not part of this row.
 
@@ -243,7 +230,7 @@ The engine ACKs inbound PINGs and reports `PeerPing`. Its existing frame and rea
 budgets also apply, regardless of the interval policy.
 
 TLS offers only ALPN `h2`. If the peer does not select it, the result is `NoAlpn`, before any
-preface byte. `serve` with identities uses `std.https` to match the client's server name.
+preface byte. `h2_server.serve` with identities uses `std.https` to match the client's server name.
 Exact names take precedence over wildcards, which match one leftmost label. The first
 identity is the default. With no identities it serves cleartext with prior knowledge.
 
@@ -253,7 +240,7 @@ The server sets `SETTINGS_MAX_CONCURRENT_STREAMS` to the number of handlers that
 `Options.task_bytes` after paying for the engine, I/O tasks, and connection buffers.
 Each stream also needs driver storage and a handler task with a `handler_bytes` allowance.
 The server refuses excess streams with `REFUSED_STREAM` (RFC 9113 §5.1.2). If the budget
-funds zero handlers, `serve` and `serve_connection` fail the task before driving a
+funds zero handlers, `h2_server.serve` and `serve_connection` fail the task before driving a
 connection. The client disables push and advertises zero peer-initiated streams.
 
 A client may fill the window of every stream it has open before a handler reads, so the server
@@ -267,9 +254,9 @@ tells the client that it can be sent again, and the connection goes on. `serve_c
 nothing to borrow from, so it advertises only the streams whose windows `task_bytes` holds;
 give it more `task_bytes` for more of them.
 
-By default `serve` advertises 26 streams and `serve_connection` 12. That suits a server with
+By default `h2_server.serve` advertises 26 streams and `serve_connection` 12. That suits a server with
 many connections. For one with few, busy connections, such as a proxy's or a backend's, set
-`task_bytes` to 8 MiB: `serve` then advertises 120 and `serve_connection` 56. Every connection
+`task_bytes` to 8 MiB: `h2_server.serve` then advertises 120 and `serve_connection` 56. Every connection
 reserves that much from the start, so lower `connections_per_unit` to match.
 
 `Options.max_concurrent_streams` defaults to `None`. Set `Some(n)` to advertise exactly
@@ -284,7 +271,7 @@ between the parts. Keep a large body in the shared state, or build and write it 
 piece. If not even 1 KiB fits, `write` returns `NoRoom` with the bytes asked for and left.
 
 A handler that needs more than `handler_bytes` for one request calls `widen(s, n)`, which adds
-`n` bytes to its budget until it ends. Under `serve` the unit lends this room.
+`n` bytes to its budget until it ends. Under `h2_server.serve` the unit lends this room.
 Under `serve_socket` or `serve_connection` it is what the calling task has beyond
 `task_bytes`. The handlers of one connection can hold 8 MiB of it at once, and all connections
 of one unit together half of `unit_bytes`, so widened handlers alone never keep a new
@@ -333,7 +320,7 @@ these with `handler_timeout_ns`: the deadline of a stream ends its handler and i
 
 ## Laws
 
-`hirsel test . --all --frozen --package-store vendor --grant Tasks --grant Cores=2 --grant Net --test-timeout 300` runs them all:
+`hirsel test . --all --frozen --package-store vendor --grant Tasks --grant Net --grant Clock --test-timeout 300` runs them all:
 
 - RFC 7541 Appendix C, transcribed.
 - HPACK refusals and the bomb bound.
@@ -347,8 +334,6 @@ these with `handler_timeout_ns`: the deadline of a stream ends its handler and i
 - Requests an HTTP/1.1 hop would read as another request line, host or body length, sent
   whole and cut at every byte.
 - Flood counts, exact funding, send-side validation and GOAWAY.
-- Worker groups accept real TCP connections on ephemeral loopback ports. A virtual clock
-  keeps the loan, stream and drain deadlines independent of wall time.
 - Single-connection drivers over `std.sim` sockets:
   - Every advertised stream can keep its handler allowance live at once. The next
     stream gets `REFUSED_STREAM`.
@@ -366,18 +351,18 @@ these with `handler_timeout_ns`: the deadline of a stream ends its handler and i
     connection serving its next stream.
   - A handler that fails gets the configured `on_handler_failure` response at once, as
     trailers-only or trailers, without its failure text, and its slot serves the next
-    stream.
+    stream. A full or closed report queue does not hold the connection up.
 
 The `consumer` CI job packs the package, binds it from `examples/consumer`, runs it and checks
 the authority card from `hirsel audit --json` with `hirsel-lang/testing` `tools/consumer`. Every state-model export must reach nothing, each
 `conn` export must reach exactly the kinds listed above, and the verdict must equal the
-binding row. The consumer serves through both `serve` and `serve_connection` with a state
+binding row. The consumer serves through `serve_connection` with a state
 value whose clock and `Tasks` the handler uses to answer.
 
 `tools/interop` builds `examples/interop` and runs these checks:
 
 - TLS certificate selection for single-label wildcards and ALPN selection or refusal.
-- h2spec at `af83a65f` in strict mode (all 147 cases) against `serve` over TLS and over
+- h2spec at `af83a65f` in strict mode (all 147 cases) against `h2_server.serve` over TLS and over
   cleartext, printed case by case.
 - h2load over both transports, counting requests that succeeded with the whole body: 2000 on
   10 connections of 10 streams, 2000 on one connection of 32 streams, and 400 uploads of

@@ -44,7 +44,9 @@ jobs:
           HDATA
           printf 'XDG_CONFIG_HOME=%s\n' "$XDG_CONFIG_HOME" >> "$GITHUB_ENV"
       - name: Run the package tests
-        run: hirsel test . --all --frozen --package-store vendor --grant Tasks --grant Cores=2 --grant Net --rerun --test-timeout 300 -j 2
+        run: |
+          hirsel test . --all --frozen --package-store vendor --grant Tasks --grant Net --grant Clock --rerun --test-timeout 300 -j 2
+          hirsel test server --all --frozen --package-store vendor --grant Tasks --grant Cores=2 --grant Net --grant Clock --rerun --test-timeout 300 -j 2
       - id: oidc
         uses: hirsel-lang/.github/.github/actions/oidc-token-command@cb2721d8d03a49262cef300103c831ff777bc34f
         with:

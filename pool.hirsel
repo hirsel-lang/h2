@@ -1,0 +1,450 @@
+/// Owns one accepted socket through teardown. None means cleartext prior knowledge.
+/// The state and TLS server belong to the calling task. A stop starts two-phase GOAWAY.
+/// failures is as for serve_connection.
+pub fn serve_socket[S: shareable + send](
+    tasks: Tasks,
+    clock: Clock,
+    take failures: Option[core.Client[HandlerFailure]],
+    take socket: Socket,
+    take server: Option[std.https.Server],
+    take o: Options,
+    take state: Arc[S],
+    handler: fn(S, take Stream) waits,
+    take stop: Receiver[Until],
+) -> Result[(), Error] waits {
+    socket_on(
+        tasks,
+        clock,
+        take failures,
+        take socket,
+        take server,
+        take o,
+        take state,
+        handler,
+        take stop,
+        None,
+    )
+}
+
+fn socket_on[S: shareable + send](
+    tasks: Tasks,
+    clock: Clock,
+    take failures: Option[core.Client[HandlerFailure]],
+    take socket: Socket,
+    take server: Option[std.https.Server],
+    take o: Options,
+    take state: Arc[S],
+    handler: fn(S, take Stream) waits,
+    take stop: Receiver[Until],
+    take lender: Option[Lender],
+) -> Result[(), Error] waits {
+    let limits = funded_limits(o, Server, !option.is_some(lender))
+    let secured = option.is_some(server)
+    let (take r, take w) = match take server {
+        None => net.split(take socket),
+        Some(take held) => {
+            let until = At(clock, int.saturating_add(host.mono_ns(clock), SETTINGS_TIMEOUT_NS))
+            accept_h2(take socket, held, until)?
+        },
+    }
+    let lend_max = if option.is_some(lender) {
+        LENT_MAX
+    } else {
+        beyond(o)
+    }
+    serve_transport(
+        tasks,
+        clock,
+        take failures,
+        limits,
+        secured,
+        take r,
+        take w,
+        take o,
+        Serving(state: take state, run: handler),
+        Some(take stop),
+        take lender,
+        lend_max,
+    )
+}
+
+// The pool below is what h2_server puts in each of its units. It is public because that is
+// another package; it is here because it needs none of h2_server's further rights.
+
+/// For h2_server; a program calls h2_server.serve. What a pool may hold: the budget of the task that runs it, from which its connections and
+/// all they borrow are paid, and how many connections there may be at once.
+pub type PoolLimits: cross {
+    bytes: u64,
+    connections: u64,
+}
+
+/// What a connection borrows for: a handler's room, the windows of streams, or windows of
+/// streams that may still come, which it can do without.
+type Use: key + cross = Room | Window | Ahead
+
+/// An inbox holds 2^23 - 1 messages: for each connection its socket and its end, and one drain.
+const CONNECTIONS_MAX: u64 = 4194303
+
+/// For h2_server; a program calls h2_server.serve. What a pool is told: pool_socket and
+/// pool_drain make the two kinds its owner sends.
+pub opaque type PoolWork: cross =
+    OpenSocket(Socket)
+    | Reap(u64)
+    | Drain(u64)
+    | Borrow(u64, u64, Use)
+    | Returned(u64, u64, Use)
+
+/// One accepted socket to serve.
+pub fn pool_socket(take socket: Socket) -> PoolWork {
+    OpenSocket(take socket)
+}
+
+/// No new connections, and a two-phase GOAWAY on those there are, until at_ns.
+pub fn pool_drain(at_ns: u64) -> PoolWork {
+    Drain(at_ns)
+}
+
+/// For h2_server; a program calls h2_server.serve. What a pool tells its owner. Online comes once, with the way to send it work. Dequeued says
+/// a socket left the queue, Released that its connection is over and its place free.
+pub type PoolEvent: cross = Online(core.Client[PoolWork]) | Dequeued | Released
+
+fn adjust(l: Lender, take change: PoolWork) -> Result[(), Error] waits {
+    if let Error(_) = conn.send(l.tx, take change) {
+        return Error(Closed)
+    }
+    match conn.receive(l.answers) {
+        Ok(None) => Ok(()),
+        Ok(Some(c)) => Error(NoRoom(c)),
+        Error(_) => Error(Closed),
+    }
+}
+
+type Watch[T: cross]: send {
+    life: core.Inbox[()],
+    events: core.Client[T],
+    notice: T,
+}
+
+fn watch_end[T: cross](take watch: Watch[T]) waits {
+    let Watch(life: take life, events: take events, notice: take notice) = take watch
+    let _ = conn.receive(life)
+    let _ = conn.send(events, take notice)
+}
+
+type SocketJob[S: shareable + send]: send {
+    socket: Socket,
+    server: Option[std.https.Server],
+    tasks: Tasks,
+    clock: Clock,
+    o: Options,
+    serving: Serving[S],
+    failures: Option[core.Client[HandlerFailure]],
+    stop: Receiver[Until],
+    lender: Lender,
+    life: core.Client[()],
+}
+
+fn run_socket[S: shareable + send](take job: SocketJob[S]) waits {
+    let SocketJob(
+        socket: take socket,
+        server: take server,
+        tasks,
+        clock,
+        o: take o,
+        serving: take serving,
+        failures: take failures,
+        stop: take stop,
+        lender: take lender,
+        life: take life,
+    ) = take job
+    let Serving(state: take state, run) = take serving
+    let _ = socket_on(
+        tasks,
+        clock,
+        take failures,
+        take socket,
+        take server,
+        take o,
+        take state,
+        run,
+        take stop,
+        Some(take lender),
+    )
+    drop(take life)
+}
+
+/// Borrowed bytes: all of them, and those of handlers.
+type Loans {
+    all: u64,
+    rooms: u64
+}
+
+fn count_loan(mut l: Loans, n: u64, use: Use) {
+    l.all += n
+    if use == Room {
+        l.rooms += n
+    }
+}
+
+fn count_return(mut l: Loans, n: u64, use: Use) {
+    l.all -= n
+    if use == Room {
+        l.rooms -= n
+    }
+}
+
+type Active {
+    id: u64,
+    stop: Sender[Until],
+    child: Task[()],
+    watcher: Task[()],
+    borrowed: Loans,
+    register: Receiver[Sender[Inbox]],
+    inbox: Option[Sender[Inbox]],
+    replies: core.Client[Option[Capacity]],
+}
+
+/// Tells the connections that have borrowed that others want room. One whose inbox is full
+/// hears it the next time.
+fn press(live: List[Active]) {
+    for c in live {
+        if let Some(tx) = c.inbox {
+            if c.borrowed.all > 0 {
+                let _ = channel.try_send(tx, Pressed)
+            }
+        }
+    }
+}
+
+/// Widens a connection by n while all of them together hold at most most.
+fn borrow(mut c: Active, mut borrowed: Loans, most: Loans, n: u64, use: Use) -> Option[Capacity] {
+    let mut left = most.all - borrowed.all
+    if use == Room {
+        left = std.order.min(left, most.rooms - borrowed.rooms)
+    }
+    if n > left {
+        return Some(Capacity(requested: n, available: left))
+    }
+    if let Error(refused) = task.widen(mut c.child, bytes n) {
+        return Some(refused)
+    }
+    count_loan(mut c.borrowed, n, use)
+    count_loan(mut borrowed, n, use)
+    None
+}
+
+fn share_failures(to: Option[core.Client[HandlerFailure]]) -> Option[core.Client[HandlerFailure]] {
+    match to {
+        Some(c) => Some(conn.client(c)),
+        None => None,
+    }
+}
+
+/// For h2_server; a program calls h2_server.serve, which runs one of these in each unit.
+///
+/// Serves connections side by side in the calling task: the sockets it is sent, each in a task
+/// of its own, with one budget they all borrow from. Give it a task or unit of limits.bytes.
+/// Every handler of every connection shares state. note makes the owner's message of an event
+/// of this pool, whose number is index. Returns once a drain has ended the last connection.
+/// failures is as for serve_connection.
+pub fn serve_pool[N: cross, S: shareable + send](
+    tasks: Tasks,
+    clock: Clock,
+    limits: PoolLimits,
+    take server: Option[std.https.Server],
+    take o: Options,
+    take state: S,
+    handler: fn(S, take Stream) waits,
+    take failures: Option[core.Client[HandlerFailure]],
+    take events: core.Client[N],
+    index: u64,
+    note: fn(u64, take PoolEvent) -> N,
+) -> Result[(), Error] waits {
+    run_pool(
+        tasks,
+        clock,
+        limits,
+        take server,
+        take o,
+        Serving(state: arc.new(take state), run: handler),
+        take failures,
+        take events,
+        index,
+        note,
+        run_socket,
+    )
+}
+
+fn run_pool[N: cross, S: shareable + send](
+    tasks: Tasks,
+    clock: Clock,
+    limits: PoolLimits,
+    take server: Option[std.https.Server],
+    take o: Options,
+    take serving: Serving[S],
+    take failures: Option[core.Client[HandlerFailure]],
+    take events: core.Client[N],
+    index: u64,
+    note: fn(u64, take PoolEvent) -> N,
+    run: fn(take SocketJob[S]) waits,
+) -> Result[(), Error] waits {
+    let _ = funded_limits(o, Server, false)
+    let budget = int.saturating_add(o.task_bytes, int.saturating_mul(4, o.io_bytes))
+    if limits.connections == 0 || limits.connections >= CONNECTIONS_MAX {
+        return Error(Closed)
+    }
+    if budget >= limits.bytes {
+        return Error(NoRoom(Capacity(requested: budget, available: limits.bytes)))
+    }
+    let opened: Result[
+        (core.Client[PoolWork], core.Inbox[PoolWork]),
+        Capacity,
+    ] = conn.new(2 * limits.connections + 1, bytes 0)
+    let (take to, take inbox) = take opened ?=> |e| NoRoom(e)
+
+    let mut live: List[Active] = list.with_capacity(limits.connections)
+    let rooms = limits.bytes / LENT_SHARE
+    let lendable = Loans(all: rooms + limits.bytes / WINDOW_SHARE, rooms)
+    let mut borrowed = Loans(all: 0, rooms: 0)
+    let mut press_at: u64 = 0
+    let mut next = 0u64
+    let mut draining = false
+    if let Error(_) = conn.send(events, note(index, Online(conn.client(to)))) {
+        return Error(Closed)
+    }
+    while !draining || list.len(live) > 0 {
+        let Ok(take item) = conn.receive(inbox) else {
+            return Error(Closed)
+        }
+        match take item {
+            Drain(at) => {
+                draining = true
+                for c in live {
+                    let _ = channel.try_send(c.stop, At(clock, at))
+                }
+            },
+            Borrow(id, n, use) => for j in 0u64 .. list.len(live) {
+                if live[j].id == id {
+                    if option.is_none(live[j].inbox) {
+                        if let Ok(take tx) = channel.try_receive(live[j].register) {
+                            live[j].inbox = Some(take tx)
+                        }
+                    }
+                    let refused = borrow(mut live[j], mut borrowed, lendable, n, use)
+                    if option.is_some(refused) && use != Ahead && n <= lendable.rooms {
+                        let t = host.mono_ns(clock)
+                        if t >= press_at {
+                            press_at = int.saturating_add(t, TICK_NS)
+                            press(live)
+                        }
+                    }
+                    let _ = conn.try_send(live[j].replies, refused)
+                    break
+                }
+            },
+            Returned(id, n, use) => for j in 0u64 .. list.len(live) {
+                if live[j].id == id {
+                    count_return(mut live[j].borrowed, n, use)
+                    count_return(mut borrowed, n, use)
+                    let _ = conn.try_send(live[j].replies, None)
+                    break
+                }
+            },
+            Reap(id) => {
+                for j in 0u64 .. list.len(live) {
+                    if live[j].id == id {
+                        let Active(
+                            id: _,
+                            borrowed: held,
+                            child: take child,
+                            watcher: take watcher,
+                            ..,
+                        ) = list.swap_remove(mut live, j)
+                        let _ = task.join(take child)
+                        let _ = task.join(take watcher)
+                        borrowed.all -= held.all
+                        borrowed.rooms -= held.rooms
+                        if !draining {
+                            let _ = conn.send(events, note(index, Released))
+                        }
+                        break
+                    }
+                }
+            },
+            OpenSocket(take socket) => {
+                if let Error(_) = conn.send(events, note(index, Dequeued)) {
+                    return Error(Closed)
+                }
+                let held = match server {
+                    Some(s) => Some(std.https.share(s)),
+                    None => None,
+                }
+                let (take stop, take rx): (Sender[Until], Receiver[Until]) = channel.new(1)
+                let pair: Result[
+                    (core.Client[Option[Capacity]], core.Inbox[Option[Capacity]]),
+                    Capacity,
+                ] = conn.new(1, bytes 0)
+                let Ok((take replies, take answers)) = take pair else {
+                    let _ = conn.send(events, note(index, Released))
+                    continue
+                }
+                let life_pair: Result[
+                    (core.Client[()], core.Inbox[()]),
+                    Capacity,
+                ] = conn.new(1, bytes 0)
+                let Ok((take life, take ended)) = take life_pair else {
+                    let _ = conn.send(events, note(index, Released))
+                    continue
+                }
+                let id = next
+                next += 1
+                let (
+                    take register,
+                    take registered,
+                ): (Sender[Sender[Inbox]], Receiver[Sender[Inbox]]) = channel.new(1)
+                let job = SocketJob(
+                    socket: take socket,
+                    server: take held,
+                    tasks,
+                    clock,
+                    o: clone(o),
+                    serving: share_serving(serving),
+                    failures: share_failures(failures),
+                    stop: take rx,
+                    lender: Lender(
+                        tx: conn.client(to),
+                        answers: take answers,
+                        register: take register,
+                        index: id,
+                    ),
+                    life: take life,
+                )
+                let Ok(take child) = task.try_spawn(tasks, bytes budget, take job, run) else {
+                    let _ = conn.send(events, note(index, Released))
+                    continue
+                }
+                // Closing the last client is mechanical even when the socket task traps.
+                let watch = Watch(life: take ended, events: conn.client(to), notice: Reap(id))
+                let Ok(take watcher) = task.try_spawn(tasks, bytes 0, take watch, watch_end) else {
+                    let _ = std.task.cancel_join(take child)
+                    let _ = conn.send(events, note(index, Released))
+                    continue
+                }
+                list.push(
+                    mut live,
+                    Active(
+                        id,
+                        stop: take stop,
+                        child: take child,
+                        watcher: take watcher,
+                        borrowed: Loans(all: 0, rooms: 0),
+                        register: take registered,
+                        inbox: None,
+                        replies: take replies,
+                    ),
+                )
+            },
+        }
+    }
+    Ok(())
+}
