@@ -97,7 +97,7 @@ fn serve(
         list.push(mut wildcard, Dns("*.example.test"))
         list.push(
             mut identities,
-            result.unwrap(std.https.issue(mut ca, r, "*.example.test", take wildcard)),
+            result.unwrap(std.https.issue(mut ca, r, "*.example.test", wildcard)),
         )
     }
     let (listener, addr) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 64))
