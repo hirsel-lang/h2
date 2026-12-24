@@ -2192,6 +2192,8 @@ fn a_failed_handler_ends_its_stream_with_the_configured_response(
 // every request with a body, goes to run, whose response is the only one with status 202.
 const SPIN_UNTIL: u64 = 60000000
 
+const SHORT_SPIN: u64 = 4000000
+
 fn verdict(clock: Clock, head: hpack.Fields) -> Option[Reply] {
     let Some(at) = hpack.find(head, b":path") else {
         return None
@@ -2214,6 +2216,13 @@ fn verdict(clock: Clock, head: hpack.Fields) -> Option[Reply] {
     } else if path == b"/late" {
         let began = host.mono_ns(clock)
         while host.mono_ns(clock) - began < SPIN_UNTIL {}
+    } else if path == b"/short" {
+        // Hashing takes long for its steps, so a small step bound can last until then.
+        let block: Bytes = list.filled(16384, 1)
+        let began = host.mono_ns(clock)
+        while host.mono_ns(clock) - began < SHORT_SPIN {
+            let _ = std.sha256.hash(block)
+        }
     } else if path == b"/empty" {
         return Some(Reply(head: take fields, body: list.new()))
     }
@@ -2436,12 +2445,14 @@ fn a_reply_made_after_its_deadline_is_not_sent(
         path,
         steps,
         timeout_ns,
+        stop_ns,
     ) in [
-        (b"/late", endless, SPIN_UNTIL / 2),
-        (b"/body", 4096u64, 1u64),
-        (b"/late", endless, 0u64),
+        (b"/late", endless, SPIN_UNTIL / 2, 0u64),
+        (b"/body", 4096u64, 1u64, 0u64),
+        (b"/late", endless, 0u64, SPIN_UNTIL / 2),
+        (b"/short", 65536u64, 0u64, SHORT_SPIN / 2),
     ] {
-        let stopping = timeout_ns == 0
+        let stopping = stop_ns > 0
         let (take listener, addr) = listen_law(n)?
         let (take stop_tx, take stop_rx): (Sender[Until], Receiver[Until]) = channel.new(1)
         let mut o = options()
@@ -2467,7 +2478,7 @@ fn a_reply_made_after_its_deadline_is_not_sent(
         list.append(mut start, raw_frame(4, 1, 0, b""))
         list.append(mut start, ask_path(1, path, true))
         if stopping {
-            let _ = channel.try_send(stop_tx, At(clock, host.mono_ns(clock) + SPIN_UNTIL / 2))
+            let _ = channel.try_send(stop_tx, At(clock, host.mono_ns(clock) + stop_ns))
         }
         result.unwrap(put(mut writer, start))
         if stopping {
