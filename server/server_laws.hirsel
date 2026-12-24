@@ -264,7 +264,7 @@ type RoomServer: send {
     listener: Listener,
     clock: Clock,
     tasks: Tasks,
-    handler: fn(Clock, take h2.conn.Stream) waits,
+    handler: h2.conn.Handler[Clock],
     budget: u64,
     control: Control,
 }
@@ -453,7 +453,7 @@ fn start_rooms(
     world: Loopback,
     tasks: Tasks,
     budget: u64,
-    handler: fn(Clock, take h2.conn.Stream) waits,
+    handler: h2.conn.Handler[Clock],
 ) -> Result[Rooms, String] waits {
     let (take listener, addr) = listen_law(world.net)?
     let (take ready, take started): (Sender[()], Receiver[()]) = channel.new(1)
@@ -492,7 +492,7 @@ fn widened_room_is_capped_and_never_keeps_other_connections_out(
 ) -> Result[(), String] waits {
     let world = loopback(tasks, n)
     // Half of 24 MiB is lent at most, so 12 MiB pays for the connections.
-    let rooms = start_rooms(world, tasks, 24 * MIB, room_handler)?
+    let rooms = start_rooms(world, tasks, 24 * MIB, h2.conn.raw(room_handler))?
     let mut a = room_peer(world.net, rooms.addr)?
     expect_order(mut a, 1, true, b"8", b'y', "one connection borrows 8 MiB")?
     expect_order(mut a, 3, true, b"9", b'n', "more than one connection ever borrows")?
@@ -512,7 +512,7 @@ fn widened_room_is_capped_and_never_keeps_other_connections_out(
 @test
 fn widened_room_is_back_when_the_handler_ends(tasks: Tasks, n: Net) -> Result[(), String] waits {
     let world = loopback(tasks, n)
-    let rooms = start_rooms(world, tasks, 16 * MIB, room_handler)?
+    let rooms = start_rooms(world, tasks, 16 * MIB, h2.conn.raw(room_handler))?
     let mut a = room_peer(world.net, rooms.addr)?
     let mut id: u32 = 1
     for i in 0u64 .. 6 {
@@ -576,7 +576,7 @@ fn handlers_wait_their_turn_for_room_and_a_silent_peer_loses_it(
     n: Net,
 ) -> Result[(), String] waits {
     let world = loopback(tasks, n)
-    let rooms = start_rooms(world, tasks, 24 * MIB, room_handler)?
+    let rooms = start_rooms(world, tasks, 24 * MIB, h2.conn.raw(room_handler))?
     let mut a = room_peer(world.net, rooms.addr)?
     expect_order(mut a, 1, true, b"8", b'y', "one handler borrows everything")?
     let start = host.mono_ns(world.clock)
@@ -634,7 +634,7 @@ fn every_advertised_stream_can_wait_for_room_and_a_small_request_does_not(
     n: Net,
 ) -> Result[(), String] waits {
     let world = loopback(tasks, n)
-    let rooms = start_rooms(world, tasks, 24 * MIB, room_handler)?
+    let rooms = start_rooms(world, tasks, 24 * MIB, h2.conn.raw(room_handler))?
     let mut a = room_peer(world.net, rooms.addr)?
     let last = 2 * advertised_streams(mut a.read)? - 1
     let begun = host.mono_ns(world.clock)
@@ -680,7 +680,7 @@ fn a_peer_that_does_not_read_loses_lent_room_and_a_handler_at_work_keeps_it(
     n: Net,
 ) -> Result[(), String] waits {
     let world = loopback(tasks, n)
-    let rooms = start_rooms(world, tasks, 24 * MIB, room_handler)?
+    let rooms = start_rooms(world, tasks, 24 * MIB, h2.conn.raw(room_handler))?
     let mut a = room_peer(world.net, rooms.addr)?
     // Its other streams may go on: the connection's window is open, only stream 1's is not.
     let mut more: Bytes = list.new()
@@ -987,7 +987,7 @@ fn slow_clients_keep_room_on_a_full_server_and_still_or_trickling_ones_lose_it(
     n: Net,
 ) -> Result[(), String] waits {
     let world = loopback(tasks, n)
-    let rooms = start_rooms(world, tasks, 32 * MIB, room_handler)?
+    let rooms = start_rooms(world, tasks, 32 * MIB, h2.conn.raw(room_handler))?
     let sender = caller(world, rooms.addr, "the phone that uploads")?
     let reader = caller(world, rooms.addr, "the phone that downloads")?
     let mut slow = caller(world, rooms.addr, "the peer that trickles")?
@@ -1034,7 +1034,7 @@ fn idle_streams_keep_borrowed_room_until_another_connection_needs_it(
     n: Net,
 ) -> Result[(), String] waits {
     let world = loopback(tasks, n)
-    let rooms = start_rooms(world, tasks, 16 * MIB, room_handler)?
+    let rooms = start_rooms(world, tasks, 16 * MIB, h2.conn.raw(room_handler))?
     // Three connections cost less than 7 MiB. The windows of two clients' streams borrow 3 MiB
     // more, which leaves less than the 8 that a third client asks for.
     let mut a = room_peer(world.net, rooms.addr)?
@@ -1248,7 +1248,7 @@ fn every_advertised_stream_can_upload_at_once_to_handlers_that_read_late(
     n: Net,
 ) -> Result[(), String] waits {
     let world = loopback(tasks, n)
-    let rooms = start_rooms(world, tasks, 24 * MIB, late_handler)?
+    let rooms = start_rooms(world, tasks, 24 * MIB, h2.conn.raw(late_handler))?
     let mut a = room_peer(world.net, rooms.addr)?
     let count: u64 = int.widen(advertised_streams(mut a.read)?)
     let refused = upload_all(world, mut a, count, 60000)?
@@ -1268,7 +1268,7 @@ fn uploads_a_small_server_cannot_hold_are_refused_unprocessed_and_the_rest_finis
     n: Net,
 ) -> Result[(), String] waits {
     let world = loopback(tasks, n)
-    let rooms = start_rooms(world, tasks, 3 * MIB, late_handler)?
+    let rooms = start_rooms(world, tasks, 3 * MIB, h2.conn.raw(late_handler))?
     let mut a = room_peer(world.net, rooms.addr)?
     let count: u64 = int.widen(advertised_streams(mut a.read)?)
     if upload_all(world, mut a, count, 60000)? == 0 {
@@ -1288,7 +1288,7 @@ fn room_lent_for_unread_bodies_is_back_when_the_streams_end(
     n: Net,
 ) -> Result[(), String] waits {
     let world = loopback(tasks, n)
-    let rooms = start_rooms(world, tasks, 16 * MIB, room_handler)?
+    let rooms = start_rooms(world, tasks, 16 * MIB, h2.conn.raw(room_handler))?
     let mut a = room_peer(world.net, rooms.addr)?
     let count: u64 = int.widen(advertised_streams(mut a.read)?)
     let mut heads: Bytes = list.new()
@@ -1369,7 +1369,7 @@ fn serve_group(take job: GroupJob) -> Result[(), h2.conn.Error] waits {
         take control,
         [GroupSeed(clock, refuse: false), GroupSeed(clock, refuse)],
         group_factory,
-        clock_blocked,
+        h2.conn.raw(clock_blocked),
     )
 }
 
@@ -1590,7 +1590,7 @@ fn losing_a_busy_unit_wakes_the_supervisor_and_reclaims_the_socket(
         failures: take failures,
         seed: GroupSeed(clock: world.clock, refuse: false),
         make: group_factory,
-        handler: clock_blocked,
+        handler: h2.conn.raw(clock_blocked),
     )
     let run: fn(take Launch[GroupSeed, Clock]) -> bool waits = run_unit
     let mut running = result.unwrap(task.spawn_unit(tasks, bytes 8388608, take launch, run))

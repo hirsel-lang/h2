@@ -9,7 +9,7 @@ pub fn serve_socket[S: shareable + send](
     take server: Option[std.https.Server],
     take o: Options,
     take state: Arc[S],
-    handler: fn(S, take Stream) waits,
+    handler: Handler[S],
     take stop: Receiver[Until],
 ) -> Result[(), Error] waits {
     socket_on(
@@ -34,7 +34,7 @@ fn socket_on[S: shareable + send](
     take server: Option[std.https.Server],
     take o: Options,
     take state: Arc[S],
-    handler: fn(S, take Stream) waits,
+    handler: Handler[S],
     take stop: Receiver[Until],
     take lender: Option[Lender],
 ) -> Result[(), Error] waits {
@@ -61,7 +61,7 @@ fn socket_on[S: shareable + send](
         take r,
         take w,
         take o,
-        Serving(state: take state, run: handler),
+        Serving(state: take state, handler),
         Some(take stop),
         take lender,
         lend_max,
@@ -156,7 +156,7 @@ fn run_socket[S: shareable + send](take job: SocketJob[S]) waits {
         lender: take lender,
         life: take life,
     ) = take job
-    let Serving(state: take state, run) = take serving
+    let Serving(state: take state, handler) = take serving
     let _ = socket_on(
         tasks,
         clock,
@@ -165,7 +165,7 @@ fn run_socket[S: shareable + send](take job: SocketJob[S]) waits {
         take server,
         take o,
         take state,
-        run,
+        handler,
         take stop,
         Some(take lender),
     )
@@ -251,7 +251,7 @@ pub fn serve_pool[N: cross, S: shareable + send](
     take server: Option[std.https.Server],
     take o: Options,
     take state: S,
-    handler: fn(S, take Stream) waits,
+    handler: Handler[S],
     take failures: Option[core.Client[HandlerFailure]],
     take events: core.Client[N],
     index: u64,
@@ -263,7 +263,7 @@ pub fn serve_pool[N: cross, S: shareable + send](
         limits,
         take server,
         take o,
-        Serving(state: arc.new(take state), run: handler),
+        Serving(state: arc.new(take state), handler),
         take failures,
         take events,
         index,

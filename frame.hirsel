@@ -66,7 +66,7 @@ pub type Header: key {
 }
 
 /// The header at b[at..at + 9). Requires at + 9 <= len(b).
-pub fn read_header(b: Bytes, at: u64) -> Header {
+pub fn read_header(b: Bytes, at: u64) -> Header noalloc {
     let length_and_kind: u32 = list.word_be(b, at)
     let raw: u32 = list.word_be(b, at + 5)
     Header(
@@ -79,10 +79,22 @@ pub fn read_header(b: Bytes, at: u64) -> Header {
 
 /// Appends h. h.length is below 2^24 and h.stream below 2^31.
 pub fn write_header(h: Header, mut out: Bytes) {
-    let kind: u32 = int.widen(h.kind)
-    list.put_word_be(mut out, (h.length << 8) | kind)
-    list.push(mut out, h.flags)
-    list.put_word_be(mut out, h.stream & 0x7fffffff)
+    list.append(mut out, bytebuf.view_inline(encode_header(h), 0, HEADER_LEN))
+}
+
+fn encode_header(h: Header) -> Inline[u8, 9] noalloc {
+    let id = h.stream & 0x7fffffff
+    [
+        int.truncate(h.length >> 16),
+        int.truncate(h.length >> 8),
+        int.truncate(h.length),
+        h.kind,
+        h.flags,
+        int.truncate(id >> 24),
+        int.truncate(id >> 16),
+        int.truncate(id >> 8),
+        int.truncate(id),
+    ]
 }
 
 fn header(length: u64, kind: u8, flags: u8, stream: u32, mut out: Bytes) {
@@ -91,45 +103,89 @@ fn header(length: u64, kind: u8, flags: u8, stream: u32, mut out: Bytes) {
 
 /// One DATA frame carrying b[lo..hi), unpadded.
 pub fn write_data(stream: u32, b: Bytes, lo: u64, hi: u64, end_stream: bool, mut out: Bytes) {
+    list.reserve(mut out, HEADER_LEN + (hi - lo))
+    assert(write_data_within(stream, b, lo, hi, end_stream, mut out))
+}
+
+/// write_data into the room out already has. False, with out as it was, when the whole frame
+/// does not fit.
+pub fn write_data_within(
+    stream: u32,
+    b: Bytes,
+    lo: u64,
+    hi: u64,
+    end_stream: bool,
+    mut out: Bytes,
+) -> bool noalloc {
     let flags: u8 = if end_stream {
         END_STREAM
     } else {
         0
     }
-    header(hi - lo, DATA, flags, stream, mut out)
-    list.append(mut out, list.slice(b, lo, hi))
+    write_within(DATA, flags, stream, list.slice(b, lo, hi), mut out)
+}
+
+fn write_within(kind: u8, flags: u8, stream: u32, payload: Bytes, mut out: Bytes) -> bool noalloc {
+    let n = list.len(payload)
+    let spare = list.capacity(out) - list.len(out)
+    if spare < HEADER_LEN || spare - HEADER_LEN < n {
+        return false
+    }
+    let head = encode_header(Header(length: int.narrow(n), kind, flags, stream))
+    bytebuf.append_inline(mut out, head, 0, HEADER_LEN) && bytebuf.append_within(mut out, payload)
 }
 
 /// A header block as HEADERS followed by as many CONTINUATION frames as max_frame needs,
 /// END_HEADERS on the last. END_STREAM, when asked, is on the HEADERS frame (RFC 9113
 /// §6.2). An empty block is one empty HEADERS frame. max_frame is at least 1.
 pub fn write_block(stream: u32, block: Bytes, max_frame: u64, end_stream: bool, mut out: Bytes) {
+    list.reserve(mut out, framed(list.len(block), max_frame))
+    assert(write_block_within(stream, block, max_frame, end_stream, mut out))
+}
+
+/// write_block into the room out already has. False, with out as it was, when all its frames
+/// do not fit.
+pub fn write_block_within(
+    stream: u32,
+    block: Bytes,
+    max_frame: u64,
+    end_stream: bool,
+    mut out: Bytes,
+) -> bool noalloc {
     let total = list.len(block)
+    if list.capacity(out) - list.len(out) < framed(total, max_frame) {
+        return false
+    }
     let mut at: u64 = 0
-    let mut first = true
+    let mut kind = HEADERS
+    let mut flags: u8 = if end_stream {
+        END_STREAM
+    } else {
+        0
+    }
     loop {
-        let n = std.order.min(total - at, max_frame)
-        let last = at + n == total
-        let mut flags: u8 = 0
-        if last {
+        let end = at + std.order.min(total - at, max_frame)
+        if end == total {
             flags = flags | END_HEADERS
         }
-        if first && end_stream {
-            flags = flags | END_STREAM
+        assert(write_within(kind, flags, stream, list.slice(block, at, end), mut out))
+        if end == total {
+            return true
         }
-        let kind: u8 = if first {
-            HEADERS
-        } else {
-            CONTINUATION
-        }
-        header(n, kind, flags, stream, mut out)
-        list.append(mut out, list.slice(block, at, at + n))
-        at += n
-        first = false
-        if last {
-            break
-        }
+        at = end
+        kind = CONTINUATION
+        flags = 0
     }
+}
+
+/// The bytes n payload bytes take in frames of at most max_frame, of which there is at least one.
+pub fn framed(n: u64, max_frame: u64) -> u64 noalloc {
+    let frames = if n == 0 {
+        1
+    } else {
+        (n - 1) / max_frame + 1
+    }
+    n + frames * HEADER_LEN
 }
 
 pub fn write_rst_stream(stream: u32, code: u32, mut out: Bytes) {

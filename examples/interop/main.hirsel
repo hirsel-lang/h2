@@ -9,7 +9,13 @@ fn field(mut f: h2.hpack.Fields, name: String, value: String) {
     h2.hpack.push(mut f, string.as_bytes(name), string.as_bytes(value), false)
 }
 
-/// The served state is the response body.
+/// The served state is the response body. A request without a body is answered with no task.
+fn page(body: Bytes, _: h2.hpack.Fields) -> Option[h2.conn.Reply] {
+    let mut head = result.unwrap(h2.hpack.fields(256, 4))
+    field(mut head, ":status", "200")
+    Some(h2.conn.Reply(head: take head, body: clone(body)))
+}
+
 fn answer(body: Bytes, take s: h2.conn.Stream) waits {
     loop {
         match h2.conn.next(s) {
@@ -135,7 +141,7 @@ fn serve(
         take control,
         take seeds,
         make_server,
-        answer,
+        h2.conn.direct(page, 4096, answer),
     )
     let _ = task.join(take notify)
     match take result {

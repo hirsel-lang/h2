@@ -4,21 +4,22 @@ HTTP/2 server groups for Hirsel: [`hirsel.ai/h2`](../README.md) connections in b
 several cores. It needs `Cores` and `Stderr` besides the rights of `h2`.
 
 A program adds this package and [`h2`](../README.md#which-package-to-add), whose `Options` and
-`Stream` its factory and handler use. A client needs only `h2`.
+`Handler` its factory and handler use. A client needs only `h2`.
 
 ```
 pub fn serve[X: cross, S: shareable + send](take listeners: List[Listener], clock: Clock,
     tasks: Tasks, err: Stderr, take identities: List[std.https.Identity], limits: ServerLimits,
     take control: Control, take seeds: List[X],
     make: fn(take X, u64) -> Option[(h2.conn.Options, S)] waits,
-    handler: fn(S, take h2.conn.Stream) waits) -> Result[(), h2.conn.Error] waits
+    handler: h2.conn.Handler[S]) -> Result[(), h2.conn.Error] waits
 ```
 
-Give `serve` one seed per unit. The plain function `make` receives the seed and its
-zero-based index and returns the connection options and state for that unit. Handlers
-within the unit view the same state. Each listener has one acceptor. Each socket stays
-whole until the unit starts the socket driver. For custom ingress use `h2.conn.serve_socket` with a
-local TLS server or `h2.conn.serve_connection` on an established transport.
+Give `serve` one seed per unit. The plain function `make` receives the seed and its zero-based index
+and returns the connection options and state for that unit. Handlers within the unit view the same
+state. `h2.conn.raw` and `h2.conn.direct` make a handler. Each listener has one acceptor. Each
+socket stays whole until the unit starts the socket driver. For custom ingress use
+`h2.conn.serve_socket` with a local TLS server or `h2.conn.serve_connection` on an established
+transport.
 
 `serve` writes failed handlers to `err`, at most one line per failure kind per second across
 the group. Each line names the failure status, trap kind and site. A byte-budget failure
@@ -51,7 +52,7 @@ The options, budgets, deadlines and handler failures are those of
 ## Capability row
 
 ```
-("h2_server", Published(package: "hirsel.ai/h2_server", major: 1, root: "sha256:…", locator: …,
+("h2_server", Published(package: "hirsel.ai/h2_server", major: 2, root: "sha256:…", locator: …,
     authority: [Net, Clock, Tasks, Secret, Cores, Stderr])),
 ```
 

@@ -130,15 +130,64 @@ pub opaque type Stream: send {
     handled: bool
 }
 
-/// What a server runs for each request: the caller's state, shared by every handler
-/// task, and the entry point. The stream's first piece is the request head.
+/// A whole response from a handler that cannot wait: the head, then body, whose last frame ends
+/// the stream. An empty body ends it with the head.
+pub type Reply: send {
+    head: hpack.Fields,
+    body: Bytes
+}
+
+/// How a server answers its requests, made by raw or direct.
+pub opaque type Handler[S: shareable + send]: shareable + send {
+    run: fn(S, take Stream) waits,
+    answer: Option[(fn(S, hpack.Fields) -> Option[Reply], u64)]
+}
+
+/// Runs every request in its own task, with state and the request's stream, whose first piece
+/// is the request head. run may wait, stream both ways and send trailers.
+pub fn raw[S: shareable + send](run: fn(S, take Stream) waits) -> Handler[S] noalloc {
+    Handler(run, answer: None)
+}
+
+/// Offers each request that ended with its head to answer, which cannot wait and makes the whole
+/// reply within steps steps. It costs less than raw, because the request needs no task. answer
+/// borrows the decoded request head and returns None, before it has any effect, for a request
+/// it leaves to run. run also gets every request with a body, and works as with raw. A request
+/// that fails in answer never goes on to run.
+///
+/// The limits are those of a raw handler: Options.handler_bytes, handler_timeout_ns and the
+/// stream's flow control. A reply that has to wait for a window keeps its rest in the
+/// connection, and other streams go on. Replies to requests that arrived together leave in
+/// one write, in RFC 9218 order.
+///
+/// steps limits the work, not the time. Nothing interrupts answer, so it runs on past its
+/// deadline and past the deadline of a stop. The connection's other streams wait meanwhile, and
+/// other connections make progress. When it returns after its own deadline, its reply is
+/// dropped and the client gets Options.handler_timeout_expiry. After the deadline of a stop the
+/// client gets no reply, and the server does not end before answer returns. Choose steps so that
+/// answer ends well within both. An answer that fails, runs out of steps or bytes, or makes a
+/// reply that HTTP/2 does not allow ends its stream with Options.on_handler_failure.
+///
+/// This is std.http's router.direct with three differences. A connection has no routes, so
+/// answer picks its requests with None. A passed deadline and a failure send what Options says,
+/// a reset unless set, and not 503 and 500. A request with a body always goes to run.
+pub fn direct[S: shareable + send](
+    answer: fn(S, hpack.Fields) -> Option[Reply],
+    steps: u64,
+    run: fn(S, take Stream) waits,
+) -> Handler[S] noalloc {
+    Handler(run, answer: Some((answer, steps)))
+}
+
+/// What a server runs for each request: the caller's state, which every request shares, and
+/// its handler.
 type Serving[S: shareable + send]: send {
     state: Arc[S],
-    run: fn(S, take Stream) waits
+    handler: Handler[S]
 }
 
 fn share_serving[S: shareable + send](s: Serving[S]) -> Serving[S] {
-    Serving(state: arc.share(s.state), run: s.run)
+    Serving(state: arc.share(s.state), handler: s.handler)
 }
 
 /// Hurry: others wait for the room this handler was lent, that many bytes of it. Probe asks
@@ -154,13 +203,13 @@ const KEPT_BYTES: u64 = 8192
 const PART_MIN: u64 = 1024
 
 /// A queued write's HEADERS or the way its DATA ends.
-/// SendRest writes its head before the DATA and its trailers after it.
+/// SendRest writes its head before the DATA and its trailers, if any, after it.
 type Ending: send =
     Open
     | EndData
     | SendHead(hpack.Fields, bool)
     | SendTrailers(hpack.Fields)
-    | SendRest(hpack.Fields, hpack.Fields)
+    | SendRest(hpack.Fields, Option[hpack.Fields])
 
 type Inbox: send =
 /// The socket has something to read, or has ended.
@@ -282,9 +331,9 @@ pub fn finish(s: Stream, trailers: hpack.Fields) -> Result[(), Error] waits {
 }
 
 /// Writes everything left of a message: head when it has not gone out, body as DATA as
-/// flow control allows, then trailers, which end the stream. What fits leaves in one write
-/// to the transport, where respond, write and finish can take one each. Returns once the
-/// trailers are in the connection's output.
+/// flow control allows, then trailers, which end the stream. With empty trailers the last
+/// frame before them ends it. What fits leaves in one write to the transport, where respond,
+/// write and finish can take one each. Returns once all of it is in the connection's output.
 pub fn finish_with(
     s: Stream,
     take head: Option[hpack.Fields],
@@ -292,9 +341,15 @@ pub fn finish_with(
     take trailers: hpack.Fields,
 ) -> Result[(), Error] waits {
     let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
-    let ending: Ending = match take head {
-        Some(take fields) => SendRest(take fields, take trailers),
-        None => SendTrailers(take trailers),
+    let tail = if hpack.count(trailers) == 0 {
+        None
+    } else {
+        Some(take trailers)
+    }
+    let ending: Ending = match (take head, take tail) {
+        (Some(take fields), take rest) => SendRest(take fields, take rest),
+        (None, Some(take rest)) => SendTrailers(take rest),
+        (None, None) => EndData,
     }
     submit(s.tx, Writing(s.id, take body, take ending, take tx))?
     await_reply(rx, s.until)
@@ -522,7 +577,7 @@ fn write_all(mut w: WriteHalf, b: Bytes, until: Until) -> Result[(), NetError] w
     let end = list.len(b)
     let mut at: u64 = 0
     while at < end {
-        match host.send_pair(mut w, list.slice(b, at, end), b"", until) {
+        match host.send_pair(mut w, list.slice(b, at, end), list.slice(b, end, end), until) {
             Ok(n) if n > 0 => {
                 at += n
             },
@@ -635,7 +690,8 @@ type Sending {
     body: Bytes,
     at: u64,
     ending: Ending,
-    done: Done
+    /// None for a reply made without a task.
+    done: Option[Done]
 }
 
 type Live {
@@ -644,7 +700,8 @@ type Live {
     /// each frame, those still to answer. A full frame does not count, as the rest of its
     /// message follows.
     owed: u32,
-    tx: Sender[Item],
+    /// None, like alive, for a reply made without a task.
+    tx: Option[Sender[Item]],
     held: Deque[Item],
     held_bytes: u64,
     /// Body bytes on the channel not yet read.
@@ -652,7 +709,7 @@ type Live {
     sending: Option[Sending],
     expiry: Option[Expiry],
     until: u64,
-    alive: Receiver[()],
+    alive: Option[Receiver[()]],
     /// Body bytes either way since the last tick, those that count for the peer since it was
     /// last charged, how many of other streams still may, and how many ms it is behind.
     moved: u64,
@@ -764,7 +821,7 @@ type Lender: send {
 }
 
 /// A running handler and the room it was lent.
-type Handler {
+type Worker {
     id: u32,
     work: Task[()],
     lent: u64,
@@ -803,7 +860,11 @@ type Machine {
     write: Option[WriteHalf],
     secured: bool,
     streams: List[Live],
-    handlers: List[Handler],
+    handlers: List[Worker],
+    /// Streams whose reply was made without a task and is not all written.
+    direct: u64,
+    /// A handler that cannot wait ran since the clock was read.
+    answered: bool,
     handler_slots: u64,
     lender: Option[Lender],
     /// Room lent to handlers and not yet given back; idle is the part no handler holds.
@@ -879,7 +940,27 @@ fn make_live(
 ) -> (Live, Stream) {
     let (take tx, take rx): (Sender[Item], Receiver[Item]) = channel.new(m.o.stream_cap)
     let (take alive_tx, take alive_rx): (Sender[()], Receiver[()]) = channel.new(1)
-    let live = Live(
+    let live = blank_live(id, Some(take tx), Some(take alive_rx), until)
+    let s = Stream(
+        tx: channel.sender(m.tx),
+        rx: take rx,
+        id,
+        priority,
+        until,
+        clock: m.clock,
+        alive: take alive_tx,
+        handled: m.role == Server,
+    )
+    (take live, take s)
+}
+
+fn blank_live(
+    id: u32,
+    take tx: Option[Sender[Item]],
+    take alive: Option[Receiver[()]],
+    until: Until,
+) -> Live {
+    Live(
         id,
         tx: take tx,
         held: deque.new(),
@@ -888,7 +969,7 @@ fn make_live(
         sending: None,
         expiry: None,
         until: deadline_of(until),
-        alive: take alive_rx,
+        alive: take alive,
         moved: 0,
         paid: 0,
         beside: BESIDE_MAX,
@@ -904,17 +985,29 @@ fn make_live(
         lull: 1,
         steady: false,
     )
-    let s = Stream(
-        tx: channel.sender(m.tx),
-        rx: take rx,
-        id,
-        priority,
-        until,
-        clock: m.clock,
-        alive: take alive_tx,
-        handled: m.role == Server,
-    )
-    (take live, take s)
+}
+
+fn offer(s: Live, take item: Item) -> Result[(), SendError[Item]] {
+    match s.tx {
+        Some(tx) => channel.try_send(tx, take item),
+        None => Error(Closed(take item)),
+    }
+}
+
+/// Answers a queued write. Nobody waits for a reply made without a task, so one that the engine
+/// refused ends its stream as a failed handler does.
+fn tell(mut m: Machine, id: u32, done: Option[Done], take sent: Result[(), engine.SendRefusal]) {
+    if let Some(tx) = done {
+        reply(
+            tx,
+            match take sent {
+                Ok(()) => Ok(()),
+                Error(e) => Error(Refused(e)),
+            },
+        )
+    } else if result.is_err(sent) {
+        send_expiry(mut m.c, mut m.pool, mut m.scratch, id, m.o.on_handler_failure, mut m.out)
+    }
 }
 
 fn body_size(item: Item) -> u64 {
@@ -937,7 +1030,7 @@ fn deliver(mut m: Machine, i: u64, take item: Item) -> bool {
         m.streams[i].owed += 1
     }
     if deque.len(m.streams[i].held) == 0 {
-        match channel.try_send(m.streams[i].tx, take item) {
+        match offer(m.streams[i], take item) {
             Ok(()) => {
                 m.streams[i].unread += size
                 return true
@@ -1013,7 +1106,7 @@ fn trimmed(take item: Item) -> Item {
 fn flush_held(mut m: Machine, i: u64) {
     while let Some(take item) = deque.pop_front(mut m.streams[i].held) {
         let size = body_size(item)
-        match channel.try_send(m.streams[i].tx, trimmed(take item)) {
+        match offer(m.streams[i], trimmed(take item)) {
             Ok(()) => {
                 m.streams[i].held_bytes -= size
                 m.streams[i].unread += size
@@ -1114,10 +1207,21 @@ fn consumed(mut m: Machine, id: u32, n: u64) {
 /// application will not read returns to the connection window.
 fn drop_live(mut m: Machine, i: u64, error: Error) {
     let live = list.swap_remove(mut m.streams, i)
-    let Live(id, held_bytes, unread, sending: take sending, share, ..) = take live
+    let Live(
+        id,
+        held_bytes,
+        unread,
+        sending: take sending,
+        share,
+        alive: take alive,
+        ..,
+    ) = take live
     m.used -= share
-    if let Some(Sending(done: take done, ..)) = take sending {
-        reply(done, Error(error))
+    if option.is_none(alive) {
+        m.direct -= 1
+    }
+    if let Some(Sending(done: Some(take tx), ..)) = take sending {
+        reply(tx, Error(error))
     }
     let n = held_bytes + unread
     if n > 0 {
@@ -1128,7 +1232,7 @@ fn drop_live(mut m: Machine, i: u64, error: Error) {
 fn take_handler(mut m: Machine, id: u32) -> Option[Task[()]] {
     for j in 0u64 .. list.len(m.handlers) {
         if m.handlers[j].id == id {
-            let Handler(work: take work, lent, share, ..) = list.swap_remove(mut m.handlers, j)
+            let Worker(work: take work, lent, share, ..) = list.swap_remove(mut m.handlers, j)
             m.idle += lent
             m.used -= share
             return Some(take work)
@@ -1349,7 +1453,7 @@ fn hurry(mut m: Machine, t: u64) waits {
         }
         let room = keeps(m, i, t)
         if wants_data(m.streams[i]) && room > 0 {
-            if let Ok(()) = channel.try_send(m.streams[i].tx, Probe) {
+            if let Ok(()) = offer(m.streams[i], Probe) {
                 m.streams[i].probed = true
             }
             i += 1
@@ -1387,7 +1491,7 @@ fn waiting(mut m: Machine, id: u32) waits {
     if lent > 0 && !m.streams[i].hurried {
         m.streams[i].hurried = true
         m.streams[i].behind = 0
-        let _ = channel.try_send(m.streams[i].tx, Hurry(lent))
+        let _ = offer(m.streams[i], Hurry(lent))
         return
     }
     calm(mut m, i)
@@ -1441,9 +1545,11 @@ fn failed(mut m: Machine, joined: Result[(), JoinError]) -> bool {
     let Error(Failed(causes)) = joined else {
         return false
     }
-    let Some(to) = m.failures else {
-        return true
-    }
+    report_causes(mut m, causes)
+    true
+}
+
+fn report_causes(mut m: Machine, causes: Causes) {
     for cause in causes {
         let mut requested = 0u64
         let mut available = 0u64
@@ -1462,23 +1568,29 @@ fn failed(mut m: Machine, joined: Result[(), JoinError]) -> bool {
             OutOfTime(_) => Steps,
             Stack => Depth,
         }
-        let report = HandlerFailure(
-            reason,
-            site: site_word(cause.site),
-            status: failure_status(m.o.on_handler_failure),
-            limit: m.o.handler_bytes,
-            requested,
-            available,
-            dropped: m.dropped,
-        )
-        // A blocked diagnostic sink must not block connection progress or drain.
-        m.dropped = match conn.try_send(to, report) {
-            Ok(()) => 0,
-            Error(_) => m.dropped + 1,
-        }
+        report(mut m, reason, site_word(cause.site), requested, available)
         break
     }
-    true
+}
+
+fn report(mut m: Machine, reason: FailureReason, site: u64, requested: u64, available: u64) {
+    let Some(to) = m.failures else {
+        return
+    }
+    let failure = HandlerFailure(
+        reason,
+        site,
+        status: failure_status(m.o.on_handler_failure),
+        limit: m.o.handler_bytes,
+        requested,
+        available,
+        dropped: m.dropped,
+    )
+    // A blocked diagnostic sink must not block connection progress or drain.
+    m.dropped = match conn.try_send(to, failure) {
+        Ok(()) => 0,
+        Error(_) => m.dropped + 1,
+    }
 }
 
 /// Cancels and joins a handler, which returns its allowance; true when it had failed.
@@ -1508,8 +1620,8 @@ fn end_live(mut m: Machine, i: u64, error: Error) waits {
     }
     let _ = deliver(mut m, i, Gone(error))
     m.streams[i].ended = true
-    if let Some(Sending(done: take done, ..)) = replace(mut m.streams[i].sending, None) {
-        reply(done, Error(error))
+    if let Some(Sending(done: Some(take tx), ..)) = replace(mut m.streams[i].sending, None) {
+        reply(tx, Error(error))
     }
 }
 
@@ -1547,32 +1659,43 @@ fn retired(m: Machine, i: u64) -> bool {
         && engine.state(m.c, m.pool, s.id) == Closed
 }
 
-/// The handlers an idle connection keeps room for, so that calls one at a time do not allocate it
-/// again each time.
-const KEPT_HANDLERS: u64 = 8
-
 fn sweep(mut m: Machine) {
     let mut i: u64 = 0
     while i < list.len(m.streams) {
         if retired(m, i) {
-            let Live(share, ..) = list.swap_remove(mut m.streams, i)
+            let Live(id, share, alive: take alive, ..) = list.swap_remove(mut m.streams, i)
             m.used -= share
+            if option.is_none(alive) {
+                m.direct -= 1
+                let _ = engine.release_stream(mut m.c, mut m.pool, id)
+            }
             continue
         }
         i += 1
     }
-    if list.len(m.streams) == 0 {
+}
+
+fn idle(m: Machine) -> bool {
+    list.len(m.streams) == 0 && list.len(m.handlers) == 0 && list.len(m.out) == 0
+}
+
+/// True when m keeps buffers that only a busy connection needs.
+fn padded(m: Machine) -> bool {
+    m.read_cap > 0
+        || list.capacity(m.streams) > 0
+        || list.capacity(m.handlers) > 0
+        || list.capacity(m.out) > 0
+}
+
+/// Frees those buffers once a tick finds the connection idle, so that calls one after another
+/// reuse them.
+fn slim(mut m: Machine) {
+    if idle(m) && padded(m) {
         m.streams = list.new()
-    }
-    if list.len(m.handlers) == 0 && list.capacity(m.handlers) > KEPT_HANDLERS {
         m.handlers = list.new()
-    }
-    if list.len(m.streams) == 0 && list.len(m.handlers) == 0 {
+        m.out = list.new()
         m.read_buf = None
         m.read_cap = 0
-        if list.len(m.out) == 0 {
-            m.out = list.new()
-        }
     }
 }
 
@@ -1724,8 +1847,8 @@ fn run_handler[S: shareable + send](take job: HandlerJob[S]) waits {
     let Ok(take running) = Running(tx: take tx, id) else {
         return
     }
-    let Serving(state: take state, run) = take serving
-    run(state, take s)
+    let Serving(state: take state, handler) = take serving
+    (handler.run)(state, take s)
     let Running(tx: take done, id: _) = take running
     let _ = channel.send(done, HandlerDone(id))
 }
@@ -1745,22 +1868,25 @@ fn accept_stream[S: shareable + send](
     id: u32,
     end_stream: bool,
 ) waits {
+    if end_stream {
+        if let Some((answer, steps)) = serving.handler.answer {
+            if answer_direct(mut m, serving.state, answer, steps, id) {
+                return
+            }
+        }
+    }
     let share = m.handler_share + held_fields(engine.scratch_fields(m.scratch))
     let body = if end_stream {
         0
     } else {
         m.body_share
     }
-    if list.len(m.handlers) >= m.handler_slots || !fund(mut m, share + body) {
+    if list.len(m.handlers) + m.direct >= m.handler_slots || !fund(mut m, share + body) {
         let _ = engine.reset(mut m.c, mut m.pool, id, RefusedStream, mut m.out)
         let _ = engine.release_stream(mut m.c, mut m.pool, id)
         return
     }
-    let until = if m.o.handler_timeout_ns == 0 {
-        Never
-    } else {
-        At(m.clock, int.saturating_add(now(m), m.o.handler_timeout_ns))
-    }
+    let until = handler_until(m)
     let prio = engine.stream_priority(m.c, m.pool, id)
     let (take live, take s) = make_live(m, id, prio, until)
     list.push(mut m.streams, take live)
@@ -1778,7 +1904,7 @@ fn accept_stream[S: shareable + send](
     match task.try_spawn(m.tasks, bytes m.o.handler_bytes, take job, run_handler) {
         Ok(take t) => {
             m.used += share
-            list.push(mut m.handlers, Handler(id, work: take t, lent: 0, share))
+            list.push(mut m.handlers, Worker(id, work: take t, lent: 0, share))
         },
         Error(_) => {
             let _ = engine.reset(mut m.c, mut m.pool, id, RefusedStream, mut m.out)
@@ -1787,6 +1913,78 @@ fn accept_stream[S: shareable + send](
                 drop_live(mut m, j, Closed)
             }
         },
+    }
+}
+
+/// The most steps a turn's finished replies wait for the next handler (MEM-30's turn).
+const TURN_STEPS: u64 = 65536
+
+/// Runs a handler that cannot wait on the decoded fields and queues its reply. False when it
+/// left the request to a task, or there is no room for it.
+fn answer_direct[S: shareable + send](
+    mut m: Machine,
+    state: Arc[S],
+    answer: fn(S, hpack.Fields) -> Option[Reply],
+    steps: u64,
+    id: u32,
+) -> bool waits {
+    let share = m.handler_share
+    if list.len(m.handlers) + m.direct >= m.handler_slots || !fund(mut m, share) {
+        return false
+    }
+    let until = handler_until(m)
+    let made = isolate(
+        fn() -> Result[Result[Option[Reply], OutOfTime], Capacity] {
+            bound bytes m.o.handler_bytes {
+                bound steps steps {
+                    answer(state, engine.scratch_fields(m.scratch))
+                }
+            }
+        },
+    )
+    m.answered = true
+    if steps > TURN_STEPS {
+        m.fed = PART_STREAMS
+    }
+    let mut sending: Option[Sending] = None
+    match take made {
+        Ok(Ok(Ok(Ok(None)))) => return false,
+        Ok(Ok(Ok(Ok(Some(take whole))))) => {
+            let Reply(head: take head, body: take body) = take whole
+            sending = Some(Sending(
+                body: take body,
+                at: 0,
+                ending: SendRest(take head, None),
+                done: None,
+            ))
+        },
+        Ok(Ok(Ok(Error(spent)))) => report(mut m, Steps, site_word(spent.site), 0, 0),
+        Ok(Ok(Error(cap))) => report(mut m, Budget, 0, cap.requested, cap.available),
+        Ok(Error(take causes)) => report_causes(mut m, causes),
+        Error(cap) => report(mut m, Budget, 0, cap.requested, cap.available),
+    }
+    let broken = option.is_none(sending)
+    let mut live = blank_live(id, None, None, until)
+    live.ended = true
+    live.share = share
+    live.sending = take sending
+    m.used += share
+    m.direct += 1
+    list.push(mut m.streams, take live)
+    if broken {
+        terminate(mut m, list.len(m.streams) - 1, true)
+    } else {
+        engine.schedule_stream(mut m.c, mut m.pool, id)
+    }
+    true
+}
+
+/// When a request that starts now runs out of time.
+fn handler_until(m: Machine) -> Until {
+    if m.o.handler_timeout_ns == 0 {
+        Never
+    } else {
+        At(m.clock, int.saturating_add(now(m), m.o.handler_timeout_ns))
     }
 }
 
@@ -1828,22 +2026,14 @@ fn take_chunk[S: shareable + send](
             return Ok(())
         }
     }
-    if list.len(m.streams) == 0 && list.len(m.handlers) == 0 {
+    let mut buffer = take data
+    list.clear(mut buffer)
+    if got >= m.read_cap && m.read_cap < m.o.read_chunk {
+        let next_cap = std.order.min(m.o.read_chunk, std.order.max(INIT_READ_BUF, m.read_cap * 2))
+        m.read_cap = next_cap
         m.read_buf = None
-        m.read_cap = 0
     } else {
-        let mut buffer = take data
-        list.clear(mut buffer)
-        if got >= m.read_cap && m.read_cap < m.o.read_chunk {
-            let next_cap = std.order.min(
-                m.o.read_chunk,
-                std.order.max(INIT_READ_BUF, m.read_cap * 2),
-            )
-            m.read_cap = next_cap
-            m.read_buf = None
-        } else {
-            m.read_buf = Some(take buffer)
-        }
+        m.read_buf = Some(take buffer)
     }
     fed
 }
@@ -1888,12 +2078,17 @@ fn pump(mut m: Machine) -> bool {
         }
         let ending: Ending = match take queued {
             SendRest(take head, take trailers) => {
-                if let Error(e) = put_head(mut m, id, head, false) {
+                let whole = list.len(body) == 0 && option.is_none(trailers)
+                let sent = put_head(mut m, id, head, whole)
+                if whole || result.is_err(sent) {
                     engine.unschedule_stream(mut m.c, mut m.pool, id)
-                    reply(done, Error(Refused(e)))
+                    tell(mut m, id, done, take sent)
                     continue
                 }
-                SendTrailers(take trailers)
+                match take trailers {
+                    Some(take fields) => SendTrailers(take fields),
+                    None => EndData,
+                }
             },
             take other => take other,
         }
@@ -1970,7 +2165,7 @@ fn pump(mut m: Machine) -> bool {
                 },
                 Error(e) => {
                     engine.unschedule_stream(mut m.c, mut m.pool, id)
-                    reply(done, Error(Refused(e)))
+                    tell(mut m, id, done, Error(e))
                     continue
                 },
             }
@@ -1982,9 +2177,9 @@ fn pump(mut m: Machine) -> bool {
                 if holds_reply(mut m, i) {
                     others -= 1
                 }
-                reply(done, Ok(()))
+                tell(mut m, id, done, Ok(()))
             },
-            _ => reply(done, Ok(())),
+            _ => tell(mut m, id, done, Ok(())),
         }
     }
     if m.held.streams > 0 && (stale || others > 0) {
@@ -2139,11 +2334,9 @@ fn put_head(
     Ok(())
 }
 
-fn send_head(mut m: Machine, id: u32, fields: hpack.Fields, ends: bool, done: Done) {
-    match put_head(mut m, id, fields, ends) {
-        Ok(()) => reply(done, Ok(())),
-        Error(e) => reply(done, Error(Refused(e))),
-    }
+fn send_head(mut m: Machine, id: u32, fields: hpack.Fields, ends: bool, done: Option[Done]) {
+    let sent = put_head(mut m, id, fields, ends)
+    tell(mut m, id, done, take sent)
 }
 
 /// Our side of id is over.
@@ -2272,7 +2465,7 @@ fn on_command[S: shareable + send](
                 body: take body,
                 at: 0,
                 ending: take ending,
-                done: take ack,
+                done: Some(take ack),
             ))
             engine.schedule_stream(mut m.c, mut m.pool, id)
         },
@@ -2397,6 +2590,7 @@ fn on_time(mut m: Machine, t: u64) -> Result[(), Error] waits {
         engine.tick(mut m.c)
         m.tick_at = int.saturating_add(t, TICK_NS)
         engine.rest(mut m.scratch)
+        slim(mut m)
         reap(mut m)
         hurry(mut m, t)
         unfund(mut m)
@@ -2507,9 +2701,12 @@ fn send_expiry(
 fn reap(mut m: Machine) waits {
     let mut i: u64 = 0
     while i < list.len(m.streams) {
-        let gone = match channel.try_receive(m.streams[i].alive) {
-            Error(Closed) => true,
-            _ => false,
+        let gone = match m.streams[i].alive {
+            Some(alive) => match channel.try_receive(alive) {
+                Error(Closed) => true,
+                _ => false,
+            },
+            None => false,
         }
         if gone {
             let handler_failed = match take_handler(mut m, m.streams[i].id) {
@@ -2533,6 +2730,7 @@ fn quiet(m: Machine) -> bool {
     list.len(m.streams) == 0
         && list.len(m.asks) == 0
         && m.borrowed == 0
+        && !padded(m)
         && engine.at_rest(m.c, m.scratch)
 }
 
@@ -2666,6 +2864,11 @@ fn run_machine[S: shareable + send](
 ) -> Result[(), Error] waits {
     let mut t = now(m)
     loop {
+        if m.answered {
+            m.answered = false
+            t = now(m)
+            expire_streams(mut m, t)
+        }
         on_time(mut m, t)?
         // Encode application output only when this turn can hand it to the writer.
         // The deadline can discard anything still queued without rolling back HPACK.
@@ -2850,7 +3053,7 @@ fn wind_down(mut m: Machine, take link: Link, inbox: Receiver[Inbox], error: Err
     let read = replace(mut m.read, None)
     let write = replace(mut m.write, None)
     finish_link(take link, take read, take write, inbox, m.secured, m.clock, finish_deadline)
-    while let Some(Handler(work: take work, ..)) = list.pop(mut m.handlers) {
+    while let Some(Worker(work: take work, ..)) = list.pop(mut m.handlers) {
         let _ = cancel_handler(mut m, take work)
     }
     while let Ok(take other) = channel.try_receive(inbox) {
@@ -3005,6 +3208,8 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
         secured,
         streams: list.new(),
         handlers: list.new(),
+        direct: 0,
+        answered: false,
         handler_slots,
         lender: take lender,
         lent: 0,
@@ -3084,7 +3289,7 @@ fn engine_charge(limits: h2.Limits) -> u64 {
             limits.max_concurrent_streams,
         ))
     let streams = option.unwrap(charge.seq(bytes[Live], count))
-    let handlers = option.unwrap(charge.seq(bytes[Handler], count))
+    let handlers = option.unwrap(charge.seq(bytes[Worker], count))
     engine_bytes + streams + handlers
 }
 
@@ -3308,8 +3513,7 @@ pub fn connect_cleartext(
 }
 
 /// Serves one HTTP/2 connection on an established transport (prior-knowledge cleartext,
-/// or TLS that selected h2): each request runs handler in its own task with state, which
-/// every handler shares, and the request's stream, whose first piece is the request head.
+/// or TLS that selected h2): handler answers each request with state, which all of them share.
 /// A handler that fails ends its stream with Options.on_handler_failure. Returns Ok when
 /// the peer closes or a GOAWAY exchange settles, else the connection's error; live
 /// handlers are then cancelled.
@@ -3325,11 +3529,11 @@ pub fn serve_connection[S: shareable + send](
     take w: WriteHalf,
     take o: Options,
     take state: S,
-    handler: fn(S, take Stream) waits,
+    handler: Handler[S],
 ) -> Result[(), Error] waits {
     let limits = funded_limits(o, Server, true)
     let lend_max = beyond(o)
-    let serving = Serving(state: arc.new(take state), run: handler)
+    let serving = Serving(state: arc.new(take state), handler)
     serve_transport(
         tasks,
         clock,
@@ -3357,12 +3561,12 @@ pub fn serve_connection_with_stop[S: shareable + send](
     take w: WriteHalf,
     take o: Options,
     take state: S,
-    handler: fn(S, take Stream) waits,
+    handler: Handler[S],
     take stop: Receiver[Until],
 ) -> Result[(), Error] waits {
     let limits = funded_limits(o, Server, true)
     let lend_max = beyond(o)
-    let serving = Serving(state: arc.new(take state), run: handler)
+    let serving = Serving(state: arc.new(take state), handler)
     serve_transport(
         tasks,
         clock,

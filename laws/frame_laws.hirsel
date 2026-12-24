@@ -32,11 +32,35 @@ fn expect(label: String, out: Bytes, frames: u64, want: Bytes) -> Result[(), Str
     Ok(())
 }
 
+/// The writers that may not grow out write all their frames into exactly enough room, and
+/// nothing into less.
+fn fits_or_leaves(block: bool, want: Bytes) -> Result[(), String] {
+    let need = list.len(want)
+    for room in [need, need - 1, frame.HEADER_LEN, 0u64] {
+        let mut out: Bytes = list.with_capacity(64)
+        while list.capacity(out) - list.len(out) > room {
+            list.push(mut out, b'.')
+        }
+        let before = list.len(out)
+        let wrote = if block {
+            frame.write_block_within(3, b"abcde", 2, true, mut out)
+        } else {
+            frame.write_data_within(1, b"xhelloy", 1, 6, true, mut out)
+        }
+        let tail = list.slice(out, before, list.len(out))
+        if wrote != (room == need) || (wrote && tail != want) || (!wrote && list.len(tail) > 0) {
+            return fail("room \(room) of \(need)", "not all or nothing")
+        }
+    }
+    Ok(())
+}
+
 @test
 pub fn frame_encoders_match_rfc9113_layouts() -> Result[(), String] {
     let mut out: Bytes = list.new()
     frame.write_data(1, b"xhelloy", 1, 6, true, mut out)
     expect("DATA", out, 1, b"\x00\x00\x05\x00\x01\x00\x00\x00\x01hello")?
+    fits_or_leaves(false, out)?
     out = list.new()
     frame.write_block(3, b"abcde", 2, true, mut out)
     expect(
@@ -45,6 +69,7 @@ pub fn frame_encoders_match_rfc9113_layouts() -> Result[(), String] {
         3,
         b"\x00\x00\x02\x01\x01\x00\x00\x00\x03ab\x00\x00\x02\x09\x00\x00\x00\x00\x03cd\x00\x00\x01\x09\x04\x00\x00\x00\x03e",
     )?
+    fits_or_leaves(true, out)?
     out = list.new()
     frame.write_block(5, b"", 16384, false, mut out)
     expect("empty HEADERS", out, 1, b"\x00\x00\x00\x01\x04\x00\x00\x00\x05")?

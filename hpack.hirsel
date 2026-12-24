@@ -47,7 +47,7 @@ pub fn fields_fit(f: Fields, byte_room: u64, n_fields: u64) -> bool {
     list.capacity(f.buf) >= byte_room && list.capacity(f.spans) >= n_fields
 }
 
-pub fn clear(mut f: Fields) {
+pub fn clear(mut f: Fields) noalloc {
     list.clear(mut f.buf)
     list.clear(mut f.spans)
 }
@@ -60,11 +60,11 @@ pub fn push(mut f: Fields, nm: Bytes, val: Bytes, secret: bool) {
     list.push(mut f.spans, Span(name_end, value_end: list.len(f.buf), sensitive: secret))
 }
 
-pub fn count(f: Fields) -> u64 {
+pub fn count(f: Fields) -> u64 noalloc {
     list.len(f.spans)
 }
 
-fn start(f: Fields, i: u64) -> u64 {
+fn start(f: Fields, i: u64) -> u64 noalloc {
     if i == 0 {
         0
     } else {
@@ -72,15 +72,15 @@ fn start(f: Fields, i: u64) -> u64 {
     }
 }
 
-pub fn name(f: Fields, i: u64) -> View[Bytes] in f {
+pub fn name(f: Fields, i: u64) -> View[Bytes] in f noalloc {
     list.slice(f.buf, start(f, i), f.spans[i].name_end)
 }
 
-pub fn value(f: Fields, i: u64) -> View[Bytes] in f {
+pub fn value(f: Fields, i: u64) -> View[Bytes] in f noalloc {
     list.slice(f.buf, f.spans[i].name_end, f.spans[i].value_end)
 }
 
-pub fn sensitive(f: Fields, i: u64) -> bool {
+pub fn sensitive(f: Fields, i: u64) -> bool noalloc {
     f.spans[i].sensitive
 }
 
@@ -148,12 +148,12 @@ pkg fn plain(f: Fields) -> bool noalloc {
 }
 
 /// RFC 7541 §4.1 / RFC 9113 §10.5.1: the sum over fields of name + value + 32.
-pub fn size(f: Fields) -> u64 {
+pub fn size(f: Fields) -> u64 noalloc {
     list.len(f.buf) + FIELD_OVERHEAD * list.len(f.spans)
 }
 
 /// The index of the first field named name.
-pub fn find(f: Fields, nm: Bytes) -> Option[u64] {
+pub fn find(f: Fields, nm: Bytes) -> Option[u64] noalloc {
     for i in 0u64 .. list.len(f.spans) {
         if list.slice(f.buf, start(f, i), f.spans[i].name_end) == nm {
             return Some(i)

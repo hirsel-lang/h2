@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/h2_server",
-    version: "1.0.2",
+    version: "2.0.0",
     min_hirsel: "0.6.0",
     description: Some("HTTP/2 server groups with bounded units on several cores."),
     topics: Some(["http2", "server", "networking"]),
@@ -12,7 +12,7 @@ pkg_v1.Package(
             "h2",
             Path(
                 package: "hirsel.ai/h2",
-                major: 5,
+                major: 6,
                 path: "..",
                 authority: [Net, Clock, Tasks, Secret],
             ),

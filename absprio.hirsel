@@ -39,12 +39,12 @@ pub opaque type Scheduler: send {
     smallest_urgency: u8
 }
 
-fn empty_buckets() -> Inline[Bucket, 16] {
+fn empty_buckets() -> Inline[Bucket, 16] noalloc {
     let e = Bucket(head: NONE, tail: NONE)
     [e, e, e, e, e, e, e, e, e, e, e, e, e, e, e, e]
 }
 
-fn bucket_index(urgency: u8, incremental: bool) -> u64 {
+fn bucket_index(urgency: u8, incremental: bool) -> u64 noalloc {
     let u: u64 = int.widen(urgency)
     let base = u * 2
     if incremental {
@@ -55,16 +55,16 @@ fn bucket_index(urgency: u8, incremental: bool) -> u64 {
 }
 
 /// An empty scheduler.
-pub fn scheduler() -> Scheduler {
+pub fn scheduler() -> Scheduler noalloc {
     Scheduler(buckets: empty_buckets(), smallest_urgency: 8)
 }
 
 /// The logical heap charge of holding capacity active streams simultaneously.
-pub fn scheduler_charge(capacity: u64) -> u64 {
+pub fn scheduler_charge(capacity: u64) -> u64 noalloc {
     option.unwrap(charge.seq(bytes[Node], capacity))
 }
 
-fn link_node(mut s: Scheduler, mut n: Nodes, idx: u64) {
+fn link_node(mut s: Scheduler, mut n: Nodes, idx: u64) noalloc {
     let node = n.rows[idx]
     let bi = bucket_index(node.urgency, node.incremental)
     let id32: u32 = int.narrow(idx)
@@ -110,7 +110,7 @@ fn link_node(mut s: Scheduler, mut n: Nodes, idx: u64) {
     }
 }
 
-fn update_smallest(mut s: Scheduler, changed: u8) {
+fn update_smallest(mut s: Scheduler, changed: u8) noalloc {
     if s.smallest_urgency < changed {
         return
     }
@@ -125,7 +125,7 @@ fn update_smallest(mut s: Scheduler, changed: u8) {
     s.smallest_urgency = 8
 }
 
-fn unlink_node(mut s: Scheduler, mut n: Nodes, idx: u64) {
+fn unlink_node(mut s: Scheduler, mut n: Nodes, idx: u64) noalloc {
     let node = n.rows[idx]
     let bi = bucket_index(node.urgency, node.incremental)
     if node.prev != NONE {
@@ -144,7 +144,13 @@ fn unlink_node(mut s: Scheduler, mut n: Nodes, idx: u64) {
 }
 
 /// Links an idle slot with its stream ID and priority.
-pub fn activate(mut s: Scheduler, mut n: Nodes, idx: u64, id: u32, p: http_wire.priority.Priority) {
+pub fn activate(
+    mut s: Scheduler,
+    mut n: Nodes,
+    idx: u64,
+    id: u32,
+    p: http_wire.priority.Priority,
+) noalloc {
     n.rows[
         idx
     ] = Node(
@@ -158,7 +164,12 @@ pub fn activate(mut s: Scheduler, mut n: Nodes, idx: u64, id: u32, p: http_wire.
 }
 
 /// Changes a linked slot's bucket, preserving its place when the priority is unchanged.
-pub fn set_priority(mut s: Scheduler, mut n: Nodes, idx: u64, p: http_wire.priority.Priority) {
+pub fn set_priority(
+    mut s: Scheduler,
+    mut n: Nodes,
+    idx: u64,
+    p: http_wire.priority.Priority,
+) noalloc {
     if n.rows[idx].urgency == p.urgency && n.rows[idx].incremental == p.incremental {
         return
     }
@@ -169,12 +180,12 @@ pub fn set_priority(mut s: Scheduler, mut n: Nodes, idx: u64, p: http_wire.prior
 }
 
 /// Unlinks an active slot so its storage can be reused.
-pub fn deactivate(mut s: Scheduler, mut n: Nodes, idx: u64) {
+pub fn deactivate(mut s: Scheduler, mut n: Nodes, idx: u64) noalloc {
     unlink_node(mut s, mut n, idx)
 }
 
 /// Returns the next stream id to schedule without rotating.
-pub fn peek(s: Scheduler, n: Nodes) -> Option[u32] {
+pub fn peek(s: Scheduler, n: Nodes) -> Option[u32] noalloc {
     if s.smallest_urgency >= 8 {
         return None
     }
@@ -192,7 +203,7 @@ pub fn peek(s: Scheduler, n: Nodes) -> Option[u32] {
 
 /// Returns the next stream id to send DATA for. Non-incremental streams stay at the front
 /// of high until deactivated; incremental streams rotate to the back of low for round-robin.
-pub fn next(mut s: Scheduler, mut n: Nodes) -> Option[u32] {
+pub fn next(mut s: Scheduler, mut n: Nodes) -> Option[u32] noalloc {
     if s.smallest_urgency >= 8 {
         return None
     }

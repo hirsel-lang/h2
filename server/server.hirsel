@@ -48,7 +48,7 @@ type Launch[X: cross, S: shareable + send]: cross {
     failures: core.Client[h2.conn.HandlerFailure],
     seed: X,
     make: fn(take X, u64) -> Option[(h2.conn.Options, S)] waits,
-    handler: fn(S, take h2.conn.Stream) waits,
+    handler: h2.conn.Handler[S],
 }
 
 fn install_generation(to: core.Client[Material], identities: List[std.https.Identity]) -> bool {
@@ -388,7 +388,7 @@ pub fn serve[X: cross, S: shareable + send](
     take control: Control,
     take seeds: List[X],
     make: fn(take X, u64) -> Option[(h2.conn.Options, S)] waits,
-    handler: fn(S, take h2.conn.Stream) waits,
+    handler: h2.conn.Handler[S],
 ) -> Result[(), h2.conn.Error] waits {
     if list.len(listeners) == 0
         || limits.units == 0

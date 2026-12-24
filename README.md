@@ -40,16 +40,30 @@ hirsel add github:hirsel-lang/h2/server --allow Net,Clock,Tasks,Secret,Cores,Std
 pub fn serve_socket[S: shareable + send](tasks: Tasks, clock: Clock,
     take failures: Option[core.Client[HandlerFailure]], take socket: Socket,
     take server: Option[std.https.Server], take o: Options, take state: Arc[S],
-    handler: fn(S, take Stream) waits, take stop: Receiver[Until]) -> Result[(), Error] waits
+    handler: Handler[S], take stop: Receiver[Until]) -> Result[(), Error] waits
 pub fn serve_connection[S: shareable + send](tasks: Tasks, clock: Clock,
     take failures: Option[core.Client[HandlerFailure]], take r: ReadHalf,
     take w: WriteHalf, take o: Options, take state: S,
-    handler: fn(S, take Stream) waits) -> Result[(), Error] waits
+    handler: Handler[S]) -> Result[(), Error] waits
 pub fn serve_connection_with_stop[S: shareable + send](tasks: Tasks, clock: Clock,
     take failures: Option[core.Client[HandlerFailure]], take r: ReadHalf,
     take w: WriteHalf, take o: Options, take state: S,
-    handler: fn(S, take Stream) waits, take stop: Receiver[Until]) -> Result[(), Error] waits
+    handler: Handler[S], take stop: Receiver[Until]) -> Result[(), Error] waits
 ```
+
+The handler is one of two:
+
+```
+pub fn raw[S: shareable + send](run: fn(S, take Stream) waits) -> Handler[S]
+pub fn direct[S: shareable + send](answer: fn(S, hpack.Fields) -> Option[Reply], steps: u64,
+    run: fn(S, take Stream) waits) -> Handler[S]
+```
+
+`raw` runs each request in its own task, where `run` can wait, stream and send trailers.
+`direct` first offers each request without a body to `answer`, which cannot wait and returns the
+whole response: `Reply(head, body)`. Such a request needs no task or channel. `answer`
+returns `None` for a request it leaves to `run`, and requests with a body always go to `run`. See
+[Replies without a task](#replies-without-a-task).
 
 `serve_connection` takes an established transport. `serve_socket` takes an accepted socket and,
 for TLS, a `std.https.Server`.
@@ -115,7 +129,7 @@ RFC 9218 priority values and field parsing live in `http_wire.priority`.
 ## Capability row
 
 ```
-("h2", Published(package: "hirsel.ai/h2", major: 5, root: "sha256:…", locator: …,
+("h2", Published(package: "hirsel.ai/h2", major: 6, root: "sha256:…", locator: …,
     authority: [Net, Clock, Tasks, Secret])),
 ```
 
@@ -158,6 +172,7 @@ One connection is three tasks:
 - `respond`, `write` and `finish` each wait for the connection task and can each cost a write
   to the transport. `finish_with(s, head, body, trailers)` hands over everything left of a
   message at once, so a response that fits the windows and `out_max` leaves in one write.
+  Pass `hpack.empty_fields()` for a message without trailers.
 - The inbox (`inbox_cap`) and each stream channel (`stream_cap`) are bounded. Input that
   is not yet consumed stops the reads, and TCP pushes back on the peer. A stream's receive
   window is returned only when its consumer takes the bytes with `next`, which copies them
@@ -214,6 +229,29 @@ time, and call `conn.set_deadline(mut s, at_ns, expiry)`. The earliest deadline 
 keeps its response; at an equal time the new response replaces the old one. A client stream
 accepts only `Reset(Cancel)`. `conn.stream_deadline(s)` returns the effective `Until` for
 calls on the stream or for the handler to pass to other waiting operations.
+
+### Replies without a task
+
+`direct` keeps the promises of `std.http`'s `router.direct`:
+
+- `steps` limits the work of `answer`, not its time. Nothing interrupts it, and the other
+  streams of its connection wait until it returns. Other connections go on.
+- A reply made after the request's deadline is dropped, and the client gets
+  `Options.handler_timeout_expiry`. After the deadline of a stop it gets nothing. The server ends
+  only when `answer` has returned, so choose `steps` to end well within both.
+- An `answer` that fails, runs out of steps or `handler_bytes`, or makes a reply that HTTP/2 does
+  not allow ends its stream with `Options.on_handler_failure`. It is reported to `failures` like
+  any failed handler, except for a reply that HTTP/2 does not allow. The request never goes on
+  to `run`.
+
+It differs in three ways. A connection has no routes, so `answer` picks its requests by
+returning `None`, before it has any effect. A deadline and a failure send what `Options` says and not
+503 and 500. A request with a body always goes to `run`.
+
+Replies to requests that arrived together leave in one write, in RFC 9218 order. The connection never
+waits to fill one. What the windows or `out_max` do not take stays with the connection, within the
+stream's share of its budget, and other streams go on. Such a stream counts as a running handler
+until its reply has left or the peer resets it.
 
 ### Handler failure
 
@@ -369,6 +407,9 @@ these with `handler_timeout_ns`: the deadline of a stream ends its handler and i
   - A handler that fails gets the configured `on_handler_failure` response at once, as
     trailers-only or trailers, without its failure text, and its slot serves the next
     stream. A full or closed report queue does not hold the connection up.
+  - A reply made without a task waits for its window while other streams go on, and frees its
+    slot when it is done or reset. One that fails, breaks HTTP/2 or misses its deadline ends as
+    a failed or late handler does. None goes out after the deadline of a stop.
 
 The `consumer` CI job packs the package, binds it from `examples/consumer`, runs it and checks
 the authority card from `hirsel audit --json` with `hirsel-lang/testing` `tools/consumer`. Every state-model export must reach nothing, each

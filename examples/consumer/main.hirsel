@@ -195,7 +195,16 @@ fn run_server(take job: ServerJob) -> Result[(), h2.conn.Error] waits {
     let mut o = h2.conn.options()
     o.task_bytes = 8388608
     let app = App(greeting: string.from("hello"), clock, tasks)
-    h2.conn.serve_connection(tasks, clock, None, take r, take w, take o, take app, greet)
+    h2.conn.serve_connection(
+        tasks,
+        clock,
+        None,
+        take r,
+        take w,
+        take o,
+        take app,
+        h2.conn.raw(greet),
+    )
 }
 
 /// One GET through the client driver; the body the handler built from its state.

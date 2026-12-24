@@ -211,7 +211,7 @@ fn occupy[T: plain](mut s: Slots[T], previous: u32, v: T) -> u32 {
     i
 }
 
-fn vacate[T: plain](mut s: Slots[T], head: u32, i: u64) -> u32 {
+fn vacate[T: plain](mut s: Slots[T], head: u32, i: u64) -> u32 noalloc {
     let target: u32 = int.narrow(i)
     let next = s.rows[i].next
     let mut root = head
@@ -699,18 +699,18 @@ fn setting(id: u16, value: u64, mut out: Bytes) {
     list.put_word_be(mut out, v)
 }
 
-fn peer_initiated(c: Connection, id: u32) -> bool {
+fn peer_initiated(c: Connection, id: u32) -> bool noalloc {
     match c.role {
         Server => id % 2 == 1,
         Client => id % 2 == 0,
     }
 }
 
-fn check_pool(c: Connection, p: StreamPool) {
+fn check_pool(c: Connection, p: StreamPool) noalloc {
     assert(c.pool == p.identity)
 }
 
-fn find(c: Connection, p: StreamPool, id: u32) -> Option[u64] {
+fn find(c: Connection, p: StreamPool, id: u32) -> Option[u64] noalloc {
     let mut cursor = c.stream_head
     while cursor != NO_SLOT {
         let i: u64 = int.widen(cursor)
@@ -722,7 +722,7 @@ fn find(c: Connection, p: StreamPool, id: u32) -> Option[u64] {
     None
 }
 
-fn remembered(c: Connection, id: u32) -> bool {
+fn remembered(c: Connection, id: u32) -> bool noalloc {
     let n = list.len(c.memory)
     for k in 0u64 .. c.memory_count {
         if c.memory[(c.memory_head + k) % n] == id {
@@ -750,7 +750,7 @@ fn remember_reset(mut c: Connection, id: u32) {
 }
 
 /// Records id as closed by a signal the peer has seen; the oldest is forgotten.
-fn remember(mut c: Connection, id: u32) {
+fn remember(mut c: Connection, id: u32) noalloc {
     let n = list.len(c.memory)
     if n == 0 {
         return
@@ -764,7 +764,7 @@ fn remember(mut c: Connection, id: u32) {
 }
 
 /// Returns the wire and scheduler slot to the group.
-fn drop_slot(mut c: Connection, mut p: StreamPool, i: u64) {
+fn drop_slot(mut c: Connection, mut p: StreamPool, i: u64) noalloc {
     let s = p.streams.rows[i].value
     if s.small_owed > 0 || s.small_kept > 0 {
         let owed: u64 = int.widen(s.small_owed)
@@ -847,7 +847,7 @@ fn insert(
 }
 
 /// Finds a peer-initiated stream in the active handler-work table.
-fn find_work(c: Connection, p: StreamPool, id: u32) -> Option[u64] {
+fn find_work(c: Connection, p: StreamPool, id: u32) -> Option[u64] noalloc {
     let mut cursor = c.work_head
     while cursor != NO_SLOT {
         let i: u64 = int.widen(cursor)
@@ -883,7 +883,7 @@ fn note_pending_reset(
 /// Releases handler work credit for peer-initiated stream id. A peer stream continues
 /// to count against max_concurrent_streams until this call, even after RST_STREAM or
 /// StreamError. Returns true if credit was held and released, false otherwise.
-pub fn release_stream(mut c: Connection, mut p: StreamPool, stream: u32) -> bool {
+pub fn release_stream(mut c: Connection, mut p: StreamPool, stream: u32) -> bool noalloc {
     check_pool(c, p)
     let Some(k) = find_work(c, p, stream) else {
         return false
@@ -939,7 +939,7 @@ fn take_pending_priority(mut c: Connection, id: u32) -> Option[http_wire.priorit
         }
         i += 1
     }
-    if list.len(c.pending_priorities) == 0 {
+    if list.len(c.pending_priorities) == 0 && list.capacity(c.pending_priorities) > 0 {
         c.pending_priorities = list.new()
     }
     found
@@ -960,7 +960,7 @@ fn priority_from_fields(shape: Shape, f: hpack.Fields) -> http_wire.priority.Pri
 }
 
 /// The state of an id with no record: idle or closed, by RFC 9113 §5.1.1's id order.
-fn idle(c: Connection, id: u32) -> bool {
+fn idle(c: Connection, id: u32) -> bool noalloc {
     if peer_initiated(c, id) {
         match c.role {
             Server => id > c.peer_last,
@@ -1802,12 +1802,12 @@ fn charge_data_frame(
     Ok(())
 }
 
-fn restore_data_budget(mut c: Connection, n: u64) {
+fn restore_data_budget(mut c: Connection, n: u64) noalloc {
     c.data_budget = order.min(int.saturating_add(c.data_budget, n), c.data_budget_max)
 }
 
 /// We sent on slot i, so the peer's next small DATA frame there may be its answer.
-fn expect_answer(mut c: Connection, mut p: StreamPool, i: u64) {
+fn expect_answer(mut c: Connection, mut p: StreamPool, i: u64) noalloc {
     let kept: u64 = int.widen(replace(mut p.streams.rows[i].value.small_kept, 0))
     restore_data_budget(mut c, kept)
     p.streams.rows[i].value.small_free = true
@@ -2408,7 +2408,7 @@ pub fn debug(c: Connection) -> View[Bytes] in c {
     list.slice(c.debug, 0, list.len(c.debug))
 }
 
-fn usable(c: Connection) -> Result[(), SendRefusal] {
+fn usable(c: Connection) -> Result[(), SendRefusal] noalloc {
     if let Some(_) = c.dead {
         return Error(Dead)
     }
@@ -2448,7 +2448,7 @@ fn write_fields_with(
     frame.write_block(id, send_block, max, end_stream, mut out)
 }
 
-fn local_ended(mut c: Connection, mut p: StreamPool, i: u64) {
+fn local_ended(mut c: Connection, mut p: StreamPool, i: u64) noalloc {
     p.streams.rows[i].value.send_phase = Ended
     if p.streams.rows[i].value.state == HalfClosedRemote {
         let id = p.streams.rows[i].value.id
@@ -2725,35 +2725,57 @@ pub fn send_data(
         if n_take > left || (ends && n_take != left) {
             return Error(Message(ContentLengthMismatch))
         }
-        p.streams.rows[i].value.send_length = Some(left - n_take)
     }
-    list.reserve(mut out, n_take + (n_take / max + 1) * frame.HEADER_LEN)
-    let mut at = lo
-    let stop = lo + n_take
-    while at < stop {
-        let n = if stop - at > max {
-            max
-        } else {
-            stop - at
+    if n_take > 0 || ends {
+        list.reserve(mut out, frame.framed(n_take, max))
+    }
+    assert(place_data(mut c, mut p, i, list.slice(b, lo, lo + n_take), ends, mut out))
+    Ok(n_take)
+}
+
+/// Writes payload as whole DATA frames into the room out has, and charges the windows for it.
+/// False, with nothing changed, when they do not all fit.
+fn place_data(
+    mut c: Connection,
+    mut p: StreamPool,
+    i: u64,
+    payload: Bytes,
+    ends: bool,
+    mut out: Bytes,
+) -> bool noalloc {
+    let n = list.len(payload)
+    if n == 0 && !ends {
+        return true
+    }
+    let max: u64 = int.widen(c.peer.max_frame_size)
+    if list.capacity(out) - list.len(out) < frame.framed(n, max) {
+        return false
+    }
+    let stream = p.streams.rows[i].value.id
+    let mut at: u64 = 0
+    loop {
+        let end = at + order.min(n - at, max)
+        assert(frame.write_data_within(stream, payload, at, end, ends && end == n, mut out))
+        at = end
+        if at == n {
+            break
         }
-        frame.write_data(stream, b, at, at + n, ends && at + n == stop, mut out)
-        at += n
     }
-    if n_take == 0 && ends {
-        frame.write_data(stream, b, lo, lo, true, mut out)
-    }
-    let k: i64 = int.narrow(n_take)
+    let k: i64 = int.narrow(n)
     c.conn_send -= k
-    c.data_since_ping = c.data_since_ping || n_take > 0
+    c.data_since_ping = c.data_since_ping || n > 0
     p.streams.rows[i].value.send_window -= k
-    p.streams.rows[i].value.unreturned += n_take
-    if n_take > 0 && !s.small_free {
+    p.streams.rows[i].value.unreturned += n
+    if let Some(left) = p.streams.rows[i].value.send_length {
+        p.streams.rows[i].value.send_length = Some(left - n)
+    }
+    if n > 0 && !p.streams.rows[i].value.small_free {
         expect_answer(mut c, mut p, i)
     }
     if ends {
         local_ended(mut c, mut p, i)
     }
-    Ok(n_take)
+    true
 }
 
 /// Releases delivered DATA credit without writing. For a closed stream only the
@@ -2915,7 +2937,11 @@ pub fn goaway(mut c: Connection, code: h2.Code, debug_text: Bytes, mut out: Byte
 }
 
 /// The current RFC 9218 priority of stream (or http_wire.priority.default() if not live).
-pub fn stream_priority(c: Connection, p: StreamPool, stream: u32) -> http_wire.priority.Priority {
+pub fn stream_priority(
+    c: Connection,
+    p: StreamPool,
+    stream: u32,
+) -> http_wire.priority.Priority noalloc {
     check_pool(c, p)
     if let Some(i) = find(c, p, stream) {
         return p.streams.rows[i].value.priority
@@ -2972,7 +2998,7 @@ pub fn send_priority_update(
 
 /// Marks a live stream's pending output as runnable. The caller checks its output room
 /// and, for DATA, send_room before activating it.
-pub fn schedule_stream(mut c: Connection, mut p: StreamPool, stream: u32) {
+pub fn schedule_stream(mut c: Connection, mut p: StreamPool, stream: u32) noalloc {
     check_pool(c, p)
     if let Some(i) = find(c, p, stream) {
         let s = p.streams.rows[i].value
@@ -2984,7 +3010,7 @@ pub fn schedule_stream(mut c: Connection, mut p: StreamPool, stream: u32) {
 }
 
 /// Parks a stream until it has runnable output again.
-pub fn unschedule_stream(mut c: Connection, mut p: StreamPool, stream: u32) {
+pub fn unschedule_stream(mut c: Connection, mut p: StreamPool, stream: u32) noalloc {
     check_pool(c, p)
     if let Some(i) = find(c, p, stream) {
         if p.streams.rows[i].value.scheduled {
@@ -2995,14 +3021,14 @@ pub fn unschedule_stream(mut c: Connection, mut p: StreamPool, stream: u32) {
 }
 
 /// Peeks at eligible output without consuming a scheduling turn.
-pub fn peek_scheduled(c: Connection, p: StreamPool) -> Option[u32] {
+pub fn peek_scheduled(c: Connection, p: StreamPool) -> Option[u32] noalloc {
     check_pool(c, p)
     absprio.peek(c.scheduler, p.nodes)
 }
 
 /// Picks the next stream under RFC 9218 urgency. Non-incremental streams run in ascending
 /// stream ID order. Incremental streams of the same urgency rotate by one frame turn.
-pub fn next_scheduled(mut c: Connection, mut p: StreamPool) -> Option[u32] {
+pub fn next_scheduled(mut c: Connection, mut p: StreamPool) -> Option[u32] noalloc {
     check_pool(c, p)
     absprio.next(mut c.scheduler, mut p.nodes)
 }
@@ -3059,7 +3085,7 @@ pub fn tick(mut c: Connection) {
 }
 
 /// Neither tick(c) nor rest(s) would change anything until the connection does more work.
-pkg fn at_rest(c: Connection, s: Scratch) -> bool {
+pkg fn at_rest(c: Connection, s: Scratch) -> bool noalloc {
     c.nuisance == 0
         && c.data_budget == c.data_budget_max
         && c.empty_data_frames == 0
@@ -3070,7 +3096,7 @@ pkg fn at_rest(c: Connection, s: Scratch) -> bool {
         && list.capacity(s.send_block) == 0
 }
 
-pub fn state(c: Connection, p: StreamPool, stream: u32) -> StreamState {
+pub fn state(c: Connection, p: StreamPool, stream: u32) -> StreamState noalloc {
     check_pool(c, p)
     if let Some(i) = find(c, p, stream) {
         return p.streams.rows[i].value.state
@@ -3086,7 +3112,7 @@ pub fn state(c: Connection, p: StreamPool, stream: u32) -> StreamState {
 }
 
 /// max(0, min(connection send window, stream send window)).
-pub fn send_room(c: Connection, p: StreamPool, stream: u32) -> u64 {
+pub fn send_room(c: Connection, p: StreamPool, stream: u32) -> u64 noalloc {
     check_pool(c, p)
     let Some(i) = find(c, p, stream) else {
         return 0
@@ -3143,7 +3169,7 @@ pub fn peer_settings(c: Connection) -> h2.Settings {
 
 /// GOAWAY sent or received, no live wire stream, and no unreleased handler work: the
 /// transport may close.
-pub fn quiescent(c: Connection) -> bool {
+pub fn quiescent(c: Connection) -> bool noalloc {
     let going = match (c.goaway_sent, c.goaway_received) {
         (None, None) => false,
         _ => true,

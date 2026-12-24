@@ -143,7 +143,7 @@ type ServeJob: send {
     clock: Clock,
     tasks: Tasks,
     o: Options,
-    handler: fn(Clock, take Stream) waits
+    handler: Handler[Clock]
 }
 
 fn serve_one(take job: ServeJob) -> Result[(), Error] waits {
@@ -329,7 +329,7 @@ fn a_peer_that_stops_reading_is_calmed_within_the_connection_budget(
             clock: world.clock,
             tasks,
             o: take o,
-            handler: eight_mebibytes,
+            handler: raw(eight_mebibytes),
         ),
         serve_one,
     )
@@ -388,7 +388,7 @@ fn serve_page(take job: PageServer) -> Result[(), Error] waits {
         Ok(take halves) => take halves,
         Error(e) => return Error(Net(e)),
     }
-    serve_connection(tasks, clock, None, take r, take w, take o, take page, page_handler)
+    serve_connection(tasks, clock, None, take r, take w, take o, take page, raw(page_handler))
 }
 
 fn page(size: u64) -> Page {
@@ -654,7 +654,7 @@ fn serve_echo(take job: EchoServer) -> Result[(), Error] waits {
         take r,
         take w,
         take o,
-        Serving(state: arc.new(Echo(clock, size)), run: echo_each),
+        Serving(state: arc.new(Echo(clock, size)), handler: raw(echo_each)),
         None,
         None,
         0,
@@ -1064,7 +1064,7 @@ fn a_cancel_racing_in_flight_trailers_keeps_the_connection(
             clock: world.clock,
             tasks,
             o: options(),
-            handler: cancel_first,
+            handler: raw(cancel_first),
         ),
         serve_one,
     )
@@ -1159,7 +1159,7 @@ fn default_options_fund_every_advertised_stream(tasks: Tasks) -> Result[(), Stri
             clock: world.clock,
             tasks,
             o: take o,
-            handler: hold_handler,
+            handler: raw(hold_handler),
         ),
         serve_one,
     )
@@ -1250,7 +1250,7 @@ fn a_burst_past_the_limit_is_refused_whatever_the_reader_budget(
             clock: world.clock,
             tasks,
             o: take o,
-            handler: hold_handler,
+            handler: raw(hold_handler),
         ),
         serve_one,
     )
@@ -1381,7 +1381,7 @@ fn a_read_with_more_requests_than_one_turn_keeps_every_stream_in_order(
             clock: world.clock,
             tasks,
             o: take o,
-            handler: collect_handler,
+            handler: raw(collect_handler),
         ),
         serve_one,
     )
@@ -1473,7 +1473,7 @@ fn peer_cancellation_releases_the_clock_blocked_handlers_slot(
             clock: world.clock,
             tasks,
             o: take o,
-            handler: blocked_handler,
+            handler: raw(blocked_handler),
         ),
         serve_one,
     )
@@ -1541,7 +1541,13 @@ fn finish_early(tasks: Tasks, cause: EarlyEnd) -> Result[(), String] waits {
     let server = task.spawn(
         tasks,
         bytes o.task_bytes,
-        ServeJob(listener: take listener, clock: world.clock, tasks, o: take o, handler),
+        ServeJob(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            o: take o,
+            handler: raw(handler),
+        ),
         serve_one,
     )
     let Ok(take socket) = host.connect(world.net, addr, Never) else {
@@ -1723,7 +1729,7 @@ fn expect_grpc_deadline(
             clock: world.clock,
             tasks,
             o: take o,
-            handler: grpc_deadline_handler,
+            handler: raw(grpc_deadline_handler),
         ),
         serve_one,
     )
@@ -1833,7 +1839,7 @@ fn a_response_handed_over_at_once_resumes_after_its_window_opens(
             clock: world.clock,
             tasks,
             o: take o,
-            handler: grpc_deadline_handler,
+            handler: raw(grpc_deadline_handler),
         ),
         serve_one,
     )
@@ -1998,7 +2004,7 @@ fn expect_handler_failure(
             clock: world.clock,
             tasks,
             o: take o,
-            handler: failing_handler,
+            handler: raw(failing_handler),
         ),
         serve_one,
     )
@@ -2112,7 +2118,7 @@ fn a_handler_over_budget_is_reported_once_and_the_connection_continues(
         clock: world.clock,
         tasks,
         o: take o,
-        handler: exceed_budget,
+        handler: raw(exceed_budget),
     )
     let server = task.spawn(tasks, bytes 4194304, (take job, Some(take failures)), serve_reported)
     let socket = result.unwrap(host.connect(world.net, addr, Never))
@@ -2182,6 +2188,305 @@ fn a_failed_handler_ends_its_stream_with_the_configured_response(
     expect_handler_failure(tasks, false, true, false)
 }
 
+// Replies made without a task. The paths pick what the handler does. A request it leaves, and
+// every request with a body, goes to run, whose response is the only one with status 202.
+const SPIN_UNTIL: u64 = 60000000
+
+fn verdict(clock: Clock, head: hpack.Fields) -> Option[Reply] {
+    let Some(at) = hpack.find(head, b":path") else {
+        return None
+    }
+    let path = hpack.value(head, at)
+    let mut fields = result.unwrap(hpack.fields(64, 2))
+    if path != b"/headless" {
+        hpack.push(mut fields, b":status", b"200", false)
+    }
+    if path == b"/left" {
+        return None
+    } else if path == b"/fail" {
+        core.fail("private failure text")
+    } else if path == b"/steps" {
+        loop {}
+    } else if path == b"/bytes" {
+        let _: Bytes = list.with_capacity(16777216)
+    } else if path == b"/length" {
+        hpack.push(mut fields, b"content-length", b"3", false)
+    } else if path == b"/late" {
+        let began = host.mono_ns(clock)
+        while host.mono_ns(clock) - began < SPIN_UNTIL {}
+    } else if path == b"/empty" {
+        return Some(Reply(head: take fields, body: list.new()))
+    }
+    Some(Reply(head: take fields, body: b"sentqueued output"))
+}
+
+fn left_over(_: Clock, take s: Stream) waits {
+    while let Ok(take item) = next(s) {
+        let ended = match item {
+            Head(_, end) => end,
+            Body(_, end) => end,
+            _ => false,
+        }
+        if ended {
+            break
+        }
+    }
+    let mut head = result.unwrap(hpack.fields(64, 1))
+    hpack.push(mut head, b":status", b"202", false)
+    let _ = respond(s, head, true)
+}
+
+fn ask_path(stream: u32, path: Bytes, end: bool) -> Bytes {
+    let mut head: Bytes = b"\x82\x86\x04"
+    list.push(mut head, int.narrow(list.len(path)))
+    list.append(mut head, path)
+    list.append(mut head, b"\x01\x09localhost")
+    let flags: u8 = if end {
+        5
+    } else {
+        4
+    }
+    raw_frame(1, flags, stream, head)
+}
+
+/// HEADERS for stream with exactly this status and END_STREAM bit.
+fn expect_status(
+    mut r: ReadHalf,
+    mut d: hpack.Decoder,
+    stream: u32,
+    status: Bytes,
+    end: bool,
+) -> Result[(), String] waits {
+    let f = await_frame(mut r, 1, stream)?
+    let mut fields = result.unwrap(hpack.fields(256, 8))
+    if let Ok(
+        Whole,
+    ) = hpack.decode(mut d, f.payload, 0, list.len(f.payload), 65536, mut fields) {} else {
+        return Error("the response to stream \(stream) failed HPACK decoding")
+    }
+    if hpack.count(fields) == 0 || hpack.value(fields, 0) != status || (f.flags & 1 == 1) != end {
+        return Error("stream \(stream) got the wrong response head")
+    }
+    Ok(())
+}
+
+fn expect_data(mut r: ReadHalf, stream: u32, data: Bytes, end: bool) -> Result[(), String] waits {
+    let f = await_frame(mut r, 0, stream)?
+    if f.payload != data || (f.flags & 1 == 1) != end {
+        return Error("stream \(stream) got the wrong DATA")
+    }
+    Ok(())
+}
+
+// RFC 9113 §6.9.1 and §8.1: what the window does not take waits for WINDOW_UPDATE while other
+// streams go on, the last frame of the body ends the stream, and a reset frees the stream's place.
+@test
+fn a_reply_made_without_a_task_waits_for_its_window(tasks: Tasks) -> Result[(), String] waits {
+    let world = law_world(tasks)
+    let (take listener, addr) = listen_law(world.net)?
+    let mut o = options()
+    o.max_concurrent_streams = Some(2)
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeJob(
+            listener: take listener,
+            clock: world.clock,
+            tasks,
+            o: take o,
+            handler: direct(verdict, 4096, left_over),
+        ),
+        serve_one,
+    )
+    let (take r, take w) = net.split(result.unwrap(host.connect(world.net, addr, Never)))
+    let mut reader = take r
+    let mut writer = take w
+    let mut d = hpack.decoder(4096)
+    let mut start = client_preface()
+    list.append(mut start, raw_frame(4, 0, 0, b"\x00\x04\x00\x00\x00\x04"))
+    list.append(mut start, raw_frame(4, 1, 0, b""))
+    list.append(mut start, ask_path(1, b"/body", true))
+    list.append(mut start, ask_path(3, b"/empty", true))
+    result.unwrap(put(mut writer, start))
+    expect_status(mut reader, mut d, 1, b"200", false)?
+    expect_data(mut reader, 1, b"sent", false)?
+    expect_status(mut reader, mut d, 3, b"200", true)?
+    result.unwrap(put(mut writer, raw_frame(8, 0, 1, b"\x00\x00\x00\x40")))
+    expect_data(mut reader, 1, b"queued output", true)?
+    let mut more = ask_path(5, b"/body", true)
+    list.append(mut more, ask_path(7, b"/body", true))
+    result.unwrap(put(mut writer, more))
+    for id in [5u32, 7u32] {
+        expect_status(mut reader, mut d, id, b"200", false)?
+        expect_data(mut reader, id, b"sent", false)?
+    }
+    let mut next = raw_frame(3, 0, 5, b"\x00\x00\x00\x08")
+    list.append(mut next, ask_path(9, b"/left", true))
+    result.unwrap(put(mut writer, next))
+    expect_status(mut reader, mut d, 9, b"202", true)?
+    result.unwrap(put(mut writer, raw_frame(8, 0, 7, b"\x00\x00\x00\x40")))
+    expect_data(mut reader, 7, b"queued output", true)?
+    let mut last = ask_path(11, b"/empty", false)
+    list.append(mut last, raw_frame(0, 1, 11, b"body"))
+    result.unwrap(put(mut writer, last))
+    expect_status(mut reader, mut d, 11, b"202", true)?
+    let _ = (take reader, take writer)
+    let Ok(Ok(())) = task.join(take server) else {
+        return Error("the server failed")
+    }
+    Ok(())
+}
+
+/// Stream 1 asks for path with room for one request at a time: it ends as a failed handler does,
+/// and only then does stream 3 get its answer.
+fn expect_no_reply(
+    tasks: Tasks,
+    path: Bytes,
+    reason: Option[FailureReason],
+) -> Result[(), String] waits {
+    let world = law_world(tasks)
+    let (take listener, addr) = listen_law(world.net)?
+    let (
+        take failures,
+        take reported,
+    ): (
+        core.Client[HandlerFailure],
+        core.Inbox[HandlerFailure],
+    ) = result.unwrap(conn.new(1, bytes 0))
+    let mut o = options()
+    o.max_concurrent_streams = Some(1)
+    o.on_handler_failure = grpc_internal()
+    let job = ServeJob(
+        listener: take listener,
+        clock: world.clock,
+        tasks,
+        o: take o,
+        handler: direct(verdict, 4096, left_over),
+    )
+    let server = task.spawn(tasks, bytes 4194304, (take job, Some(take failures)), serve_reported)
+    let (take r, take w) = net.split(result.unwrap(host.connect(world.net, addr, Never)))
+    let mut reader = take r
+    let mut writer = take w
+    let mut d = hpack.decoder(4096)
+    let mut start = client_preface()
+    list.append(mut start, raw_frame(4, 0, 0, b""))
+    list.append(mut start, raw_frame(4, 1, 0, b""))
+    list.append(mut start, ask_path(1, path, true))
+    result.unwrap(put(mut writer, start))
+    if path == b"/length" {
+        // The head promised three bytes, so no trailers may end the message (RFC 9113 §8.1.1).
+        expect_status(mut reader, mut d, 1, b"200", false)?
+        let reset = await_frame(mut reader, 3, 1)?
+        if get_u32(reset.payload, 0) != 2 {
+            return Error("the broken reply was not reset with INTERNAL_ERROR")
+        }
+    } else {
+        check_internal_headers(mut reader, mut d, false)?
+    }
+    if let Some(want) = reason {
+        let Ok(first) = conn.receive(reported) else {
+            return Error("the failure went unreported")
+        }
+        if first.reason != want || first.limit != 65536 {
+            return Error("the report names the wrong failure")
+        }
+    }
+    result.unwrap(put(mut writer, ask_path(3, b"/empty", true)))
+    expect_status(mut reader, mut d, 3, b"200", true)?
+    let _ = (take reader, take writer)
+    let Ok(Ok(())) = task.join(take server) else {
+        return Error("the server failed")
+    }
+    Ok(())
+}
+
+@test
+fn a_reply_that_cannot_be_made_ends_its_stream_as_a_failed_handler_does(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let cases: Inline[
+        (Bytes, Option[FailureReason]),
+        5,
+    ] = [
+        (b"/fail", Some(Application)),
+        (b"/steps", Some(Steps)),
+        (b"/bytes", Some(Budget)),
+        (b"/headless", None),
+        (b"/length", None),
+    ]
+    for (path, reason) in cases {
+        if let Error(take what) = expect_no_reply(tasks, path, reason) {
+            return Error("\(result.unwrap(string.from_utf8(clone(path)))): \(what)")
+        }
+    }
+    Ok(())
+}
+
+// On the host clock, because the handler takes time without waiting. A reply that comes after
+// the handler's own deadline is replaced by the configured reset, and the connection goes on.
+// One that comes after the deadline of a stop is not sent, and the connection ends.
+@test
+fn a_reply_made_after_its_deadline_is_not_sent(
+    tasks: Tasks,
+    n: Net,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let endless: u64 = 1000000000000
+    for (
+        path,
+        steps,
+        timeout_ns,
+    ) in [
+        (b"/late", endless, SPIN_UNTIL / 2),
+        (b"/body", 4096u64, 1u64),
+        (b"/late", endless, 0u64),
+    ] {
+        let stopping = timeout_ns == 0
+        let (take listener, addr) = listen_law(n)?
+        let (take stop_tx, take stop_rx): (Sender[Until], Receiver[Until]) = channel.new(1)
+        let mut o = options()
+        o.handler_timeout_ns = timeout_ns
+        let server = task.spawn(
+            tasks,
+            bytes o.task_bytes,
+            ServeStopJob(
+                listener: take listener,
+                clock,
+                tasks,
+                o: take o,
+                handler: direct(verdict, steps, left_over),
+                stop: take stop_rx,
+            ),
+            serve_one_with_stop,
+        )
+        let (take r, take w) = net.split(result.unwrap(host.connect(n, addr, Never)))
+        let mut reader = take r
+        let mut writer = take w
+        let mut start = client_preface()
+        list.append(mut start, raw_frame(4, 0, 0, b""))
+        list.append(mut start, raw_frame(4, 1, 0, b""))
+        list.append(mut start, ask_path(1, path, true))
+        if stopping {
+            let _ = channel.try_send(stop_tx, At(clock, host.mono_ns(clock) + SPIN_UNTIL / 2))
+        }
+        result.unwrap(put(mut writer, start))
+        if stopping {
+            while let Ok(take f) = read_frame(mut reader) {
+                if f.kind <= 1 {
+                    return Error("a reply went out after the deadline of the stop")
+                }
+            }
+        } else {
+            cancelled(mut reader, 1)?
+            result.unwrap(put(mut writer, ask_path(3, b"/late", true)))
+            cancelled(mut reader, 3)?
+        }
+        let _ = (take reader, take writer)
+        let _ = task.join(take server)
+    }
+    Ok(())
+}
+
 // The peer sends the whole request (RFC 9113 §8.1: HEADERS, DATA, trailing HEADERS)
 // before the handler starts reading. With a one-piece channel the head fills it, so
 // reading the head must make room for the DATA, and reading that for the trailers.
@@ -2235,7 +2540,7 @@ fn reading_a_queued_head_unblocks_data_and_request_trailers(
             clock: world.clock,
             tasks,
             o: take o,
-            handler: read_queued_request,
+            handler: raw(read_queued_request),
         ),
         serve_one,
     )
@@ -2297,7 +2602,7 @@ fn peer_ping_interval_tolerates_two_strikes_then_sends_debug_goaway(
             clock: world.clock,
             tasks,
             o: take o,
-            handler: blocked_handler,
+            handler: raw(blocked_handler),
         ),
         serve_one,
     )
@@ -2675,7 +2980,7 @@ type ServeTwice: send {
     clock: Clock,
     tasks: Tasks,
     o: Options,
-    handler: fn(Clock, take Stream) waits
+    handler: Handler[Clock]
 }
 
 /// Serves two connections, one after the other, from one task's budget.
@@ -2797,7 +3102,7 @@ fn a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound(
             clock: world.clock,
             tasks,
             o: take o,
-            handler: clock_blocked,
+            handler: raw(clock_blocked),
         ),
         serve_twice,
     )
@@ -2868,7 +3173,7 @@ fn goaway_is_flushed_while_peer_is_blocked_writing_a_reset_flood(
             clock: world.clock,
             tasks,
             o: take o,
-            handler: clock_blocked,
+            handler: raw(clock_blocked),
         ),
         serve_one,
     )
@@ -2908,7 +3213,7 @@ type ServeStopJob: send {
     clock: Clock,
     tasks: Tasks,
     o: Options,
-    handler: fn(Clock, take Stream) waits,
+    handler: Handler[Clock],
     stop: Receiver[Until]
 }
 
@@ -2960,7 +3265,7 @@ fn check_two_phase(tasks: Tasks, ack_ping: bool) -> Result[(), String] waits {
             clock: world.clock,
             tasks,
             o: take o,
-            handler: delayed_ok_handler,
+            handler: raw(delayed_ok_handler),
             stop: take stop_rx,
         ),
         serve_one_with_stop,
@@ -3065,7 +3370,7 @@ fn rfc9218_priority_orders_data_on_the_wire(tasks: Tasks) -> Result[(), String] 
             clock: world.clock,
             tasks,
             o: take o,
-            handler: prio_body_handler,
+            handler: raw(prio_body_handler),
         ),
         serve_one,
     )
@@ -3858,7 +4163,7 @@ fn a_connection_on_its_own_lends_only_what_its_caller_holds_beyond_task_bytes(
             clock: world.clock,
             tasks,
             o: take o,
-            handler: room_handler,
+            handler: raw(room_handler),
         ),
         serve_one,
     )
@@ -3911,7 +4216,7 @@ fn a_quiet_connection_leaves_no_timer_and_still_answers(tasks: Tasks) -> Result[
     let server = task.spawn(
         tasks,
         bytes o.task_bytes,
-        ServeJob(listener: take listener, clock, tasks, o: take o, handler: blocked_handler),
+        ServeJob(listener: take listener, clock, tasks, o: take o, handler: raw(blocked_handler)),
         serve_one,
     )
     let Ok(take socket) = host.connect(n, addr, Never) else {
@@ -3979,7 +4284,7 @@ fn trapping_unit(take job: TrapJob) -> Result[(), Error] waits {
         PoolLimits(bytes: 16 * MIB, connections: 2),
         None,
         options(),
-        Serving(state: arc.new(clock), run: receive_large_call),
+        Serving(state: arc.new(clock), handler: raw(receive_large_call)),
         None,
         take events,
         index,
