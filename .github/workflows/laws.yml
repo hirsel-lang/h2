@@ -140,38 +140,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          path: source
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: hirsel-lang/testing
-          ref: 02eddeefc9f4614852c04878fe5962b3736ef8ec
+          ref: 83d31398269812a9f7840365d90351ae4df495cb
           path: ci-testing
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f
         with:
           seed: bootstrap-f6e2ac89
           sha256: 2f310795e2eb3fce91500b24ed748910ea4832680ce69d81d5a9fe9891bf8eb1
-      # A package inside this checkout would have to be a member of its workspace.
-      - name: Build the consumer check tool
+      - name: Run the packed consumer and check its authority
         run: |
-          cp -R ci-testing/tools/consumer "$RUNNER_TEMP/check"
-          cd "$RUNNER_TEMP/check"
-          hirsel build . --frozen --grant LaunchDir=consumer -o check-tool
-      - name: Pack h2
-        run: |
-          hirsel pack . --frozen --package-store vendor -o examples/consumer/h2.hpkg > examples/consumer/H2.pack
-          cp -R examples/consumer "$RUNNER_TEMP/consumer"
-      - name: Stage the consumer
-        run: '"$RUNNER_TEMP/check/check-tool" --hirsel-dir=consumer "$RUNNER_TEMP/consumer" -- stage H2'
-      - name: Lock, build, run and audit the consumer
-        run: |
-          cd "$RUNNER_TEMP/consumer"
-          hirsel lock .
-          hirsel test . --frozen --entry main --grant Tasks -o check-consumer
+          cp -r source/examples/consumer consumer
+          hirsel pack source --frozen --package-store source/vendor -o consumer/h2.hpkg > consumer/packed.txt
+          cd consumer
+          hirsel add h2.hpkg --allow Net,Clock,Tasks,Secret --package-store ../source/vendor
+          hirsel test . --frozen --package-store ../source/vendor --entry main --grant Tasks -o check-consumer
           ./check-consumer
-          hirsel audit . --frozen --json > audit.json
-      - name: Check the audit
-        run: '"$RUNNER_TEMP/check/check-tool" --hirsel-dir=consumer "$RUNNER_TEMP/consumer" -- audit h2'
+          hirsel audit . --frozen --package-store ../source/vendor --json > audit.json
+          cd ..
+          hirsel run ci-testing/tools/consumer --frozen --dir consumer -- h2
 
   interop:
     runs-on: ubuntu-24.04
