@@ -201,16 +201,17 @@ pub fn peek(s: Scheduler, n: Nodes) -> Option[u32] noalloc {
     None
 }
 
-/// Returns the next stream id to send DATA for. Non-incremental streams stay at the front
-/// of high until deactivated; incremental streams rotate to the back of low for round-robin.
-pub fn next(mut s: Scheduler, mut n: Nodes) -> Option[u32] noalloc {
+/// Returns the next scheduler row index and stream id to send DATA for. Non-incremental
+/// streams stay at the front of high until deactivated; incremental streams rotate to the
+/// back of low for round-robin.
+pkg fn next_slot(mut s: Scheduler, mut n: Nodes) -> Option[(u32, u32)] noalloc {
     if s.smallest_urgency >= 8 {
         return None
     }
     let u: u64 = int.widen(s.smallest_urgency)
     let high = s.buckets[u * 2].head
     if high != NONE {
-        return Some(int.narrow(n.rows[int.widen(high)].id))
+        return Some((high, int.narrow(n.rows[int.widen(high)].id)))
     }
     let bi = u * 2 + 1
     let low = s.buckets[bi].head
@@ -229,5 +230,14 @@ pub fn next(mut s: Scheduler, mut n: Nodes) -> Option[u32] noalloc {
         n.rows[int.widen(old_tail)].next = low
         s.buckets[bi].tail = low
     }
-    Some(int.narrow(id))
+    Some((low, int.narrow(id)))
+}
+
+/// Returns the next stream id to send DATA for. Non-incremental streams stay at the front
+/// of high until deactivated; incremental streams rotate to the back of low for round-robin.
+pub fn next(mut s: Scheduler, mut n: Nodes) -> Option[u32] noalloc {
+    match next_slot(mut s, mut n) {
+        Some((_, id)) => Some(id),
+        None => None,
+    }
 }

@@ -2955,3 +2955,238 @@ pub fn engine_refuses_requests_an_http1_hop_would_read_differently() -> Result[(
     }
     Ok(())
 }
+
+/// bug: remembering the scheduler's chosen wire slot leaks across reset/close slot reuse,
+/// returns a gone row after GOAWAY, aliases another connection sharing the pool, or alters
+/// RFC 9218 incremental rotation.
+/// oracle: RFC 9113 §5.1, §6.4, §6.8 and RFC 9218 §4, §5.
+@test
+pub fn engine_scheduled_slot_hint_preserves_isolation_and_lifecycle() -> Result[(), String] {
+    let mut l = h2.limits()
+    l.max_concurrent_streams = 8
+    l.tuning.local_streams_max = 8
+    l.tuning.encoder_table_max = 0
+    let status = text_fields(b":status: 200\n")
+    let head1 = pool_head(1)
+    let head3 = pool_head(3)
+
+    // 1. Single wire slot shared across connections: reset, peer RST_STREAM, and normal close
+    // must clear the remembered slot before vacate so a successor's stream 1 is never aliased,
+    // while handler slots stay independent of wire slots.
+    let mut tiny = result.unwrap(engine.stream_pool(1, 2))
+    let mut scratch = result.unwrap(engine.scratch(l))
+    let mut out: Bytes = list.new()
+    let mut a = pool_server(l, mut tiny, mut scratch, mut out)
+    let mut b = pool_server(l, mut tiny, mut scratch, mut out)
+    let mut c = pool_server(l, mut tiny, mut scratch, mut out)
+    let mut d = pool_server(l, mut tiny, mut scratch, mut out)
+
+    if pool_receive(mut a, mut tiny, mut scratch, mut out, head1)
+        != Ok(Head(stream: 1, end_stream: true)) {
+        return fail("slot reuse", "a failed to accept stream 1")
+    }
+    engine.schedule_stream(mut a, mut tiny, 1)
+    if engine.next_scheduled(mut a, mut tiny) != Some(1) {
+        return fail("slot reuse", "a did not schedule stream 1")
+    }
+    result.unwrap(engine.reset(mut a, mut tiny, 1, Cancel, mut out))
+    if engine.live_work(a) != 1 {
+        return fail("slot reuse", "local reset released handler work early")
+    }
+    // b must reuse the single wire slot (slot 0) with the same stream ID 1.
+    if pool_receive(mut b, mut tiny, mut scratch, mut out, head1)
+        != Ok(Head(stream: 1, end_stream: true)) {
+        return fail("slot reuse", "b could not reuse vacated wire slot")
+    }
+    if engine.state(a, tiny, 1) != Closed
+        || engine.send_room(a, tiny, 1) != 0
+        || engine.send_headers(mut a, mut tiny, 1, status, true, mut scratch, mut out)
+            != Error(NotOpen(Closed)) {
+        return fail("slot reuse", "a's stale slot hint aliased b's stream 1 after local reset")
+    }
+    if !engine.release_stream(mut a, mut tiny, 1) || engine.release_stream(mut a, mut tiny, 1) {
+        return fail("slot reuse", "a's handler slot was not independent of wire slot reuse")
+    }
+
+    // Peer RST_STREAM on b's remembered stream 1, followed by reuse on c with ID 1.
+    engine.schedule_stream(mut b, mut tiny, 1)
+    if engine.next_scheduled(mut b, mut tiny) != Some(1) {
+        return fail("slot reuse", "b did not schedule stream 1")
+    }
+    let mut rst: Bytes = list.new()
+    frame.write_rst_stream(1, h2.code_wire(Cancel), mut rst)
+    if pool_receive(mut b, mut tiny, mut scratch, mut out, rst)
+        != Ok(PeerReset(stream: 1, code: Cancel)) {
+        return fail("slot reuse", "b did not observe peer RST_STREAM")
+    }
+    if engine.live_work(b) != 1 {
+        return fail("slot reuse", "peer reset released handler work early")
+    }
+    if pool_receive(mut c, mut tiny, mut scratch, mut out, head1)
+        != Ok(Head(stream: 1, end_stream: true)) {
+        return fail("slot reuse", "c could not reuse peer-reset wire slot")
+    }
+    if engine.state(b, tiny, 1) != Closed
+        || engine.send_room(b, tiny, 1) != 0
+        || engine.send_headers(mut b, mut tiny, 1, status, true, mut scratch, mut out)
+            != Error(NotOpen(Closed)) {
+        return fail("slot reuse", "b's stale slot hint aliased c's stream 1 after peer RST_STREAM")
+    }
+    if !engine.release_stream(mut b, mut tiny, 1) {
+        return fail("slot reuse", "b's handler slot was lost")
+    }
+
+    // Normal local close on c's remembered stream 1, followed by reuse on d with ID 1.
+    engine.schedule_stream(mut c, mut tiny, 1)
+    if engine.next_scheduled(mut c, mut tiny) != Some(1) {
+        return fail("slot reuse", "c did not schedule stream 1")
+    }
+    result.unwrap(engine.send_headers(mut c, mut tiny, 1, status, true, mut scratch, mut out))
+    if !engine.release_stream(mut c, mut tiny, 1) {
+        return fail("slot reuse", "c's handler slot was lost")
+    }
+    if pool_receive(mut d, mut tiny, mut scratch, mut out, head1)
+        != Ok(Head(stream: 1, end_stream: true)) {
+        return fail("slot reuse", "d could not reuse normally-closed wire slot")
+    }
+    if engine.state(c, tiny, 1) != Closed || engine.send_room(c, tiny, 1) != 0 {
+        return fail("slot reuse", "c's stale slot hint aliased d's stream 1 after close")
+    }
+    engine.discard_streams(mut d, mut tiny)
+
+    // 2. Same stream ID live concurrently on two connections sharing one pool.
+    let mut shared = result.unwrap(engine.stream_pool(4, 4))
+    let mut s1 = pool_server(l, mut shared, mut scratch, mut out)
+    let mut s2 = pool_server(l, mut shared, mut scratch, mut out)
+    assert(
+        pool_receive(mut s1, mut shared, mut scratch, mut out, head1)
+            == Ok(Head(stream: 1, end_stream: true)),
+    )
+    assert(
+        pool_receive(mut s1, mut shared, mut scratch, mut out, head3)
+            == Ok(Head(stream: 3, end_stream: true)),
+    )
+    assert(
+        pool_receive(mut s2, mut shared, mut scratch, mut out, head1)
+            == Ok(Head(stream: 1, end_stream: true)),
+    )
+    assert(
+        pool_receive(mut s2, mut shared, mut scratch, mut out, head3)
+            == Ok(Head(stream: 3, end_stream: true)),
+    )
+    let p_high = http_wire.priority.priority(1, true)
+    let p_low = http_wire.priority.priority(5, false)
+    engine.set_priority(mut s1, mut shared, 1, p_high)
+    engine.set_priority(mut s2, mut shared, 1, p_low)
+    engine.schedule_stream(mut s1, mut shared, 1)
+    engine.schedule_stream(mut s2, mut shared, 1)
+    if engine.next_scheduled(mut s1, mut shared) != Some(1)
+        || engine.next_scheduled(mut s2, mut shared) != Some(1) {
+        return fail("shared pool", "connections did not schedule their own stream 1")
+    }
+    result.unwrap(engine.send_headers(mut s1, mut shared, 1, status, false, mut scratch, mut out))
+    assert(
+        result.unwrap(engine.send_data(mut s1, mut shared, 1, b"abcd", 0, 4, false, 64, mut out))
+            == 4,
+    )
+    if engine.stream_priority(s1, shared, 1) != p_high
+        || engine.stream_priority(s2, shared, 1) != p_low
+        || engine.send_room(s1, shared, 1) != 65531
+        || engine.send_room(s2, shared, 1) != 65535
+        || engine.state(s1, shared, 3) != HalfClosedRemote
+        || engine.state(s2, shared, 3) != HalfClosedRemote {
+        return fail("shared pool", "remembered slot crossed connection state or broke fallback")
+    }
+    engine.discard_streams(mut s1, mut shared)
+    engine.discard_streams(mut s2, mut shared)
+
+    // 3. GOAWAY marks local streams above last_stream as gone before Unprocessed drops them.
+    let mut cl = client(l)
+    let req = request()
+    assert(
+        result.unwrap(engine.open(mut cl.c, mut cl.pool, req, false, mut cl.scratch, mut cl.out))
+            == 1,
+    )
+    assert(
+        result.unwrap(engine.open(mut cl.c, mut cl.pool, req, false, mut cl.scratch, mut cl.out))
+            == 3,
+    )
+    assert(
+        result.unwrap(engine.open(mut cl.c, mut cl.pool, req, false, mut cl.scratch, mut cl.out))
+            == 5,
+    )
+    engine.schedule_stream(mut cl.c, mut cl.pool, 3)
+    engine.schedule_stream(mut cl.c, mut cl.pool, 5)
+    if engine.next_scheduled(mut cl.c, mut cl.pool) != Some(3) {
+        return fail("goaway", "client did not schedule stream 3")
+    }
+    let mut go: Bytes = list.new()
+    frame.write_goaway(1, h2.code_wire(NoError), list.new(), mut go)
+    let mut at: u64 = 0
+    if engine.receive(mut cl.c, mut cl.pool, go, mut at, mut cl.scratch, mut cl.out)
+        != Ok(GoAway(last_stream: 1, code: NoError)) {
+        return fail("goaway", "client did not observe GOAWAY")
+    }
+    // Stream 3 is gone but not yet vacated until Unprocessed(3) is drained.
+    if engine.state(cl.c, cl.pool, 3) != Closed
+        || engine.send_room(cl.c, cl.pool, 3) != 0
+        || engine.send_data(mut cl.c, mut cl.pool, 3, b"x", 0, 1, false, 64, mut cl.out)
+            != Error(NotOpen(Closed)) {
+        return fail("goaway", "gone stream 3 remained accessible via remembered slot")
+    }
+    // Even if next_scheduled is called while gone rows wait to drain, find must reject them.
+    let _ = engine.next_scheduled(mut cl.c, mut cl.pool)
+    if engine.state(cl.c, cl.pool, 3) != Closed || engine.send_room(cl.c, cl.pool, 3) != 0 {
+        return fail("goaway", "next_scheduled exposed a gone row to find")
+    }
+    if engine.receive(mut cl.c, mut cl.pool, go, mut at, mut cl.scratch, mut cl.out)
+        != Ok(Unprocessed(stream: 3))
+        || engine.receive(mut cl.c, mut cl.pool, go, mut at, mut cl.scratch, mut cl.out)
+            != Ok(Unprocessed(stream: 5))
+        || engine.state(cl.c, cl.pool, 1) != Open {
+        return fail("goaway", "Unprocessed drain or surviving stream 1 broke")
+    }
+
+    // 4. Incremental rotation and urgency ordering are preserved identically.
+    let mut rot = server(l, 65535)
+    for id in [1u32, 3u32, 5u32, 7u32, 9u32] {
+        remote_headers(mut rot, id, common("GET"), true)
+    }
+    engine.set_priority(mut rot.c, mut rot.pool, 1, http_wire.priority.priority(3, true))
+    engine.set_priority(mut rot.c, mut rot.pool, 3, http_wire.priority.priority(3, true))
+    engine.set_priority(mut rot.c, mut rot.pool, 5, http_wire.priority.priority(3, true))
+    engine.set_priority(mut rot.c, mut rot.pool, 7, http_wire.priority.priority(3, false))
+    engine.set_priority(mut rot.c, mut rot.pool, 9, http_wire.priority.priority(1, false))
+    for id in [1u32, 3u32, 5u32, 7u32, 9u32] {
+        engine.schedule_stream(mut rot.c, mut rot.pool, id)
+    }
+    if engine.next_scheduled(mut rot.c, mut rot.pool) != Some(9)
+        || engine.next_scheduled(mut rot.c, mut rot.pool) != Some(9)
+        || engine.send_room(rot.c, rot.pool, 9) != 65535 {
+        return fail("rotation", "non-incremental u=1 did not stay at front")
+    }
+    result
+        .unwrap(engine.send_headers(
+        mut rot.c,
+        mut rot.pool,
+        9,
+        status,
+        true,
+        mut rot.scratch,
+        mut rot.out,
+    ))
+    if engine.next_scheduled(mut rot.c, mut rot.pool) != Some(7) {
+        return fail("rotation", "non-incremental u=3 did not precede incremental u=3")
+    }
+    engine.unschedule_stream(mut rot.c, mut rot.pool, 7)
+    let want: List[u32] = [1, 3, 5, 1, 3, 5]
+    for expected in want {
+        if engine.next_scheduled(mut rot.c, mut rot.pool) != Some(expected)
+            || engine.send_room(rot.c, rot.pool, expected) != 65535
+            || engine.stream_priority(rot.c, rot.pool, expected)
+                != http_wire.priority.priority(3, true) {
+            return fail("rotation", "incremental FIFO rotation or slot lookup diverged")
+        }
+    }
+    Ok(())
+}

@@ -330,6 +330,7 @@ pub opaque type Connection: send {
     advertised_table: u64,
     pool: Unique,
     stream_head: u32,
+    scheduled_slot: u32,
     work_head: u32,
     work_count: u64,
     scheduler: absprio.Scheduler,
@@ -585,6 +586,7 @@ fn build(role: h2.Role, l: h2.Limits, pool: Unique) -> Result[Connection, Capaci
         advertised_table: l.tuning.header_table_size,
         pool,
         stream_head: NO_SLOT,
+        scheduled_slot: NO_SLOT,
         work_head: NO_SLOT,
         work_count: 0,
         scheduler: absprio.scheduler(),
@@ -711,6 +713,14 @@ fn check_pool(c: Connection, p: StreamPool) noalloc {
 }
 
 fn find(c: Connection, p: StreamPool, id: u32) -> Option[u64] noalloc {
+    if c.scheduled_slot != NO_SLOT {
+        let i: u64 = int.widen(c.scheduled_slot)
+        if i < list.len(p.streams.rows)
+            && p.streams.rows[i].value.id == id
+            && !p.streams.rows[i].value.gone {
+            return Some(i)
+        }
+    }
     let mut cursor = c.stream_head
     while cursor != NO_SLOT {
         let i: u64 = int.widen(cursor)
@@ -786,6 +796,9 @@ fn drop_slot(mut c: Connection, mut p: StreamPool, i: u64) noalloc {
     }
     if s.scheduled {
         absprio.deactivate(mut c.scheduler, mut p.nodes, i)
+    }
+    if c.scheduled_slot == int.narrow(i) {
+        c.scheduled_slot = NO_SLOT
     }
     c.stream_head = vacate(mut p.streams, c.stream_head, i)
 }
@@ -2361,6 +2374,9 @@ fn goaway_done(mut c: Connection, mut p: StreamPool) -> Event {
         if !s.gone && !peer_initiated(c, s.id) && s.id > last {
             p.streams.rows[i].value.gone = true
             p.streams.rows[i].value.state = Closed
+            if c.scheduled_slot == int.narrow(i) {
+                c.scheduled_slot = NO_SLOT
+            }
             c.live -= 1
             c.local_live -= 1
             if !s.wake {
@@ -3030,7 +3046,21 @@ pub fn peek_scheduled(c: Connection, p: StreamPool) -> Option[u32] noalloc {
 /// stream ID order. Incremental streams of the same urgency rotate by one frame turn.
 pub fn next_scheduled(mut c: Connection, mut p: StreamPool) -> Option[u32] noalloc {
     check_pool(c, p)
-    absprio.next(mut c.scheduler, mut p.nodes)
+    match absprio.next_slot(mut c.scheduler, mut p.nodes) {
+        Some((slot, id)) => {
+            let i: u64 = int.widen(slot)
+            if i < list.len(p.streams.rows) && !p.streams.rows[i].value.gone {
+                c.scheduled_slot = slot
+            } else {
+                c.scheduled_slot = NO_SLOT
+            }
+            Some(id)
+        },
+        None => {
+            c.scheduled_slot = NO_SLOT
+            None
+        },
+    }
 }
 
 /// Return every slot when the physical connection is retired. The owner must resolve
@@ -3040,6 +3070,7 @@ pub fn discard_streams(mut c: Connection, mut p: StreamPool) {
     while c.stream_head != NO_SLOT {
         drop_slot(mut c, mut p, int.widen(c.stream_head))
     }
+    c.scheduled_slot = NO_SLOT
     c.pending = 0
     while c.work_head != NO_SLOT {
         let i: u64 = int.widen(c.work_head)
