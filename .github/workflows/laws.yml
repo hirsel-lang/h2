@@ -87,6 +87,7 @@ jobs:
         hirsel.ai/h2@6/laws/engine_refused_uploads_in_flight_are_no_flood
         hirsel.ai/h2@6/laws/engine_refuses_requests_an_http1_hop_would_read_differently
         hirsel.ai/h2@6/laws/engine_reservation_is_exact
+        hirsel.ai/h2@6/laws/engine_scheduled_slot_hint_preserves_isolation_and_lifecycle
         hirsel.ai/h2@6/laws/engine_send_validation_refuses_every_fault
         hirsel.ai/h2@6/laws/engine_send_windows_match_the_shadow
         hirsel.ai/h2@6/laws/engine_settings_ack_reclaims_hpack_history
@@ -99,6 +100,7 @@ jobs:
         hirsel.ai/h2@6/laws/h2spec_twin
         hirsel.ai/h2@6/laws/hpack_bomb_stops_storing_and_stays_in_sync
         hirsel.ai/h2@6/laws/hpack_encode_decode_agree_under_table_changes
+        hirsel.ai/h2@6/laws/hpack_indexed_dynamic_wrap_and_overflow
         hirsel.ai/h2@6/laws/hpack_refuses_desyncing_blocks
         hirsel.ai/h2@6/laws/hpack_static_lookup_parity_all_entries_and_misses
         hirsel.ai/h2@6/laws/hpack_test_case_stories_decode_to_upstream_header_lists
@@ -123,7 +125,7 @@ jobs:
         hirsel.ai/h2_server@2/h2_server/uploads_a_small_server_cannot_hold_are_refused_unprocessed_and_the_rest_finish
         hirsel.ai/h2_server@2/h2_server/widened_room_is_back_when_the_handler_ends
         hirsel.ai/h2_server@2/h2_server/widened_room_is_capped_and_never_keeps_other_connections_out
-      floors: '{". --grant Tasks --grant Net --grant Clock": 77, "server --grant Tasks --grant Cores=2 --grant Net --grant Clock": 16}'
+      floors: '{". --grant Tasks --grant Net --grant Clock": 79, "server --grant Tasks --grant Cores=2 --grant Net --grant Clock": 16}'
 
   # What hirsel add asks for: h2 alone must never need Cores or Stderr.
   released-toolchain:
