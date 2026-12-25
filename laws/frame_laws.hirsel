@@ -132,3 +132,2942 @@ pub fn frame_header_drops_the_reserved_bit() -> Result[(), String] {
     }
     Ok(())
 }
+
+// Deterministic xorshift64 PRNG and self-contained harness helpers for RFC 9113 & RFC 7541
+// class-level fuzz and property laws.
+fn fuzz_next(mut rng: u64) -> u64 noalloc {
+    let mut x = rng
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    rng = x
+    x
+}
+
+fn fuzz_below(mut rng: u64, n: u64) -> u64 noalloc {
+    fuzz_next(mut rng) % n
+}
+
+fn fuzz_byte(mut rng: u64) -> u8 noalloc {
+    int.truncate(fuzz_next(mut rng))
+}
+
+fn fuzz_u32(mut rng: u64) -> u32 noalloc {
+    int.truncate(fuzz_next(mut rng))
+}
+
+fn fuzz_bool(mut rng: u64) -> bool noalloc {
+    (fuzz_next(mut rng) & 1) != 0
+}
+
+fn fuzz_put_raw_header(mut out: Bytes, length: u32, kind: u8, flags: u8, raw_stream: u32) {
+    list.push(mut out, int.truncate(length >> 16))
+    list.push(mut out, int.truncate(length >> 8))
+    list.push(mut out, int.truncate(length))
+    list.push(mut out, kind)
+    list.push(mut out, flags)
+    list.put_word_be(mut out, raw_stream)
+}
+
+fn fuzz_put_raw_frame(mut out: Bytes, kind: u8, flags: u8, raw_stream: u32, payload: Bytes) {
+    fuzz_put_raw_header(mut out, int.narrow(list.len(payload)), kind, flags, raw_stream)
+    list.append(mut out, payload)
+}
+
+type FuzzEngine {
+    c: engine.Connection,
+    pool: engine.StreamPool,
+    scratch: engine.Scratch,
+    out: Bytes,
+    events: List[engine.Event],
+    err: Option[engine.ConnError]
+}
+
+fn fuzz_engine_new(role: h2.Role, l: h2.Limits) -> FuzzEngine {
+    let pool = result.unwrap(engine.connection_pool(l))
+    let scratch = result.unwrap(engine.scratch(l))
+    let mut c = result.unwrap(engine.new(role, l, pool))
+    let mut out: Bytes = list.new()
+    engine.start(mut c, mut out)
+    FuzzEngine(
+        c: take c,
+        pool: take pool,
+        scratch: take scratch,
+        out: take out,
+        events: list.new(),
+        err: None,
+    )
+}
+
+fn fuzz_feed(mut fe: FuzzEngine, b: Bytes) -> Result[(), String] {
+    if let Some(_) = fe.err {
+        return Ok(())
+    }
+    let mut at: u64 = 0
+    let mut steps: u64 = 0
+    let limit = list.len(b) + 256
+    loop {
+        if steps > limit {
+            return Error(string.from("engine.receive exceeded bounded step count"))
+        }
+        steps += 1
+        let prev = at
+        match engine.receive(mut fe.c, mut fe.pool, b, mut at, mut fe.scratch, mut fe.out) {
+            Ok(NeedMore) => {
+                if at != list.len(b) {
+                    return Error(string.from("NeedMore returned before consuming input"))
+                }
+                return Ok(())
+            },
+            Ok(ev) => list.push(mut fe.events, ev),
+            Error(e) => {
+                fe.err = Some(e)
+                return Ok(())
+            },
+        }
+        if at < prev || at > list.len(b) {
+            return Error(string.from("receive cursor moved out of bounds"))
+        }
+    }
+}
+
+fn fuzz_feed_chunks(
+    mut fe: FuzzEngine,
+    b: Bytes,
+    fixed_chunk: u64,
+    mut rng: u64,
+) -> Result[(), String] {
+    let n = list.len(b)
+    let mut pos: u64 = 0
+    while pos < n {
+        let step = if fixed_chunk > 0 {
+            fixed_chunk
+        } else {
+            1 + fuzz_below(mut rng, 31)
+        }
+        let end = if pos + step < n {
+            pos + step
+        } else {
+            n
+        }
+        fuzz_feed(mut fe, list.slice(b, pos, end))?
+        pos = end
+        if fe.err != None {
+            return Ok(())
+        }
+    }
+    Ok(())
+}
+
+fn fuzz_server_ready(l: h2.Limits) -> FuzzEngine {
+    let mut fe = fuzz_engine_new(Server, l)
+    let mut init: Bytes = list.new()
+    list.append(mut init, string.as_bytes(frame.PREFACE))
+    frame.write_settings(list.new(), mut init)
+    frame.write_settings_ack(mut init)
+    result.unwrap(fuzz_feed(mut fe, init))
+    list.clear(mut fe.events)
+    take fe
+}
+
+fn fuzz_client_ready(l: h2.Limits) -> FuzzEngine {
+    let mut fe = fuzz_engine_new(Client, l)
+    let mut init: Bytes = list.new()
+    frame.write_settings(list.new(), mut init)
+    frame.write_settings_ack(mut init)
+    result.unwrap(fuzz_feed(mut fe, init))
+    list.clear(mut fe.events)
+    take fe
+}
+
+fn fuzz_fields_eq(a: hpack.Fields, b: hpack.Fields) -> bool {
+    if hpack.count(a) != hpack.count(b) {
+        return false
+    }
+    for i in 0u64 .. hpack.count(a) {
+        if hpack.name(a, i) != hpack.name(b, i) || hpack.value(a, i) != hpack.value(b, i) {
+            return false
+        }
+    }
+    true
+}
+
+fn fuzz_rst_code(out: Bytes, from: u64, stream: u32) -> Option[u32] {
+    let mut at = from
+    while at + frame.HEADER_LEN <= list.len(out) {
+        let h = frame.read_header(out, at)
+        if h.kind == frame.RST_STREAM && h.stream == stream && h.length == 4 {
+            return Some(list.word_be(out, at + frame.HEADER_LEN))
+        }
+        at += frame.HEADER_LEN + int.widen(h.length)
+    }
+    None
+}
+
+fn fuzz_encode_block(f: hpack.Fields) -> Bytes {
+    let mut enc = hpack.encoder(4096)
+    let mut block: Bytes = list.new()
+    hpack.encode(mut enc, f, mut block)
+    take block
+}
+
+fn fuzz_mk_fields(pairs: List[(Bytes, Bytes)]) -> hpack.Fields {
+    let mut f = result.unwrap(hpack.fields(512, 16))
+    for (n, v) in pairs {
+        hpack.push(mut f, n, v, false)
+    }
+    take f
+}
+
+fn fuzz_check_req_head(
+    label: String,
+    f: hpack.Fields,
+    end_stream: bool,
+    want_valid: bool,
+    max_frame: u64,
+    chunk: u64,
+    mut rng: u64,
+) -> Result[(), String] {
+    let mut fe = fuzz_server_ready(h2.limits())
+    let block = fuzz_encode_block(f)
+    let mut wire: Bytes = list.new()
+    let eff_frame = if max_frame * 8 <= list.len(block) {
+        list.len(block) / 7 + 1
+    } else {
+        max_frame
+    }
+    frame.write_block(1, block, eff_frame, end_stream, mut wire)
+    let from = list.len(fe.out)
+    fuzz_feed_chunks(mut fe, wire, chunk, mut rng)?
+    if let Some(e) = fe.err {
+        return fail(label, "unexpected connection error \(h2.code_wire(e.code))")
+    }
+    let mut saw_head = false
+    let mut saw_proto_err = false
+    for ev in fe.events {
+        match ev {
+            Head(stream: 1, end_stream: es) => {
+                if es != end_stream {
+                    return fail(label, "end_stream flag mismatched on Head")
+                }
+                saw_head = true
+            },
+            StreamError(stream: 1, code: Protocol, ..) => {
+                saw_proto_err = true
+            },
+            _ => {},
+        }
+    }
+    if want_valid {
+        if !saw_head || saw_proto_err || fuzz_rst_code(fe.out, from, 1) != None {
+            return fail(label, "valid request header block was rejected")
+        }
+        if !fuzz_fields_eq(engine.scratch_fields(fe.scratch), f) {
+            return fail(label, "valid request header block did not round-trip identically")
+        }
+    } else {
+        if saw_head || !saw_proto_err || fuzz_rst_code(fe.out, from, 1) != Some(0x1) {
+            return fail(label, "invalid request header block was not rejected with PROTOCOL_ERROR")
+        }
+    }
+    Ok(())
+}
+
+fn fuzz_check_req_body_cl(
+    label: String,
+    f: hpack.Fields,
+    chunks: List[Bytes],
+    end_with_trailers: bool,
+    want_valid: bool,
+) -> Result[(), String] {
+    let mut fe = fuzz_server_ready(h2.limits())
+    let block = fuzz_encode_block(f)
+    let mut wire: Bytes = list.new()
+    let head_ends = list.len(chunks) == 0 && !end_with_trailers
+    frame.write_block(1, block, 16384, head_ends, mut wire)
+    let n_chunks = list.len(chunks)
+    for i in 0u64 .. n_chunks {
+        let is_last = (i + 1 == n_chunks) && !end_with_trailers
+        frame.write_data(1, chunks[i], 0, list.len(chunks[i]), is_last, mut wire)
+    }
+    if end_with_trailers {
+        let tr = fuzz_mk_fields([(b"x-digest", b"ok")])
+        let tr_block = fuzz_encode_block(tr)
+        frame.write_block(1, tr_block, 16384, true, mut wire)
+    }
+    let from = list.len(fe.out)
+    fuzz_feed(mut fe, wire)?
+    if let Some(e) = fe.err {
+        return fail(label, "content-length case caused connection error \(h2.code_wire(e.code))")
+    }
+    let mut saw_proto = false
+    for ev in fe.events {
+        if let StreamError(stream: 1, code: Protocol, ..) = ev {
+            saw_proto = true
+        }
+    }
+    let rst = fuzz_rst_code(fe.out, from, 1)
+    if want_valid {
+        if saw_proto || rst != None {
+            return fail(label, "valid content-length exchange was rejected")
+        }
+    } else {
+        if !saw_proto || rst != Some(0x1) {
+            return fail(label, "content-length mismatch was not rejected with PROTOCOL_ERROR")
+        }
+    }
+    Ok(())
+}
+
+fn fuzz_check_resp_head(
+    label: String,
+    f: hpack.Fields,
+    end_stream: bool,
+    want_valid: bool,
+) -> Result[(), String] {
+    let mut fe = fuzz_client_ready(h2.limits())
+    let req = fuzz_mk_fields([
+        (b":method", b"GET"),
+        (b":scheme", b"https"),
+        (b":path", b"/"),
+        (b":authority", b"example.test"),
+    ])
+    let id = result
+        .unwrap(engine.open(mut fe.c, mut fe.pool, req, true, mut fe.scratch, mut fe.out))
+    let block = fuzz_encode_block(f)
+    let mut wire: Bytes = list.new()
+    frame.write_block(id, block, 16384, end_stream, mut wire)
+    let from = list.len(fe.out)
+    fuzz_feed(mut fe, wire)?
+    if let Some(e) = fe.err {
+        return fail(label, "response validation caused connection error \(h2.code_wire(e.code))")
+    }
+    let mut saw_ok = false
+    let mut saw_proto = false
+    for ev in fe.events {
+        match ev {
+            Head(stream, ..) if stream == id => {
+                saw_ok = true
+            },
+            Informational(stream) if stream == id => {
+                saw_ok = true
+            },
+            StreamError(stream, code: Protocol, ..) if stream == id => {
+                saw_proto = true
+            },
+            _ => {},
+        }
+    }
+    if want_valid {
+        if !saw_ok || saw_proto || fuzz_rst_code(fe.out, from, id) != None {
+            return fail(label, "valid response head was rejected")
+        }
+        if !fuzz_fields_eq(engine.scratch_fields(fe.scratch), f) {
+            return fail(label, "valid response head did not round-trip identically")
+        }
+    } else {
+        if saw_ok || !saw_proto || fuzz_rst_code(fe.out, from, id) != Some(0x1) {
+            return fail(label, "invalid response head was not rejected with PROTOCOL_ERROR")
+        }
+    }
+    Ok(())
+}
+
+fn fuzz_check_trailers(
+    label: String,
+    server_side: bool,
+    trailers: hpack.Fields,
+    end_stream: bool,
+    want_valid: bool,
+) -> Result[(), String] {
+    let mut fe = if server_side {
+        fuzz_server_ready(h2.limits())
+    } else {
+        fuzz_client_ready(h2.limits())
+    }
+    let id: u32 = if server_side {
+        let req = fuzz_mk_fields([
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":path", b"/upload"),
+            (b":authority", b"example.test"),
+        ])
+        let mut init_wire: Bytes = list.new()
+        frame.write_block(1, fuzz_encode_block(req), 16384, false, mut init_wire)
+        frame.write_data(1, b"body", 0, 4, false, mut init_wire)
+        fuzz_feed(mut fe, init_wire)?
+        1
+    } else {
+        let req = fuzz_mk_fields([
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":path", b"/"),
+            (b":authority", b"example.test"),
+        ])
+        let sid = result
+            .unwrap(engine.open(mut fe.c, mut fe.pool, req, true, mut fe.scratch, mut fe.out))
+        let resp = fuzz_mk_fields([(b":status", b"200")])
+        let mut init_wire: Bytes = list.new()
+        frame.write_block(sid, fuzz_encode_block(resp), 16384, false, mut init_wire)
+        frame.write_data(sid, b"ok", 0, 2, false, mut init_wire)
+        fuzz_feed(mut fe, init_wire)?
+        sid
+    }
+    list.clear(mut fe.events)
+    let from = list.len(fe.out)
+    let mut wire: Bytes = list.new()
+    frame.write_block(id, fuzz_encode_block(trailers), 16384, end_stream, mut wire)
+    fuzz_feed(mut fe, wire)?
+    if let Some(e) = fe.err {
+        return fail(label, "trailers caused connection error \(h2.code_wire(e.code))")
+    }
+    let mut saw_tr = false
+    let mut saw_proto = false
+    for ev in fe.events {
+        match ev {
+            Trailers(stream) if stream == id => {
+                saw_tr = true
+            },
+            StreamError(stream, code: Protocol, ..) if stream == id => {
+                saw_proto = true
+            },
+            _ => {},
+        }
+    }
+    if want_valid {
+        if !saw_tr || saw_proto || fuzz_rst_code(fe.out, from, id) != None {
+            return fail(label, "valid trailers were rejected")
+        }
+        if !fuzz_fields_eq(engine.scratch_fields(fe.scratch), trailers) {
+            return fail(label, "valid trailers did not round-trip identically")
+        }
+    } else {
+        if saw_tr || !saw_proto || fuzz_rst_code(fe.out, from, id) != Some(0x1) {
+            return fail(label, "invalid trailers were not rejected with PROTOCOL_ERROR")
+        }
+    }
+    Ok(())
+}
+
+fn fuzz_rand_tchar_lower(mut rng: u64, len: u64) -> Bytes {
+    let alpha = string.as_bytes("abcdefghijklmnopqrstuvwxyz0123456789-._~")
+    let n = list.len(alpha)
+    let mut out: Bytes = list.new()
+    for _ in 0u64 .. len {
+        list.push(mut out, alpha[fuzz_below(mut rng, n)])
+    }
+    take out
+}
+
+fn fuzz_rand_valid_val(mut rng: u64, len: u64) -> Bytes {
+    if len == 0 {
+        return list.new()
+    }
+    let edge = string.as_bytes(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./:=+,;",
+    )
+    let mid = string.as_bytes(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./:=+,; \t",
+    )
+    let ne = list.len(edge)
+    let nm = list.len(mid)
+    let mut out: Bytes = list.new()
+    for i in 0u64 .. len {
+        if i == 0 || i + 1 == len {
+            list.push(mut out, edge[fuzz_below(mut rng, ne)])
+        } else {
+            list.push(mut out, mid[fuzz_below(mut rng, nm)])
+        }
+    }
+    take out
+}
+
+/// RFC 9113 §8.2 / §8.3 / §8.5 / §8.1.1 HTTP/2 Request-Smuggling & Header-Validation
+/// property oracle: exhaustive matrix across pseudo-headers, CONNECT, forbidden headers,
+/// TE, content-length, response status, and trailers, plus 600 randomized valid & mutated
+/// header-block fuzz trials across SIMD length boundaries and CONTINUATION/chunk splits.
+@test
+pub fn rfc9113_smuggling_and_header_validation_oracle() -> Result[(), String] {
+    let mut rng: u64 = 0x51a7c9e3d4b2f019u64
+
+    // 1. Valid request heads (regular, OPTIONS *, custom method/scheme, CONNECT, host parity,
+    //    te: trailers, duplicate identical content-length).
+    fuzz_check_req_head(
+        "valid GET",
+        fuzz_mk_fields([
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":path", b"/v1/items?a=1&b=2"),
+            (b":authority", b"api.example.test:443"),
+            (b"host", b"API.EXAMPLE.TEST"),
+            (b"te", b"trailers"),
+            (b"x-custom", b"a b\tc"),
+        ]),
+        true,
+        true,
+        16384,
+        0,
+        mut rng,
+    )?
+    fuzz_check_req_head(
+        "valid CONNECT",
+        fuzz_mk_fields([(b":method", b"CONNECT"), (b":authority", b"tunnel.example.test:443")]),
+        false,
+        true,
+        16384,
+        1,
+        mut rng,
+    )?
+    fuzz_check_req_head(
+        "valid CONNECT ipv6",
+        fuzz_mk_fields([(b":method", b"CONNECT"), (b":authority", b"[::1]:8443")]),
+        false,
+        true,
+        16384,
+        2,
+        mut rng,
+    )?
+    fuzz_check_req_head(
+        "valid OPTIONS *",
+        fuzz_mk_fields([
+            (b":method", b"OPTIONS"),
+            (b":scheme", b"http"),
+            (b":path", b"*"),
+            (b":authority", b"example.test:80"),
+            (b"host", b"example.test"),
+        ]),
+        true,
+        true,
+        16384,
+        0,
+        mut rng,
+    )?
+    fuzz_check_req_head(
+        "valid without authority with host",
+        fuzz_mk_fields([
+            (b":method", b"GET"),
+            (b":scheme", b"http"),
+            (b":path", b"/"),
+            (b"host", b"only-host.test:8080"),
+        ]),
+        true,
+        true,
+        16384,
+        0,
+        mut rng,
+    )?
+    fuzz_check_req_head(
+        "valid duplicate identical content-length 0",
+        fuzz_mk_fields([
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":path", b"/"),
+            (b":authority", b"example.test"),
+            (b"content-length", b"0"),
+            (b"content-length", b"0"),
+        ]),
+        true,
+        true,
+        16384,
+        0,
+        mut rng,
+    )?
+
+    // 2. CONNECT pseudo-header violations (RFC 9113 §8.5).
+    fuzz_check_req_head(
+        "CONNECT missing authority",
+        fuzz_mk_fields([(b":method", b"CONNECT")]),
+        false,
+        false,
+        16384,
+        0,
+        mut rng,
+    )?
+    fuzz_check_req_head(
+        "CONNECT with scheme",
+        fuzz_mk_fields([
+            (b":method", b"CONNECT"),
+            (b":scheme", b"https"),
+            (b":authority", b"example.test:443"),
+        ]),
+        false,
+        false,
+        16384,
+        0,
+        mut rng,
+    )?
+    fuzz_check_req_head(
+        "CONNECT with path",
+        fuzz_mk_fields([
+            (b":method", b"CONNECT"),
+            (b":path", b"/"),
+            (b":authority", b"example.test:443"),
+        ]),
+        false,
+        false,
+        16384,
+        0,
+        mut rng,
+    )?
+    fuzz_check_req_head(
+        "CONNECT with scheme and path",
+        fuzz_mk_fields([
+            (b":method", b"CONNECT"),
+            (b":scheme", b"https"),
+            (b":path", b"/"),
+            (b":authority", b"example.test:443"),
+        ]),
+        false,
+        false,
+        16384,
+        0,
+        mut rng,
+    )?
+    fuzz_check_req_head(
+        "CONNECT with userinfo authority",
+        fuzz_mk_fields([(b":method", b"CONNECT"), (b":authority", b"u@example.test:443")]),
+        false,
+        false,
+        16384,
+        0,
+        mut rng,
+    )?
+    fuzz_check_req_head(
+        "CONNECT with empty authority",
+        fuzz_mk_fields([(b":method", b"CONNECT"), (b":authority", b"")]),
+        false,
+        false,
+        16384,
+        0,
+        mut rng,
+    )?
+
+    // 3. Forbidden connection-specific headers and TE variants (RFC 9113 §8.2.2).
+    let hop_headers: Inline[
+        (Bytes, Bytes),
+        8,
+    ] = [
+        (b"connection", b"close"),
+        (b"connection", b""),
+        (b"keep-alive", b"timeout=5"),
+        (b"proxy-connection", b"keep-alive"),
+        (b"transfer-encoding", b"chunked"),
+        (b"transfer-encoding", b"gzip"),
+        (b"upgrade", b"h2c"),
+        (b"upgrade", b"websocket"),
+    ]
+    for i in 0u64 .. 8 {
+        let (hn, hv) = hop_headers[i]
+        fuzz_check_req_head(
+            "forbidden connection-specific header \(i)",
+            fuzz_mk_fields([
+                (b":method", b"GET"),
+                (b":scheme", b"https"),
+                (b":path", b"/"),
+                (b":authority", b"example.test"),
+                (clone(hn), clone(hv)),
+            ]),
+            true,
+            false,
+            16384,
+            0,
+            mut rng,
+        )?
+    }
+    let bad_te: Inline[
+        Bytes,
+        9,
+    ] = [
+        b"",
+        b"TRAILERS",
+        b"Trailers",
+        b"trailers, deflate",
+        b"deflate, trailers",
+        b"gzip",
+        b"trailers, trailers",
+        b" trailers",
+        b"trailers ",
+    ]
+    for i in 0u64 .. 9 {
+        fuzz_check_req_head(
+            "bad te header \(i)",
+            fuzz_mk_fields([
+                (b":method", b"GET"),
+                (b":scheme", b"https"),
+                (b":path", b"/"),
+                (b":authority", b"example.test"),
+                (b"te", clone(bad_te[i])),
+            ]),
+            true,
+            false,
+            16384,
+            0,
+            mut rng,
+        )?
+    }
+
+    // 4. Pseudo-header structural violations: missing, duplicate, out-of-order, unknown,
+    //    wrong-direction, uppercase pseudo-name, empty path, invalid host without authority.
+    let bad_pseudo_cases: List[
+        List[(Bytes, Bytes)],
+    ] = [
+        [(b":scheme", b"https"), (b":path", b"/"), (b":authority", b"a.test")],
+        [(b":method", b"GET"), (b":path", b"/"), (b":authority", b"a.test")],
+        [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.test")],
+        [(b"x-only", b"1")],
+        [
+            (b":method", b"GET"),
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":path", b"/"),
+            (b":authority", b"a.test"),
+        ],
+        [
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":scheme", b"http"),
+            (b":path", b"/"),
+            (b":authority", b"a.test"),
+        ],
+        [
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":path", b"/"),
+            (b":path", b"/admin"),
+            (b":authority", b"a.test"),
+        ],
+        [
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":path", b"/"),
+            (b":authority", b"a.test"),
+            (b":authority", b"b.test"),
+        ],
+        [
+            (b":method", b"GET"),
+            (b"x-first", b"1"),
+            (b":scheme", b"https"),
+            (b":path", b"/"),
+            (b":authority", b"a.test"),
+        ],
+        [
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":path", b"/"),
+            (b"x-regular", b"1"),
+            (b":authority", b"a.test"),
+        ],
+        [
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":path", b"/"),
+            (b":protocol", b"websocket"),
+        ],
+        [(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":", b"x")],
+        [(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":status", b"200")],
+        [(b":Method", b"GET"), (b":scheme", b"https"), (b":path", b"/")],
+        [(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"")],
+        [
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":path", b"/"),
+            (b"host", b"user@evil.test"),
+        ],
+        [
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":path", b"/"),
+            (b"host", b"a.test/smuggle"),
+        ],
+        [(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"", b"empty-name")],
+        [(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x-a", b"val\x00nul")],
+        [(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x-a", b" lead-sp")],
+        [(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x-a", b"trail-sp ")],
+        [(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x-a", b"\tlead-tab")],
+        [(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x-a", b"trail-tab\t")],
+        [(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x-a", b" ")],
+        [(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x-a", b"\t")],
+    ]
+    for i in 0u64 .. list.len(bad_pseudo_cases) {
+        fuzz_check_req_head(
+            "bad pseudo/field case \(i)",
+            fuzz_mk_fields(bad_pseudo_cases[i]),
+            true,
+            false,
+            16384,
+            0,
+            mut rng,
+        )?
+    }
+
+    // 5. Content-Length mismatch, duplicates, and malformed values (RFC 9113 §8.1.1).
+    let cl_post = fuzz_mk_fields([
+        (b":method", b"POST"),
+        (b":scheme", b"https"),
+        (b":path", b"/submit"),
+        (b":authority", b"example.test"),
+        (b"content-length", b"5"),
+    ])
+    fuzz_check_req_body_cl("cl exact 2+3", cl_post, [b"he", b"llo"], false, true)?
+    fuzz_check_req_body_cl("cl exact with trailers", cl_post, [b"hello"], true, true)?
+    fuzz_check_req_body_cl("cl short on HEADERS END_STREAM", cl_post, [], false, false)?
+    fuzz_check_req_body_cl("cl short on DATA END_STREAM", cl_post, [b"abc"], false, false)?
+    fuzz_check_req_body_cl("cl short with trailers", cl_post, [b"abc"], true, false)?
+    fuzz_check_req_body_cl("cl overlong single DATA", cl_post, [b"abcdef"], false, false)?
+    fuzz_check_req_body_cl("cl overlong split DATA", cl_post, [b"abc", b"def"], false, false)?
+    let cl_dup_ok = fuzz_mk_fields([
+        (b":method", b"POST"),
+        (b":scheme", b"https"),
+        (b":path", b"/submit"),
+        (b":authority", b"example.test"),
+        (b"content-length", b"4"),
+        (b"content-length", b"4"),
+    ])
+    fuzz_check_req_body_cl("cl identical duplicates exact", cl_dup_ok, [b"abcd"], false, true)?
+    fuzz_check_req_body_cl("cl identical duplicates short", cl_dup_ok, [b"ab"], false, false)?
+    fuzz_check_req_head(
+        "cl conflicting duplicates",
+        fuzz_mk_fields([
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":path", b"/"),
+            (b":authority", b"example.test"),
+            (b"content-length", b"4"),
+            (b"content-length", b"5"),
+        ]),
+        false,
+        false,
+        16384,
+        0,
+        mut rng,
+    )?
+    let bad_cl_vals: Inline[
+        Bytes,
+        8,
+    ] = [
+        b"",
+        b"abc",
+        b"+5",
+        b"-5",
+        b"5, 5",
+        b"0x10",
+        b"18446744073709551616",
+        b"99999999999999999999",
+    ]
+    for i in 0u64 .. 8 {
+        fuzz_check_req_head(
+            "bad content-length value \(i)",
+            fuzz_mk_fields([
+                (b":method", b"POST"),
+                (b":scheme", b"https"),
+                (b":path", b"/"),
+                (b":authority", b"example.test"),
+                (b"content-length", clone(bad_cl_vals[i])),
+            ]),
+            false,
+            false,
+            16384,
+            0,
+            mut rng,
+        )?
+    }
+
+    // 6. Response head validation (Client role): valid & invalid :status, wrong-direction,
+    //    connection-specific, TE, and 1xx rules.
+    fuzz_check_resp_head(
+        "resp 200 ok",
+        fuzz_mk_fields([(b":status", b"200"), (b"content-type", b"text/plain")]),
+        true,
+        true,
+    )?
+    fuzz_check_resp_head(
+        "resp 103 early hints",
+        fuzz_mk_fields([(b":status", b"103")]),
+        false,
+        true,
+    )?
+    fuzz_check_resp_head(
+        "resp 103 with end_stream",
+        fuzz_mk_fields([(b":status", b"103")]),
+        true,
+        false,
+    )?
+    fuzz_check_resp_head(
+        "resp 101 forbidden",
+        fuzz_mk_fields([(b":status", b"101")]),
+        false,
+        false,
+    )?
+    fuzz_check_resp_head("resp missing status", fuzz_mk_fields([(b"x-a", b"1")]), true, false)?
+    fuzz_check_resp_head(
+        "resp dup status",
+        fuzz_mk_fields([(b":status", b"200"), (b":status", b"200")]),
+        true,
+        false,
+    )?
+    fuzz_check_resp_head("resp 2-digit status", fuzz_mk_fields([(b":status", b"20")]), true, false)?
+    fuzz_check_resp_head(
+        "resp 4-digit status",
+        fuzz_mk_fields([(b":status", b"2000")]),
+        true,
+        false,
+    )?
+    fuzz_check_resp_head("resp 099 status", fuzz_mk_fields([(b":status", b"099")]), true, false)?
+    fuzz_check_resp_head(
+        "resp non-digit status",
+        fuzz_mk_fields([(b":status", b"2o0")]),
+        true,
+        false,
+    )?
+    fuzz_check_resp_head(
+        "resp request pseudo",
+        fuzz_mk_fields([(b":status", b"200"), (b":method", b"GET")]),
+        true,
+        false,
+    )?
+    fuzz_check_resp_head(
+        "resp pseudo after regular",
+        fuzz_mk_fields([(b"x-a", b"1"), (b":status", b"200")]),
+        true,
+        false,
+    )?
+    fuzz_check_resp_head(
+        "resp transfer-encoding",
+        fuzz_mk_fields([(b":status", b"200"), (b"transfer-encoding", b"chunked")]),
+        true,
+        false,
+    )?
+    fuzz_check_resp_head(
+        "resp bad te",
+        fuzz_mk_fields([(b":status", b"200"), (b"te", b"gzip")]),
+        true,
+        false,
+    )?
+
+    // 7. Trailer validation on both server requests and client responses (RFC 9113 §8.1 / §8.3).
+    for server_side in [true, false] {
+        fuzz_check_trailers(
+            "valid trailers",
+            server_side,
+            fuzz_mk_fields([(b"x-checksum", b"sha256=abc123"), (b"grpc-status", b"0")]),
+            true,
+            true,
+        )?
+        fuzz_check_trailers(
+            "trailers without END_STREAM",
+            server_side,
+            fuzz_mk_fields([(b"x-checksum", b"ok")]),
+            false,
+            false,
+        )?
+        let bad_tr_pseudos: Inline[
+            Bytes,
+            6,
+        ] = [b":method", b":scheme", b":path", b":authority", b":status", b":custom"]
+        for k in 0u64 .. 6 {
+            fuzz_check_trailers(
+                "pseudo first in trailers",
+                server_side,
+                fuzz_mk_fields([(clone(bad_tr_pseudos[k]), b"v")]),
+                true,
+                false,
+            )?
+            fuzz_check_trailers(
+                "pseudo after regular in trailers",
+                server_side,
+                fuzz_mk_fields([(b"x-ok", b"1"), (clone(bad_tr_pseudos[k]), b"v")]),
+                true,
+                false,
+            )?
+        }
+        fuzz_check_trailers(
+            "uppercase name in trailers",
+            server_side,
+            fuzz_mk_fields([(b"X-Checksum", b"ok")]),
+            true,
+            false,
+        )?
+        fuzz_check_trailers(
+            "connection in trailers",
+            server_side,
+            fuzz_mk_fields([(b"connection", b"close")]),
+            true,
+            false,
+        )?
+        fuzz_check_trailers(
+            "transfer-encoding in trailers",
+            server_side,
+            fuzz_mk_fields([(b"transfer-encoding", b"chunked")]),
+            true,
+            false,
+        )?
+        fuzz_check_trailers(
+            "te non-trailers in trailers",
+            server_side,
+            fuzz_mk_fields([(b"te", b"gzip")]),
+            true,
+            false,
+        )?
+        fuzz_check_trailers(
+            "crlf value in trailers",
+            server_side,
+            fuzz_mk_fields([(b"x-a", b"foo\r\nbar")]),
+            true,
+            false,
+        )?
+        fuzz_check_trailers(
+            "leading space value in trailers",
+            server_side,
+            fuzz_mk_fields([(b"x-a", b" foo")]),
+            true,
+            false,
+        )?
+    }
+
+    // 8. Randomized property-oracle fuzz loop: 600 cases covering valid round-trips and 18
+    //    randomized smuggling/validation fault injections across short (<32 B) and SIMD
+    //    (>=32 B) header blocks, HEADERS+CONTINUATION fragmentation, and random chunk splits.
+    let methods: Inline[
+        Bytes,
+        7,
+    ] = [b"GET", b"POST", b"PUT", b"DELETE", b"HEAD", b"PATCH", b"M-SEARCH"]
+    let schemes: Inline[Bytes, 4] = [b"http", b"https", b"HTTP", b"coap+tcp"]
+    let paths: Inline[
+        Bytes,
+        5,
+    ] = [b"/", b"/a/b/c", b"/items?k=1&v=2", b"/p~1/x-y_z", b"/0123456789abcdef"]
+    let auths: Inline[
+        Bytes,
+        5,
+    ] = [
+        b"example.test",
+        b"api.example.test:443",
+        b"plain.test:80",
+        b"[::1]:8080",
+        b"127.0.0.1:9000",
+    ]
+    let forbidden_names: Inline[
+        Bytes,
+        5,
+    ] = [b"connection", b"keep-alive", b"proxy-connection", b"transfer-encoding", b"upgrade"]
+    for case_i in 0u64 .. 600 {
+        let mut f = result.unwrap(hpack.fields(512, 24))
+        let method = methods[fuzz_below(mut rng, 7)]
+        let scheme = schemes[fuzz_below(mut rng, 4)]
+        let path = if scheme == b"coap+tcp" && fuzz_bool(mut rng) {
+            b"opaque"
+        } else {
+            clone(paths[fuzz_below(mut rng, 5)])
+        }
+        let auth = auths[fuzz_below(mut rng, 5)]
+        let inject = fuzz_below(mut rng, 24)
+        // inject 0..=5 => valid (25%); inject 6..=23 => 18 distinct invalid RFC 9113 classes.
+        let valid = inject < 6
+        if inject == 6 {
+            // Missing one required pseudo-header.
+            let drop = fuzz_below(mut rng, 3)
+            if drop != 0 {
+                hpack.push(mut f, b":method", method, false)
+            }
+            if drop != 1 {
+                hpack.push(mut f, b":scheme", scheme, false)
+            }
+            if drop != 2 {
+                hpack.push(mut f, b":path", path, false)
+            }
+            hpack.push(mut f, b":authority", auth, false)
+        } else if inject == 7 {
+            // Duplicate pseudo-header.
+            hpack.push(mut f, b":method", method, false)
+            hpack.push(mut f, b":scheme", scheme, false)
+            hpack.push(mut f, b":path", path, false)
+            hpack.push(mut f, b":authority", auth, false)
+            match fuzz_below(mut rng, 4) {
+                0 => hpack.push(mut f, b":method", b"GET", false),
+                1 => hpack.push(mut f, b":scheme", b"https", false),
+                2 => hpack.push(mut f, b":path", b"/", false),
+                _ => hpack.push(mut f, b":authority", auth, false),
+            }
+        } else if inject == 8 {
+            // Out-of-order pseudo-header after regular field.
+            hpack.push(mut f, b":method", method, false)
+            hpack.push(mut f, b":scheme", scheme, false)
+            hpack.push(mut f, b"x-before", b"1", false)
+            hpack.push(mut f, b":path", path, false)
+            hpack.push(mut f, b":authority", auth, false)
+        } else if inject == 9 {
+            // Wrong-direction or unknown pseudo-header.
+            hpack.push(mut f, b":method", method, false)
+            hpack.push(mut f, b":scheme", scheme, false)
+            hpack.push(mut f, b":path", path, false)
+            if fuzz_bool(mut rng) {
+                hpack.push(mut f, b":status", b"200", false)
+            } else {
+                let mut up: Bytes = b":x-"
+                let up_len = 1 + fuzz_below(mut rng, 8)
+                list.append(mut up, fuzz_rand_tchar_lower(mut rng, up_len))
+                hpack.push(mut f, up, b"v", false)
+            }
+        } else if inject == 10 {
+            // Invalid CONNECT with :scheme or :path or missing :authority.
+            hpack.push(mut f, b":method", b"CONNECT", false)
+            match fuzz_below(mut rng, 3) {
+                0 => {},
+                1 => {
+                    hpack.push(mut f, b":scheme", b"https", false)
+                    hpack.push(mut f, b":authority", b"example.test:443", false)
+                },
+                _ => {
+                    hpack.push(mut f, b":path", b"/", false)
+                    hpack.push(mut f, b":authority", b"example.test:443", false)
+                },
+            }
+        } else {
+            // Standard pseudo-header prefix (with optional pseudo mutation for inject 19..23).
+            let mut m = clone(method)
+            let mut sc = clone(scheme)
+            let mut pa = clone(path)
+            let mut au = clone(auth)
+            if inject == 19 {
+                m = if fuzz_bool(mut rng) {
+                    b"GET /evil HTTP/1.1"
+                } else {
+                    b""
+                }
+            } else if inject == 20 {
+                sc = b"https"
+                pa = if fuzz_bool(mut rng) {
+                    b""
+                } else {
+                    b"/a HTTP/1.1"
+                }
+            } else if inject == 21 {
+                sc = b"https"
+                au = if fuzz_bool(mut rng) {
+                    b"user@example.test"
+                } else {
+                    b"example.test/evil"
+                }
+            } else if inject == 22 {
+                sc = b"1badscheme"
+            }
+            hpack.push(mut f, b":method", m, false)
+            hpack.push(mut f, b":scheme", sc, false)
+            hpack.push(mut f, b":path", pa, false)
+            hpack.push(mut f, b":authority", au, false)
+        }
+
+        // Add 0..5 valid regular headers (mixing short and long names/values to cover both
+        // scalar and SIMD validation paths).
+        let n_extra = fuzz_below(mut rng, 6)
+        for _ in 0u64 .. n_extra {
+            let mut rn: Bytes = b"x-"
+            let rn_len = 1 + fuzz_below(mut rng, 20)
+            list.append(mut rn, fuzz_rand_tchar_lower(mut rng, rn_len))
+            let rv_len = fuzz_below(mut rng, 28)
+            let rv = fuzz_rand_valid_val(mut rng, rv_len)
+            hpack.push(mut f, rn, rv, false)
+        }
+        if valid && fuzz_below(mut rng, 4) == 0 {
+            hpack.push(mut f, b"te", b"trailers", false)
+        }
+
+        // Regular-header fault injections (inject 11..18 and 23).
+        if inject == 11 {
+            // Uppercase letter at random position in name (including past 16-byte SIMD lane).
+            let mut bad_n: Bytes = b"x-"
+            let bn_len = 2 + fuzz_below(mut rng, 24)
+            list.append(mut bad_n, fuzz_rand_tchar_lower(mut rng, bn_len))
+            let pos = fuzz_below(mut rng, list.len(bad_n))
+            bad_n[pos] = b'A' + int.narrow(fuzz_below(mut rng, 26))
+            hpack.push(mut f, bad_n, b"ok", false)
+        } else if inject == 12 {
+            // Invalid byte in field name (space, colon, CR, LF, NUL, delimiter).
+            let bad_chars: Inline[
+                u8,
+                10,
+            ] = [0x00, 0x09, 0x0a, 0x0d, 0x20, b':', b'/', b'(', b'=', 0x7f]
+            let mut bad_n: Bytes = b"x-"
+            let bn_len = 1 + fuzz_below(mut rng, 16)
+            list.append(mut bad_n, fuzz_rand_tchar_lower(mut rng, bn_len))
+            let pos = 1 + fuzz_below(mut rng, list.len(bad_n) - 1)
+            bad_n[pos] = bad_chars[fuzz_below(mut rng, 10)]
+            hpack.push(mut f, bad_n, b"v", false)
+        } else if inject == 13 {
+            // NUL / CR / LF injected at random position in value.
+            let bv_len = 1 + fuzz_below(mut rng, 34)
+            let mut bad_v = fuzz_rand_valid_val(mut rng, bv_len)
+            let ctl: Inline[u8, 3] = [0x00, 0x0a, 0x0d]
+            let pos = fuzz_below(mut rng, list.len(bad_v))
+            bad_v[pos] = ctl[fuzz_below(mut rng, 3)]
+            hpack.push(mut f, b"x-val", bad_v, false)
+        } else if inject == 14 {
+            // Leading or trailing SP or HTAB in value.
+            let ws: u8 = if fuzz_bool(mut rng) {
+                0x20
+            } else {
+                0x09
+            }
+            let core_len = fuzz_below(mut rng, 20)
+            let core = fuzz_rand_valid_val(mut rng, core_len)
+            let mut bad_v: Bytes = list.new()
+            if fuzz_bool(mut rng) {
+                list.push(mut bad_v, ws)
+                list.append(mut bad_v, core)
+            } else {
+                list.append(mut bad_v, core)
+                list.push(mut bad_v, ws)
+            }
+            hpack.push(mut f, b"x-ws", bad_v, false)
+        } else if inject == 15 {
+            // Forbidden connection-specific header.
+            hpack.push(mut f, forbidden_names[fuzz_below(mut rng, 5)], b"close", false)
+        } else if inject == 16 {
+            // TE != exact lowercase "trailers".
+            hpack.push(mut f, b"te", bad_te[fuzz_below(mut rng, 9)], false)
+        } else if inject == 17 {
+            // Conflicting content-length pair.
+            hpack.push(mut f, b"content-length", b"7", false)
+            hpack.push(mut f, b"content-length", b"8", false)
+        } else if inject == 18 {
+            // Host mismatching :authority.
+            hpack.push(mut f, b"host", b"evil-other.test", false)
+        } else if inject == 23 {
+            // Duplicate host headers.
+            hpack.push(mut f, b"host", auth, false)
+            hpack.push(mut f, b"host", auth, false)
+        }
+
+        // Split across HEADERS+CONTINUATION on 1/3 of cases and random chunks on 1/2.
+        let max_frame: u64 = if fuzz_below(mut rng, 3) == 0 {
+            12 + fuzz_below(mut rng, 24)
+        } else {
+            16384
+        }
+        let chunk: u64 = match fuzz_below(mut rng, 4) {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => 100000,
+        }
+        fuzz_check_req_head(
+            "smuggling fuzz case \(case_i) inject=\(inject)",
+            f,
+            false,
+            valid,
+            max_frame,
+            chunk,
+            mut rng,
+        )?
+    }
+
+    // 9. Randomized response-head validation fuzz loop (Client role, 150 cases).
+    let ok_statuses: Inline[Bytes, 6] = [b"200", b"201", b"204", b"301", b"404", b"503"]
+    let bad_statuses: Inline[Bytes, 7] = [b"", b"99", b"099", b"101", b"2000", b"2o0", b"abc"]
+    for case_i in 0u64 .. 150 {
+        let mut f = result.unwrap(hpack.fields(512, 24))
+        let inject = fuzz_below(mut rng, 12)
+        let valid = inject < 3
+        if inject == 3 {
+            // Missing :status.
+            hpack.push(mut f, b"content-type", b"text/plain", false)
+        } else if inject == 4 {
+            // Duplicate :status.
+            hpack.push(mut f, b":status", b"200", false)
+            hpack.push(mut f, b":status", b"200", false)
+        } else if inject == 5 {
+            // Invalid :status value.
+            hpack.push(mut f, b":status", bad_statuses[fuzz_below(mut rng, 7)], false)
+        } else if inject == 6 {
+            // Out-of-order :status after regular header.
+            hpack.push(mut f, b"x-a", b"1", false)
+            hpack.push(mut f, b":status", b"200", false)
+        } else {
+            hpack.push(mut f, b":status", ok_statuses[fuzz_below(mut rng, 6)], false)
+            if inject == 7 {
+                // Request-side pseudo-header on response.
+                hpack.push(mut f, b":method", b"GET", false)
+            }
+        }
+        let n_extra = fuzz_below(mut rng, 4)
+        for _ in 0u64 .. n_extra {
+            let mut rn: Bytes = b"x-"
+            let rn_len = 1 + fuzz_below(mut rng, 16)
+            list.append(mut rn, fuzz_rand_tchar_lower(mut rng, rn_len))
+            let rv_len = fuzz_below(mut rng, 20)
+            let rv = fuzz_rand_valid_val(mut rng, rv_len)
+            hpack.push(mut f, rn, rv, false)
+        }
+        if inject == 8 {
+            hpack.push(mut f, b"X-Upper", b"1", false)
+        } else if inject == 9 {
+            hpack.push(mut f, forbidden_names[fuzz_below(mut rng, 5)], b"close", false)
+        } else if inject == 10 {
+            hpack.push(mut f, b"te", bad_te[fuzz_below(mut rng, 9)], false)
+        } else if inject == 11 {
+            hpack.push(mut f, b"x-bad", b"a\r\nb", false)
+        }
+        fuzz_check_resp_head("resp smuggling fuzz \(case_i) inject=\(inject)", f, true, valid)?
+    }
+    Ok(())
+}
+
+fn fuzz_check_conn_err(
+    label: String,
+    role: h2.Role,
+    wire: Bytes,
+    want: h2.Code,
+    mut rng: u64,
+) -> Result[(), String] {
+    for mode in 0u64 .. 3 {
+        let mut fe = if role == Server {
+            fuzz_server_ready(h2.limits())
+        } else {
+            fuzz_client_ready(h2.limits())
+        }
+        let chunk: u64 = match mode {
+            0 => 1000000,
+            1 => 1,
+            _ => 0,
+        }
+        fuzz_feed_chunks(mut fe, wire, chunk, mut rng)?
+        match fe.err {
+            Some(e) if e.code == want => {},
+            Some(
+                e,
+            ) => return fail(
+                label, "mode \(mode): got conn code \(h2.code_wire(e.code)), want \(h2.code_wire(want))",
+            ),
+            None => return fail(
+                label, "mode \(mode): expected conn error \(h2.code_wire(want)), got none",
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn fuzz_check_stream_err(
+    label: String,
+    wire: Bytes,
+    stream: u32,
+    want: h2.Code,
+    mut rng: u64,
+) -> Result[(), String] {
+    for mode in 0u64 .. 2 {
+        let mut fe = fuzz_server_ready(h2.limits())
+        let from = list.len(fe.out)
+        let chunk: u64 = if mode == 0 {
+            1000000
+        } else {
+            2
+        }
+        fuzz_feed_chunks(mut fe, wire, chunk, mut rng)?
+        if let Some(e) = fe.err {
+            return fail(label, "expected stream error, got conn error \(h2.code_wire(e.code))")
+        }
+        let mut ok = false
+        for ev in fe.events {
+            if let StreamError(stream: s, code, ..) = ev {
+                if s == stream && code == want {
+                    ok = true
+                }
+            }
+        }
+        if !ok || fuzz_rst_code(fe.out, from, stream) != Some(h2.code_wire(want)) {
+            return fail(label, "mode \(mode): missing StreamError/RST_STREAM \(h2.code_wire(want))")
+        }
+    }
+    Ok(())
+}
+
+fn fuzz_event_tag(ev: engine.Event) -> u64 {
+    match ev {
+        NeedMore => 0,
+        Ignored => 1,
+        PeerSettings => 2,
+        SettingsAcked => 3,
+        Head(stream, end_stream) => 100
+            + int.widen(stream) * 2
+            + if end_stream {
+                1
+            } else {
+                0
+            },
+        Informational(stream) => 200 + int.widen(stream),
+        Trailers(stream) => 300 + int.widen(stream),
+        Data(stream, end_stream, ..) => 400
+            + int.widen(stream) * 2
+            + if end_stream {
+                1
+            } else {
+                0
+            },
+        PeerReset(stream, code) => 500 + int.widen(stream) * 16 + int.widen(h2.code_wire(code)),
+        StreamError(
+            stream,
+            code,
+            ..,
+        ) => 600 + int.widen(stream) * 16 + int.widen(h2.code_wire(code)),
+        Writable(stream) => 700 + int.widen(stream),
+        Pong(_) => 800,
+        PeerPing => 801,
+        GoAway(
+            last_stream,
+            code,
+        ) => 900 + int.widen(last_stream) * 16 + int.widen(h2.code_wire(code)),
+        Unprocessed(stream) => 1000 + int.widen(stream),
+        PriorityUpdate(stream, ..) => 1100 + int.widen(stream),
+    }
+}
+
+fn fuzz_trace_sig(fe: FuzzEngine) -> (Option[engine.ConnError], List[u64]) {
+    // Collapse consecutive non-terminal Data chunks on the same stream since chunking splits
+    // DATA delivery into sub-slices while preserving exact byte stream & end_stream semantics.
+    let mut sig: List[u64] = list.new()
+    let mut in_data: Option[u32] = None
+    for ev in fe.events {
+        match ev {
+            Data(stream, end_stream, ..) => {
+                if in_data != Some(stream) {
+                    list.push(mut sig, 400 + int.widen(stream) * 2)
+                    in_data = Some(stream)
+                }
+                if end_stream {
+                    list.push(mut sig, 401 + int.widen(stream) * 2)
+                    in_data = None
+                }
+            },
+            other => {
+                in_data = None
+                list.push(mut sig, fuzz_event_tag(other))
+            },
+        }
+    }
+    (fe.err, take sig)
+}
+
+/// Randomized arbitrary-byte & RFC 9113/9218 boundary frame-decoder fuzz law:
+/// - 2,000 frame header codec fuzz checks (24-bit length, reserved-bit stripping, *_within)
+/// - Exact RFC boundary & error-code oracle across max-frame-size, padding, stream-ID 0 vs
+///   non-zero, reserved-bit toggling, CONTINUATION lockstep, PRIORITY self-dependency,
+///   WINDOW_UPDATE 0 & 0x7fffffff overflow, and SETTINGS invalid values
+/// - 2,000 arbitrary-byte and mutated-frame engine ingress fuzz streams (whole, 1-byte,
+///   2-byte, and random chunk splits) asserting zero panics/loops, chunk-split equivalence,
+///   and strict bounded memory.
+@test
+pub fn frame_decoder_and_engine_ingress_fuzz() -> Result[(), String] {
+    let mut rng: u64 = 0xc0ffee123456789bu64
+
+    // 1. Frame header codec fuzz (2,000 random headers + reserved-bit & offset invariance).
+    let mut buf: Bytes = list.new()
+    for i in 0u64 .. 2000 {
+        let len: u32 = int.narrow(fuzz_next(mut rng) & 0xffffff)
+        let kind = fuzz_byte(mut rng)
+        let flags = fuzz_byte(mut rng)
+        let raw_stream = fuzz_u32(mut rng)
+        let offset = fuzz_below(mut rng, 8)
+        list.clear(mut buf)
+        for _ in 0u64 .. offset {
+            list.push(mut buf, fuzz_byte(mut rng))
+        }
+        fuzz_put_raw_header(mut buf, len, kind, flags, raw_stream)
+        for _ in 0u64 .. fuzz_below(mut rng, 6) {
+            list.push(mut buf, fuzz_byte(mut rng))
+        }
+        let h = frame.read_header(buf, offset)
+        let want_stream = raw_stream & 0x7fffffff
+        if h.length != len || h.kind != kind || h.flags != flags || h.stream != want_stream {
+            return fail("header fuzz \(i)", "read_header mismatch")
+        }
+        let mut enc: Bytes = list.new()
+        frame.write_header(frame.Header(length: len, kind, flags, stream: raw_stream), mut enc)
+        if list.len(enc) != frame.HEADER_LEN || (enc[5] & 0x80) != 0 {
+            return fail("header fuzz \(i)", "write_header length or reserved bit wrong")
+        }
+        if frame.read_header(enc, 0) != h {
+            return fail("header fuzz \(i)", "write_header -> read_header round-trip mismatch")
+        }
+    }
+
+    // 2. Max-frame-size boundary overflows.
+    let mut w: Bytes = list.new()
+    fuzz_put_raw_header(mut w, 16385, frame.DATA, 0, 1)
+    fuzz_check_conn_err("max_frame_size + 1 on DATA", Server, w, FrameSize, mut rng)?
+    list.clear(mut w)
+    fuzz_put_raw_header(mut w, 0xffffff, frame.HEADERS, frame.END_HEADERS, 1)
+    fuzz_check_conn_err("max 24-bit frame length overflow", Server, w, FrameSize, mut rng)?
+    list.clear(mut w)
+    fuzz_put_raw_header(mut w, 16385, frame.PING, 0, 0)
+    fuzz_check_conn_err("max_frame_size + 1 on PING", Server, w, FrameSize, mut rng)?
+
+    // 3. Padding >= payload length boundaries (DATA and HEADERS with/without PRIORITY_FLAG).
+    let req_block = fuzz_encode_block(fuzz_mk_fields([
+        (b":method", b"POST"),
+        (b":scheme", b"https"),
+        (b":path", b"/"),
+        (b":authority", b"example.test"),
+    ]))
+    list.clear(mut w)
+    fuzz_put_raw_frame(mut w, frame.HEADERS, frame.END_HEADERS, 1, req_block)
+    fuzz_put_raw_frame(mut w, frame.DATA, frame.PADDED, 1, b"")
+    fuzz_check_conn_err("DATA PADDED length 0", Server, w, FrameSize, mut rng)?
+
+    list.clear(mut w)
+    fuzz_put_raw_frame(mut w, frame.HEADERS, frame.END_HEADERS, 1, req_block)
+    fuzz_put_raw_frame(mut w, frame.DATA, frame.PADDED, 1, b"\x01")
+    fuzz_check_conn_err("DATA PADDED pad==len==1", Server, w, Protocol, mut rng)?
+
+    list.clear(mut w)
+    fuzz_put_raw_frame(mut w, frame.HEADERS, frame.END_HEADERS, 1, req_block)
+    fuzz_put_raw_frame(mut w, frame.DATA, frame.PADDED, 1, b"\x05abcd")
+    fuzz_check_conn_err("DATA PADDED pad==len==5", Server, w, Protocol, mut rng)?
+
+    list.clear(mut w)
+    fuzz_put_raw_frame(mut w, frame.HEADERS, frame.END_HEADERS, 1, req_block)
+    fuzz_put_raw_frame(
+        mut w,
+        frame.DATA,
+        frame.PADDED | frame.END_STREAM,
+        1,
+        b"\x04\x00\x00\x00\x00",
+    )
+    let mut pad_ok = fuzz_server_ready(h2.limits())
+    fuzz_feed_chunks(mut pad_ok, w, 1, mut rng)?
+    if pad_ok.err != None {
+        return fail("DATA PADDED pad==len-1", "exact max valid padding refused")
+    }
+
+    list.clear(mut w)
+    fuzz_put_raw_frame(mut w, frame.HEADERS, frame.PADDED | frame.END_HEADERS, 1, b"")
+    fuzz_check_conn_err("HEADERS PADDED length 0", Server, w, FrameSize, mut rng)?
+
+    list.clear(mut w)
+    fuzz_put_raw_frame(mut w, frame.HEADERS, frame.PADDED | frame.END_HEADERS, 1, b"\x01")
+    fuzz_check_conn_err("HEADERS PADDED pad==len==1", Server, w, Protocol, mut rng)?
+
+    list.clear(mut w)
+    fuzz_put_raw_frame(
+        mut w,
+        frame.HEADERS,
+        frame.PADDED | frame.PRIORITY_FLAG | frame.END_HEADERS,
+        1,
+        b"\x00\x00\x00\x00\x00",
+    )
+    fuzz_check_conn_err("HEADERS PADDED|PRIORITY length 5 < 6", Server, w, FrameSize, mut rng)?
+
+    list.clear(mut w)
+    fuzz_put_raw_frame(
+        mut w,
+        frame.HEADERS,
+        frame.PADDED | frame.PRIORITY_FLAG | frame.END_HEADERS,
+        1,
+        b"\x01\x00\x00\x00\x00\x00",
+    )
+    fuzz_check_conn_err("HEADERS PADDED|PRIORITY pad > len-6", Server, w, Protocol, mut rng)?
+
+    list.clear(mut w)
+    fuzz_put_raw_frame(
+        mut w,
+        frame.HEADERS,
+        frame.PRIORITY_FLAG | frame.END_HEADERS,
+        1,
+        b"\x00\x00\x00\x00",
+    )
+    fuzz_check_conn_err("HEADERS PRIORITY length 4 < 5", Server, w, FrameSize, mut rng)?
+
+    // 4. Stream-ID 0 vs non-zero and role parity violations.
+    let stream_only: Inline[
+        (u8, Bytes),
+        5,
+    ] = [
+        (frame.DATA, b"a"),
+        (frame.HEADERS, clone(req_block)),
+        (frame.PRIORITY, b"\x00\x00\x00\x00\x0f"),
+        (frame.RST_STREAM, b"\x00\x00\x00\x00"),
+        (frame.CONTINUATION, b"\x82"),
+    ]
+    for i in 0u64 .. 5 {
+        let (k, pay) = stream_only[i]
+        list.clear(mut w)
+        fuzz_put_raw_frame(mut w, k, 0, 0, pay)
+        fuzz_check_conn_err("stream-0 violation kind \(k)", Server, w, Protocol, mut rng)?
+    }
+    let conn_only: Inline[
+        (u8, u8, Bytes),
+        6,
+    ] = [
+        (frame.SETTINGS, 0, b""),
+        (frame.SETTINGS, frame.ACK, b""),
+        (frame.PING, 0, b"\x01\x02\x03\x04\x05\x06\x07\x08"),
+        (frame.PING, frame.ACK, b"\x01\x02\x03\x04\x05\x06\x07\x08"),
+        (frame.GOAWAY, 0, b"\x00\x00\x00\x00\x00\x00\x00\x00"),
+        (frame.PRIORITY_UPDATE, 0, b"\x00\x00\x00\x01u=1"),
+    ]
+    for i in 0u64 .. 6 {
+        let (k, fl, pay) = conn_only[i]
+        list.clear(mut w)
+        fuzz_put_raw_frame(mut w, k, fl, 1, pay)
+        fuzz_check_conn_err("non-zero stream violation kind \(k)", Server, w, Protocol, mut rng)?
+    }
+    // Even stream IDs rejected on Server; PUSH_PROMISE & PRIORITY_UPDATE rejected on Client.
+    list.clear(mut w)
+    fuzz_put_raw_frame(mut w, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 2, req_block)
+    fuzz_check_conn_err("server even stream HEADERS", Server, w, Protocol, mut rng)?
+    list.clear(mut w)
+    fuzz_put_raw_frame(mut w, frame.PRIORITY_UPDATE, 0, 0, b"\x00\x00\x00\x02u=1")
+    fuzz_check_conn_err("server even stream PRIORITY_UPDATE", Server, w, Protocol, mut rng)?
+    list.clear(mut w)
+    fuzz_put_raw_frame(mut w, frame.PUSH_PROMISE, frame.END_HEADERS, 1, b"\x00\x00\x00\x02\x82")
+    fuzz_check_conn_err("client PUSH_PROMISE", Client, w, Protocol, mut rng)?
+    list.clear(mut w)
+    fuzz_put_raw_frame(mut w, frame.PRIORITY_UPDATE, 0, 0, b"\x00\x00\x00\x01u=1")
+    fuzz_check_conn_err("client PRIORITY_UPDATE", Client, w, Protocol, mut rng)?
+
+    // 5. Reserved-bit (0x80000000) toggling invariance on wire ingress.
+    for bit31 in [0u32, 0x80000000u32] {
+        let mut fe = fuzz_server_ready(h2.limits())
+        let mut rw: Bytes = list.new()
+        let split = list.len(req_block) / 2
+        fuzz_put_raw_frame(mut rw, frame.HEADERS, 0, 1u32 | bit31, list.slice(req_block, 0, split))
+        fuzz_put_raw_frame(
+            mut rw,
+            frame.CONTINUATION,
+            frame.END_HEADERS,
+            1u32 | bit31,
+            list.slice(req_block, split, list.len(req_block)),
+        )
+        fuzz_put_raw_frame(mut rw, frame.DATA, frame.END_STREAM, 1u32 | bit31, b"hello")
+        let mut wu: Bytes = list.new()
+        list.put_word_be(mut wu, 64u32 | bit31)
+        fuzz_put_raw_frame(mut rw, frame.WINDOW_UPDATE, 0, 0u32 | bit31, wu)
+        fuzz_put_raw_frame(mut rw, frame.PING, 0, 0u32 | bit31, b"12345678")
+        fuzz_put_raw_frame(mut rw, frame.SETTINGS, 0, 0u32 | bit31, b"")
+        let mut pu: Bytes = list.new()
+        list.put_word_be(mut pu, 3u32 | bit31)
+        list.append(mut pu, b"u=1")
+        fuzz_put_raw_frame(mut rw, frame.PRIORITY_UPDATE, 0, 0u32 | bit31, pu)
+        let mut ga: Bytes = list.new()
+        list.put_word_be(mut ga, 1u32 | bit31)
+        list.put_word_be(mut ga, 0u32)
+        fuzz_put_raw_frame(mut rw, frame.GOAWAY, 0, 0u32 | bit31, ga)
+        fuzz_feed_chunks(mut fe, rw, 2, mut rng)?
+        if fe.err != None {
+            return fail("reserved bit \(bit31)", "valid frames with reserved bit set failed")
+        }
+        let mut saw_head = false
+        let mut saw_data = false
+        let mut saw_ga = false
+        for ev in fe.events {
+            match ev {
+                Head(stream: 1, ..) => {
+                    saw_head = true
+                },
+                Data(stream: 1, end_stream: true, ..) => {
+                    saw_data = true
+                },
+                GoAway(last_stream: 1, code: NoError) => {
+                    saw_ga = true
+                },
+                _ => {},
+            }
+        }
+        if !saw_head || !saw_data || !saw_ga {
+            return fail("reserved bit \(bit31)", "missing expected events")
+        }
+    }
+
+    // 6. CONTINUATION interleaving, wrong stream, unsolicited, and missing END_HEADERS.
+    let interleave_kinds: Inline[
+        (u8, u32, Bytes),
+        11,
+    ] = [
+        (frame.DATA, 1, b"x"),
+        (frame.HEADERS, 3, clone(req_block)),
+        (frame.PRIORITY, 1, b"\x00\x00\x00\x00\x0f"),
+        (frame.RST_STREAM, 1, b"\x00\x00\x00\x08"),
+        (frame.SETTINGS, 0, b""),
+        (frame.PUSH_PROMISE, 1, b"\x00\x00\x00\x02\x82"),
+        (frame.PING, 0, b"12345678"),
+        (frame.GOAWAY, 0, b"\x00\x00\x00\x00\x00\x00\x00\x00"),
+        (frame.WINDOW_UPDATE, 0, b"\x00\x00\x00\x01"),
+        (frame.PRIORITY_UPDATE, 0, b"\x00\x00\x00\x03u=1"),
+        (0xfe, 0, b"abc"),
+    ]
+    for i in 0u64 .. 11 {
+        let (k, s, pay) = interleave_kinds[i]
+        list.clear(mut w)
+        fuzz_put_raw_frame(mut w, frame.HEADERS, 0, 1, b"\x82")
+        fuzz_put_raw_frame(mut w, k, 0, s, pay)
+        fuzz_check_conn_err(
+            "CONTINUATION interleaved with kind \(k)",
+            Server,
+            w,
+            Protocol,
+            mut rng,
+        )?
+    }
+    // Wrong stream on CONTINUATION.
+    list.clear(mut w)
+    fuzz_put_raw_frame(mut w, frame.HEADERS, 0, 1, b"\x82")
+    fuzz_put_raw_frame(mut w, frame.CONTINUATION, frame.END_HEADERS, 3, b"\x86\x84")
+    fuzz_check_conn_err("CONTINUATION wrong stream 3", Server, w, Protocol, mut rng)?
+    // Unsolicited CONTINUATION.
+    list.clear(mut w)
+    fuzz_put_raw_frame(mut w, frame.CONTINUATION, frame.END_HEADERS, 1, b"\x82")
+    fuzz_check_conn_err("unsolicited CONTINUATION", Server, w, Protocol, mut rng)?
+    // Extra CONTINUATION after END_HEADERS.
+    list.clear(mut w)
+    fuzz_put_raw_frame(mut w, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 1, req_block)
+    fuzz_put_raw_frame(mut w, frame.CONTINUATION, frame.END_HEADERS, 1, b"\x82")
+    fuzz_check_conn_err("CONTINUATION after END_HEADERS", Server, w, Protocol, mut rng)?
+    // Missing END_HEADERS leaves engine cleanly in OpenHeaderBlock with zero Head emitted.
+    let mut open_fe = fuzz_server_ready(h2.limits())
+    list.clear(mut w)
+    fuzz_put_raw_frame(mut w, frame.HEADERS, 0, 1, b"\x82")
+    fuzz_put_raw_frame(mut w, frame.CONTINUATION, 0, 1, b"\x86")
+    fuzz_feed_chunks(mut open_fe, w, 1, mut rng)?
+    if open_fe.err != None
+        || engine.head_state(open_fe.c) != OpenHeaderBlock
+        || list.len(open_fe.events) != 0 {
+        return fail("missing END_HEADERS", "bad state for incomplete header block")
+    }
+
+    // 7. PRIORITY self-dependency (exclusive 0 and 1, PRIORITY and HEADERS+PRIORITY) & length.
+    for excl in [0u32, 0x80000000u32] {
+        list.clear(mut w)
+        let mut p5: Bytes = list.new()
+        list.put_word_be(mut p5, 1u32 | excl)
+        list.push(mut p5, 16)
+        fuzz_put_raw_frame(mut w, frame.PRIORITY, 0, 1, p5)
+        fuzz_check_stream_err("PRIORITY self-dep excl=\(excl)", w, 1, Protocol, mut rng)?
+
+        list.clear(mut w)
+        let mut hp: Bytes = list.new()
+        list.put_word_be(mut hp, 1u32 | excl)
+        list.push(mut hp, 16)
+        list.append(mut hp, req_block)
+        fuzz_put_raw_frame(
+            mut w,
+            frame.HEADERS,
+            frame.PRIORITY_FLAG | frame.END_HEADERS | frame.END_STREAM,
+            1,
+            hp,
+        )
+        fuzz_check_stream_err("HEADERS+PRIORITY self-dep excl=\(excl)", w, 1, Protocol, mut rng)?
+
+        list.clear(mut w)
+        let mut hpp: Bytes = list.new()
+        list.push(mut hpp, 2)
+        list.put_word_be(mut hpp, 1u32 | excl)
+        list.push(mut hpp, 16)
+        list.append(mut hpp, req_block)
+        list.push(mut hpp, 0)
+        list.push(mut hpp, 0)
+        fuzz_put_raw_frame(
+            mut w,
+            frame.HEADERS,
+            frame.PADDED | frame.PRIORITY_FLAG | frame.END_HEADERS | frame.END_STREAM,
+            1,
+            hpp,
+        )
+        fuzz_check_stream_err("HEADERS+PADDED+PRIORITY self-dep", w, 1, Protocol, mut rng)?
+    }
+    for bad_len in [0u64, 1u64, 4u64, 6u64, 12u64] {
+        list.clear(mut w)
+        fuzz_put_raw_frame(mut w, frame.PRIORITY, 0, 1, list.filled(bad_len, 0u8))
+        fuzz_check_stream_err("PRIORITY bad len \(bad_len)", w, 1, FrameSize, mut rng)?
+    }
+
+    // 8. WINDOW_UPDATE zero increment (including reserved-bit-only 0x80000000), length != 4,
+    //    and exact 0x7fffffff boundary + overflow on stream 0 and live stream.
+    for bad_len in [0u64, 1u64, 3u64, 5u64, 8u64] {
+        list.clear(mut w)
+        fuzz_put_raw_frame(mut w, frame.WINDOW_UPDATE, 0, 0, list.filled(bad_len, 0u8))
+        fuzz_check_conn_err("WINDOW_UPDATE bad len \(bad_len)", Server, w, FrameSize, mut rng)?
+    }
+    for zero_inc in [0u32, 0x80000000u32] {
+        list.clear(mut w)
+        let mut z4: Bytes = list.new()
+        list.put_word_be(mut z4, zero_inc)
+        fuzz_put_raw_frame(mut w, frame.WINDOW_UPDATE, 0, 0, z4)
+        fuzz_check_conn_err("WINDOW_UPDATE conn zero \(zero_inc)", Server, w, Protocol, mut rng)?
+
+        list.clear(mut w)
+        fuzz_put_raw_frame(mut w, frame.HEADERS, frame.END_HEADERS, 1, req_block)
+        fuzz_put_raw_frame(mut w, frame.WINDOW_UPDATE, 0, 1, z4)
+        fuzz_check_stream_err("WINDOW_UPDATE stream zero \(zero_inc)", w, 1, Protocol, mut rng)?
+    }
+    // Exact max window (65535 + 2147418112 == 0x7fffffff) succeeds; +1 overflows!
+    let exact_inc: u32 = 2147483647 - 65535
+    let mut wu_edge = fuzz_server_ready(h2.limits())
+    list.clear(mut w)
+    fuzz_put_raw_frame(mut w, frame.HEADERS, frame.END_HEADERS, 1, req_block)
+    frame.write_window_update(0, exact_inc, mut w)
+    frame.write_window_update(1, exact_inc, mut w)
+    fuzz_feed(mut wu_edge, w)?
+    if wu_edge.err != None || engine.send_room(wu_edge.c, wu_edge.pool, 1) != 2147483647 {
+        return fail("WINDOW_UPDATE exact 0x7fffffff", "boundary increment failed")
+    }
+    list.clear(mut w)
+    frame.write_window_update(1, 1, mut w)
+    let from_wu = list.len(wu_edge.out)
+    fuzz_feed(mut wu_edge, w)?
+    if wu_edge.err != None || fuzz_rst_code(wu_edge.out, from_wu, 1) != Some(0x3) {
+        return fail("WINDOW_UPDATE stream 0x7fffffff + 1", "missing stream FLOW_CONTROL_ERROR")
+    }
+    list.clear(mut w)
+    frame.write_window_update(0, 1, mut w)
+    fuzz_feed(mut wu_edge, w)?
+    match wu_edge.err {
+        Some(e) if e.code == FlowControl => {},
+        _ => return fail("WINDOW_UPDATE conn 0x7fffffff + 1", "missing conn FLOW_CONTROL_ERROR"),
+    }
+
+    // 9. SETTINGS invalid values, framing errors, and unknown IDs ignored cleanly.
+    for bad_ack_len in [1u64, 6u64] {
+        list.clear(mut w)
+        fuzz_put_raw_frame(mut w, frame.SETTINGS, frame.ACK, 0, list.filled(bad_ack_len, 0u8))
+        fuzz_check_conn_err(
+            "SETTINGS ACK non-zero len \(bad_ack_len)",
+            Server,
+            w,
+            FrameSize,
+            mut rng,
+        )?
+    }
+    for bad_s_len in [1u64, 2u64, 3u64, 4u64, 5u64, 7u64, 11u64] {
+        list.clear(mut w)
+        fuzz_put_raw_frame(mut w, frame.SETTINGS, 0, 0, list.filled(bad_s_len, 0u8))
+        fuzz_check_conn_err("SETTINGS len % 6 != 0 (\(bad_s_len))", Server, w, FrameSize, mut rng)?
+    }
+    // ENABLE_PUSH: 2, 3, 0xffffffff on Server -> Protocol; 1, 2, 0xffffffff on Client -> Protocol.
+    for v in [2u32, 3u32, 0xffffffffu32] {
+        list.clear(mut w)
+        frame.write_settings([(frame.SETTINGS_ENABLE_PUSH, v)], mut w)
+        fuzz_check_conn_err("server ENABLE_PUSH=\(v)", Server, w, Protocol, mut rng)?
+    }
+    for v in [1u32, 2u32, 0xffffffffu32] {
+        list.clear(mut w)
+        frame.write_settings([(frame.SETTINGS_ENABLE_PUSH, v)], mut w)
+        fuzz_check_conn_err("client ENABLE_PUSH=\(v)", Client, w, Protocol, mut rng)?
+    }
+    // INITIAL_WINDOW_SIZE > 2^31 - 1 -> FlowControl.
+    for v in [0x80000000u32, 0x80000001u32, 0xffffffffu32] {
+        list.clear(mut w)
+        frame.write_settings([(frame.SETTINGS_INITIAL_WINDOW_SIZE, v)], mut w)
+        fuzz_check_conn_err("INITIAL_WINDOW_SIZE=\(v)", Server, w, FlowControl, mut rng)?
+    }
+    // MAX_FRAME_SIZE < 16384 or > 16777215 -> Protocol.
+    for v in [0u32, 1u32, 16383u32, 16777216u32, 0xffffffffu32] {
+        list.clear(mut w)
+        frame.write_settings([(frame.SETTINGS_MAX_FRAME_SIZE, v)], mut w)
+        fuzz_check_conn_err("MAX_FRAME_SIZE=\(v)", Server, w, Protocol, mut rng)?
+    }
+    // NO_RFC7540_PRIORITIES > 1 -> Protocol.
+    for v in [2u32, 0xffffffffu32] {
+        list.clear(mut w)
+        frame.write_settings([(frame.SETTINGS_NO_RFC7540_PRIORITIES, v)], mut w)
+        fuzz_check_conn_err("NO_RFC7540_PRIORITIES=\(v)", Server, w, Protocol, mut rng)?
+    }
+    // Valid boundary SETTINGS + unknown identifiers must succeed cleanly.
+    let mut s_ok = fuzz_server_ready(h2.limits())
+    list.clear(mut w)
+    frame.write_settings(
+        [
+            (frame.SETTINGS_ENABLE_PUSH, 1),
+            (frame.SETTINGS_ENABLE_PUSH, 0),
+            (frame.SETTINGS_INITIAL_WINDOW_SIZE, 0),
+            (frame.SETTINGS_INITIAL_WINDOW_SIZE, 0x7fffffff),
+            (frame.SETTINGS_MAX_FRAME_SIZE, 16384),
+            (frame.SETTINGS_MAX_FRAME_SIZE, 16777215),
+            (frame.SETTINGS_NO_RFC7540_PRIORITIES, 1),
+            (0x0000, 0xdeadbeef),
+            (0x0007, 42),
+            (0xffff, 0xffffffff),
+        ],
+        mut w,
+    )
+    fuzz_feed_chunks(mut s_ok, w, 1, mut rng)?
+    if s_ok.err != None
+        || engine.peer_settings(s_ok.c).max_frame_size != 16777215
+        || engine.peer_settings(s_ok.c).initial_window_size != 0x7fffffff
+        || !engine.peer_settings(s_ok.c).no_rfc7540_priorities {
+        return fail("valid boundary SETTINGS", "settings were not applied accurately")
+    }
+    // Fixed-length violations for RST_STREAM, PING, GOAWAY, PRIORITY_UPDATE.
+    for bad_len in [0u64, 3u64, 5u64] {
+        list.clear(mut w)
+        fuzz_put_raw_frame(mut w, frame.RST_STREAM, 0, 1, list.filled(bad_len, 0u8))
+        fuzz_check_conn_err("RST_STREAM bad len \(bad_len)", Server, w, FrameSize, mut rng)?
+    }
+    for bad_len in [0u64, 7u64, 9u64] {
+        list.clear(mut w)
+        fuzz_put_raw_frame(mut w, frame.PING, 0, 0, list.filled(bad_len, 0u8))
+        fuzz_check_conn_err("PING bad len \(bad_len)", Server, w, FrameSize, mut rng)?
+    }
+    for bad_len in [0u64, 4u64, 7u64] {
+        list.clear(mut w)
+        fuzz_put_raw_frame(mut w, frame.GOAWAY, 0, 0, list.filled(bad_len, 0u8))
+        fuzz_check_conn_err("GOAWAY bad len \(bad_len)", Server, w, FrameSize, mut rng)?
+    }
+    for bad_len in [0u64, 1u64, 3u64] {
+        list.clear(mut w)
+        fuzz_put_raw_frame(mut w, frame.PRIORITY_UPDATE, 0, 0, list.filled(bad_len, 0u8))
+        fuzz_check_conn_err("PRIORITY_UPDATE bad len \(bad_len)", Server, w, FrameSize, mut rng)?
+    }
+
+    // 10. Arbitrary-byte & mutated-frame engine ingress fuzzing (2,000 cases):
+    //     reuses a single pre-funded pool + scratch and checks strict memory bounds,
+    //     zero panics/infinite loops, and chunk-split equivalence.
+    let l = h2.limits()
+    let max_retained = engine.reservation(l) + engine.active_reservation(l)
+    let mut shared_pool = result.unwrap(engine.connection_pool(l))
+    let mut shared_scratch = result.unwrap(engine.scratch(l))
+    let mut out_buf: Bytes = list.with_capacity(262144)
+
+    // 10a. 400 raw preface/byte-stream fuzz cases (both roles, arbitrary lengths 1..128).
+    for case_i in 0u64 .. 400 {
+        let role: h2.Role = if case_i % 2 == 0 {
+            Server
+        } else {
+            Client
+        }
+        let n = 1 + fuzz_below(mut rng, 128)
+        let mut raw_in: Bytes = list.new()
+        if case_i % 4 == 0 && role == Server {
+            // Near-preface mutation: valid prefix with 1 byte flipped or truncated.
+            let pref = string.as_bytes(frame.PREFACE)
+            let take_n = 1 + fuzz_below(mut rng, 24)
+            list.append(mut raw_in, list.slice(pref, 0, take_n))
+            if fuzz_bool(mut rng) {
+                let fp = fuzz_below(mut rng, take_n)
+                raw_in[fp] = raw_in[fp] ^ 0x01
+            }
+        }
+        while list.len(raw_in) < n {
+            list.push(mut raw_in, fuzz_byte(mut rng))
+        }
+        list.clear(mut out_buf)
+        let mut c = result.unwrap(engine.new(role, l, shared_pool))
+        engine.start(mut c, mut out_buf)
+        let mut pos: u64 = 0
+        while pos < list.len(raw_in) {
+            let step = 1 + fuzz_below(mut rng, 9)
+            let end = if pos + step < list.len(raw_in) {
+                pos + step
+            } else {
+                list.len(raw_in)
+            }
+            let slice = list.slice(raw_in, pos, end)
+            let mut at: u64 = 0
+            let mut steps: u64 = 0
+            let mut died = false
+            loop {
+                if steps > list.len(slice) + 64 {
+                    engine.discard_streams(mut c, mut shared_pool)
+                    return fail("raw preface fuzz \(case_i)", "infinite loop")
+                }
+                steps += 1
+                match engine.receive(
+                    mut c,
+                    mut shared_pool,
+                    slice,
+                    mut at,
+                    mut shared_scratch,
+                    mut out_buf,
+                ) {
+                    Ok(NeedMore) => break,
+                    Ok(_) => {},
+                    Error(_) => {
+                        died = true
+                        break
+                    },
+                }
+                engine.drained(mut c)
+            }
+            if engine.retained_bytes(c) > max_retained {
+                engine.discard_streams(mut c, mut shared_pool)
+                return fail("raw preface fuzz \(case_i)", "retained_bytes exceeded active bound")
+            }
+            if died {
+                break
+            }
+            pos = end
+        }
+        engine.discard_streams(mut c, mut shared_pool)
+    }
+
+    // 10b. 800 post-handshake pure random byte streams (bounded allocation check on a subset).
+    let mut handshake_bytes: Bytes = list.new()
+    list.append(mut handshake_bytes, string.as_bytes(frame.PREFACE))
+    frame.write_settings(list.new(), mut handshake_bytes)
+    frame.write_settings_ack(mut handshake_bytes)
+    for case_i in 0u64 .. 800 {
+        let n = 1 + fuzz_below(mut rng, 192)
+        let mut payload: Bytes = list.new()
+        for _ in 0u64 .. n {
+            list.push(mut payload, fuzz_byte(mut rng))
+        }
+        // Bias byte 0..1 to small frame lengths on half the runs so payloads actually execute.
+        if case_i % 2 == 0 && n >= 9 {
+            payload[0] = 0
+            payload[1] = 0
+            payload[2] = int.narrow(fuzz_below(mut rng, 48))
+            payload[3] = int.narrow(fuzz_below(mut rng, 18))
+        }
+        list.clear(mut out_buf)
+        let mut c = result.unwrap(engine.new(Server, l, shared_pool))
+        engine.start(mut c, mut out_buf)
+        let mut hat: u64 = 0
+        loop {
+            match engine.receive(
+                mut c,
+                mut shared_pool,
+                handshake_bytes,
+                mut hat,
+                mut shared_scratch,
+                mut out_buf,
+            ) {
+                Ok(NeedMore) => break,
+                Ok(_) => {},
+                Error(_) => break,
+            }
+        }
+        let chunk: u64 = match case_i % 4 {
+            0 => n,
+            1 => 1,
+            2 => 2,
+            _ => 1 + fuzz_below(mut rng, 17),
+        }
+        let mut pos: u64 = 0
+        while pos < n {
+            let end = if pos + chunk < n {
+                pos + chunk
+            } else {
+                n
+            }
+            let slice = list.slice(payload, pos, end)
+            let mut at: u64 = 0
+            let mut steps: u64 = 0
+            let mut died = false
+            loop {
+                if steps > list.len(slice) + 128 {
+                    engine.discard_streams(mut c, mut shared_pool)
+                    return fail("post-handshake random fuzz \(case_i)", "infinite loop")
+                }
+                steps += 1
+                match engine.receive(
+                    mut c,
+                    mut shared_pool,
+                    slice,
+                    mut at,
+                    mut shared_scratch,
+                    mut out_buf,
+                ) {
+                    Ok(NeedMore) => break,
+                    Ok(Data(stream, lo, hi, ..)) => {
+                        engine.consumed(mut c, mut shared_pool, stream, hi - lo)
+                    },
+                    Ok(_) => {},
+                    Error(_) => {
+                        died = true
+                        break
+                    },
+                }
+                engine.drained(mut c)
+            }
+            if engine.retained_bytes(c) > max_retained {
+                engine.discard_streams(mut c, mut shared_pool)
+                return fail("post-handshake random fuzz \(case_i)", "retained_bytes exceeded bound")
+            }
+            if died {
+                break
+            }
+            pos = end
+        }
+        engine.discard_streams(mut c, mut shared_pool)
+    }
+
+    // 10c. 800 structured-mutated multi-frame sequences with chunk-split equivalence check
+    //      (whole vs 2-byte vs random chunks) and strict bound-bytes check on adversarial batch.
+    for case_i in 0u64 .. 800 {
+        let mut wire: Bytes = list.new()
+        let n_frames = 1 + fuzz_below(mut rng, 7)
+        let mut next_sid: u32 = 1
+        for _ in 0u64 .. n_frames {
+            let pick = fuzz_below(mut rng, 12)
+            match pick {
+                0 => {
+                    // Valid HEADERS (sometimes padded, sometimes split with CONTINUATION).
+                    let sid = next_sid
+                    next_sid += 2
+                    let end_s = fuzz_bool(mut rng)
+                    let mut fl: u8 = if end_s {
+                        frame.END_STREAM
+                    } else {
+                        0
+                    }
+                    if fuzz_bool(mut rng) {
+                        let split = fuzz_below(mut rng, list.len(req_block) + 1)
+                        fuzz_put_raw_frame(
+                            mut wire,
+                            frame.HEADERS,
+                            fl,
+                            sid,
+                            list.slice(req_block, 0, split),
+                        )
+                        fuzz_put_raw_frame(
+                            mut wire,
+                            frame.CONTINUATION,
+                            frame.END_HEADERS,
+                            sid,
+                            list.slice(req_block, split, list.len(req_block)),
+                        )
+                    } else {
+                        fl = fl | frame.END_HEADERS
+                        fuzz_put_raw_frame(mut wire, frame.HEADERS, fl, sid, req_block)
+                    }
+                },
+                1 => {
+                    // DATA on open or random stream, optionally padded.
+                    let sid: u32 = if next_sid > 1 {
+                        1 + 2 * int.narrow(fuzz_below(mut rng, int.widen(next_sid / 2)))
+                    } else {
+                        1
+                    }
+                    let dlen = fuzz_below(mut rng, 32)
+                    let mut pay: Bytes = list.new()
+                    let padded = fuzz_bool(mut rng)
+                    if padded {
+                        let pad = fuzz_below(mut rng, 12)
+                        list.push(mut pay, int.narrow(pad))
+                        for _ in 0u64 .. dlen {
+                            list.push(mut pay, b'd')
+                        }
+                        for _ in 0u64 .. pad {
+                            list.push(mut pay, 0)
+                        }
+                    } else {
+                        for _ in 0u64 .. dlen {
+                            list.push(mut pay, b'd')
+                        }
+                    }
+                    let mut fl: u8 = if padded {
+                        frame.PADDED
+                    } else {
+                        0
+                    }
+                    if fuzz_bool(mut rng) {
+                        fl = fl | frame.END_STREAM
+                    }
+                    fuzz_put_raw_frame(mut wire, frame.DATA, fl, sid, pay)
+                },
+                2 => {
+                    // WINDOW_UPDATE (stream 0 or odd stream, random increment including 0/overflow).
+                    let sid: u32 = if fuzz_bool(mut rng) {
+                        0
+                    } else {
+                        1
+                    }
+                    let inc: u32 = match fuzz_below(mut rng, 4) {
+                        0 => 0,
+                        1 => 1 + int.narrow(fuzz_below(mut rng, 1024)),
+                        2 => 0x7fffffff,
+                        _ => fuzz_u32(mut rng),
+                    }
+                    let mut p4: Bytes = list.new()
+                    list.put_word_be(mut p4, inc)
+                    fuzz_put_raw_frame(mut wire, frame.WINDOW_UPDATE, 0, sid, p4)
+                },
+                3 => {
+                    // SETTINGS (valid or invalid parameter).
+                    let sid_param: u16 = int.narrow(1 + fuzz_below(mut rng, 10))
+                    let val = fuzz_u32(mut rng)
+                    frame.write_settings([(sid_param, val)], mut wire)
+                },
+                4 => {
+                    // PING (valid or wrong length).
+                    let plen = if fuzz_bool(mut rng) {
+                        8u64
+                    } else {
+                        fuzz_below(mut rng, 12)
+                    }
+                    fuzz_put_raw_frame(
+                        mut wire,
+                        frame.PING,
+                        if fuzz_bool(mut rng) {
+                            frame.ACK
+                        } else {
+                            0
+                        },
+                        0,
+                        list.filled(plen, 0x55u8),
+                    )
+                },
+                5 => {
+                    // PRIORITY (valid, self-dep, or wrong length).
+                    let sid: u32 = 1
+                    let dep: u32 = if fuzz_bool(mut rng) {
+                        1
+                    } else {
+                        3
+                    }
+                    let mut p5: Bytes = list.new()
+                    list.put_word_be(mut p5, dep)
+                    list.push(mut p5, 10)
+                    fuzz_put_raw_frame(mut wire, frame.PRIORITY, 0, sid, p5)
+                },
+                6 => {
+                    // RST_STREAM on stream 1 or idle stream.
+                    let sid: u32 = if fuzz_bool(mut rng) {
+                        1
+                    } else {
+                        99
+                    }
+                    frame.write_rst_stream(sid, 0x8, mut wire)
+                },
+                7 => {
+                    // PRIORITY_UPDATE (valid or invalid).
+                    let target: u32 = int.narrow(fuzz_below(mut rng, 6))
+                    let mut pu: Bytes = list.new()
+                    list.put_word_be(mut pu, target)
+                    list.append(mut pu, b"u=2, i")
+                    fuzz_put_raw_frame(mut wire, frame.PRIORITY_UPDATE, 0, 0, pu)
+                },
+                8 => {
+                    // Unknown extension frame type.
+                    let ext: u8 = int.narrow(0x11 + fuzz_below(mut rng, 32))
+                    fuzz_put_raw_frame(mut wire, ext, fuzz_byte(mut rng), 0, b"ext")
+                },
+                9 => {
+                    // Mutated HEADERS with bad HPACK bytes.
+                    let sid = next_sid
+                    next_sid += 2
+                    let mut bad_blk: Bytes = list.new()
+                    for _ in 0u64 .. 1 + fuzz_below(mut rng, 12) {
+                        list.push(mut bad_blk, fuzz_byte(mut rng))
+                    }
+                    fuzz_put_raw_frame(mut wire, frame.HEADERS, frame.END_HEADERS, sid, bad_blk)
+                },
+                10 => {
+                    // GOAWAY with arbitrary last_stream and debug.
+                    frame.write_goaway(int.narrow(fuzz_below(mut rng, 10)), 0, b"dbg", mut wire)
+                },
+                _ => {
+                    // Random header + small random payload (exercises padding/length/stream errors).
+                    let rlen = fuzz_below(mut rng, 20)
+                    let mut rpay: Bytes = list.new()
+                    for _ in 0u64 .. rlen {
+                        list.push(mut rpay, fuzz_byte(mut rng))
+                    }
+                    fuzz_put_raw_frame(
+                        mut wire,
+                        int.narrow(fuzz_below(mut rng, 18)),
+                        fuzz_byte(mut rng),
+                        fuzz_u32(mut rng) & 0x80000007,
+                        rpay,
+                    )
+                },
+            }
+        }
+        // Optional random truncation on 1/4 of sequences.
+        if case_i % 4 == 0 && list.len(wire) > 1 {
+            let cut = 1 + fuzz_below(mut rng, list.len(wire) - 1)
+            list.truncate(mut wire, cut)
+        }
+        // Chunk-split equivalence: whole vs 2-byte chunks vs random chunks must agree!
+        let mut fe_whole = fuzz_server_ready(l)
+        fuzz_feed(mut fe_whole, wire)?
+        let sig_whole = fuzz_trace_sig(fe_whole)
+
+        let mut fe_2 = fuzz_server_ready(l)
+        fuzz_feed_chunks(mut fe_2, wire, 2, mut rng)?
+        let sig_2 = fuzz_trace_sig(fe_2)
+
+        let mut fe_rand = fuzz_server_ready(l)
+        fuzz_feed_chunks(mut fe_rand, wire, 0, mut rng)?
+        let sig_rand = fuzz_trace_sig(fe_rand)
+
+        if sig_whole != sig_2 || sig_whole != sig_rand {
+            return fail(
+                "mutated frame fuzz \(case_i)",
+                "chunk-split divergence in engine events/error",
+            )
+        }
+    }
+
+    // 10d. Strict allocation-envelope verification over adversarial random inputs.
+    let budget = engine.reservation(l) + engine.active_reservation(l) + 4096
+    for trial in 0u64 .. 32 {
+        let mut adv: Bytes = clone(handshake_bytes)
+        for _ in 0u64 .. 96 {
+            list.push(mut adv, fuzz_byte(mut rng))
+        }
+        list.clear(mut out_buf)
+        let bounded = bound bytes budget {
+            let mut c = result.unwrap(engine.new(Server, l, shared_pool))
+            engine.start(mut c, mut out_buf)
+            let mut at: u64 = 0
+            loop {
+                match engine.receive(
+                    mut c,
+                    mut shared_pool,
+                    adv,
+                    mut at,
+                    mut shared_scratch,
+                    mut out_buf,
+                ) {
+                    Ok(NeedMore) => break,
+                    Ok(_) => {},
+                    Error(_) => break,
+                }
+                engine.drained(mut c)
+            }
+            engine.discard_streams(mut c, mut shared_pool)
+            true
+        }
+        if let Ok(true) = bounded {} else {
+            return fail(
+                "bounded fuzz trial \(trial)",
+                "exceeded engine reservation + active budget",
+            )
+        }
+    }
+    Ok(())
+}
+
+// Independent RFC 7541 Appendix A static table and dynamic-table reference model.
+fn hp_static_entry(index: u64) -> (Bytes, Bytes) {
+    match index {
+        1 => (b":authority", b""),
+        2 => (b":method", b"GET"),
+        3 => (b":method", b"POST"),
+        4 => (b":path", b"/"),
+        5 => (b":path", b"/index.html"),
+        6 => (b":scheme", b"http"),
+        7 => (b":scheme", b"https"),
+        8 => (b":status", b"200"),
+        9 => (b":status", b"204"),
+        10 => (b":status", b"206"),
+        11 => (b":status", b"304"),
+        12 => (b":status", b"400"),
+        13 => (b":status", b"404"),
+        14 => (b":status", b"500"),
+        15 => (b"accept-charset", b""),
+        16 => (b"accept-encoding", b"gzip, deflate"),
+        17 => (b"accept-language", b""),
+        18 => (b"accept-ranges", b""),
+        19 => (b"accept", b""),
+        20 => (b"access-control-allow-origin", b""),
+        21 => (b"age", b""),
+        22 => (b"allow", b""),
+        23 => (b"authorization", b""),
+        24 => (b"cache-control", b""),
+        25 => (b"content-disposition", b""),
+        26 => (b"content-encoding", b""),
+        27 => (b"content-language", b""),
+        28 => (b"content-length", b""),
+        29 => (b"content-location", b""),
+        30 => (b"content-range", b""),
+        31 => (b"content-type", b""),
+        32 => (b"cookie", b""),
+        33 => (b"date", b""),
+        34 => (b"etag", b""),
+        35 => (b"expect", b""),
+        36 => (b"expires", b""),
+        37 => (b"from", b""),
+        38 => (b"host", b""),
+        39 => (b"if-match", b""),
+        40 => (b"if-modified-since", b""),
+        41 => (b"if-none-match", b""),
+        42 => (b"if-range", b""),
+        43 => (b"if-unmodified-since", b""),
+        44 => (b"last-modified", b""),
+        45 => (b"link", b""),
+        46 => (b"location", b""),
+        47 => (b"max-forwards", b""),
+        48 => (b"proxy-authenticate", b""),
+        49 => (b"proxy-authorization", b""),
+        50 => (b"range", b""),
+        51 => (b"referer", b""),
+        52 => (b"refresh", b""),
+        53 => (b"retry-after", b""),
+        54 => (b"server", b""),
+        55 => (b"set-cookie", b""),
+        56 => (b"strict-transport-security", b""),
+        57 => (b"transfer-encoding", b""),
+        58 => (b"user-agent", b""),
+        59 => (b"vary", b""),
+        60 => (b"via", b""),
+        _ => (b"www-authenticate", b""),
+    }
+}
+
+type HpModel {
+    // Oldest at index 0, newest at len - 1 (eviction pops index 0, insert pushes at end).
+    entries: List[(Bytes, Bytes)],
+    size: u64,
+    max_size: u64,
+    allowed: u64,
+    ceiling: u64
+}
+
+fn hp_model_new(ceiling: u64) -> HpModel {
+    let start = if ceiling < 4096 {
+        ceiling
+    } else {
+        4096
+    }
+    HpModel(entries: list.new(), size: 0, max_size: start, allowed: start, ceiling)
+}
+
+fn hp_model_evict(mut m: HpModel, target: u64) {
+    while m.size > target && list.len(m.entries) > 0 {
+        let (n, v) = list.remove(mut m.entries, 0)
+        m.size -= list.len(n) + list.len(v) + 32
+    }
+}
+
+fn hp_model_set_max(mut m: HpModel, max_size: u64) {
+    m.max_size = max_size
+    hp_model_evict(mut m, max_size)
+}
+
+fn hp_model_allow(mut m: HpModel, new_max: u64) {
+    let allowed = if new_max < m.ceiling {
+        new_max
+    } else {
+        m.ceiling
+    }
+    m.allowed = allowed
+    if allowed < m.max_size {
+        hp_model_set_max(mut m, allowed)
+    }
+}
+
+fn hp_model_insert(mut m: HpModel, nm: Bytes, val: Bytes) {
+    let esize = list.len(nm) + list.len(val) + 32
+    if esize > m.max_size {
+        list.clear(mut m.entries)
+        m.size = 0
+        return
+    }
+    hp_model_evict(mut m, m.max_size - esize)
+    list.push(mut m.entries, (clone(nm), clone(val)))
+    m.size += esize
+}
+
+fn hp_model_get_dyn(m: HpModel, d: u64) -> (Bytes, Bytes) {
+    let idx = list.len(m.entries) - 1 - d
+    (clone(m.entries[idx].0), clone(m.entries[idx].1))
+}
+
+fn hp_put_string(s: Bytes, use_huff: bool, mut out: Bytes) {
+    if use_huff {
+        let hlen = http_wire.field_coding.huffman_len(s)
+        http_wire.field_coding.write_prefixed(hlen, 7, 0x80, mut out)
+        http_wire.field_coding.huffman_encode(s, mut out)
+    } else {
+        http_wire.field_coding.write_prefixed(list.len(s), 7, 0x00, mut out)
+        list.append(mut out, s)
+    }
+}
+
+fn hp_rand_str(mut rng: u64, allow_binary: bool, max_len: u64) -> Bytes {
+    let n = fuzz_below(mut rng, max_len + 1)
+    let mut b: Bytes = list.new()
+    for _ in 0u64 .. n {
+        if allow_binary {
+            list.push(mut b, fuzz_byte(mut rng))
+        } else {
+            list.push(mut b, b'a' + int.narrow(fuzz_below(mut rng, 26)))
+        }
+    }
+    take b
+}
+
+fn hp_expect_err(
+    label: String,
+    allowed: u64,
+    block: Bytes,
+    want: hpack.HpackError,
+) -> Result[(), String] {
+    let mut d = hpack.decoder(4096)
+    hpack.allow(mut d, allowed)
+    let mut out = result.unwrap(hpack.fields(256, 16))
+    match hpack.decode(mut d, block, 0, list.len(block), 65536, mut out) {
+        Error(e) if e == want => Ok(()),
+        Error(_) => fail(label, "wrong HpackError returned"),
+        Ok(_) => fail(label, "malformed HPACK block unexpectedly accepted"),
+    }
+}
+
+/// Differential randomized HPACK decoder & dynamic-table fuzz law (RFC 7541):
+/// - Independent RFC 7541 reference model & wire encoder mixing all 4 field representations,
+///   explicit Huffman vs raw strings, dynamic-table size updates (0/shrink/grow/dip-and-rise),
+///   interleaved allow() updates, oversized entry clears, and self-referencing name evictions
+/// - Arbitrary-byte (0..255) hpack.encode -> hpack.decode round-trip fuzz
+/// - Exhaustive + randomized malformed wire oracle (illegal Huffman padding & EOS, >64-bit
+///   varint continuations & exact 64-bit overflows across 4/5/6/7-bit prefixes, OOB/stale
+///   indices, oversized & misplaced size updates, truncated strings)
+/// - 3,000 pure random-byte HPACK decode fuzz trials inside a strict bound-bytes envelope.
+@test
+pub fn hpack_differential_and_wire_fuzz() -> Result[(), String] {
+    let mut rng: u64 = 0x7541f00dcafe1337u64
+
+    // 1. Differential randomized multi-block sessions against independent RFC 7541 model.
+    let ceilings: Inline[u64, 6] = [0, 31, 32, 96, 256, 4096]
+    let mut tbl = result.unwrap(hpack.fields(4096, 128))
+    let mut decoded = result.unwrap(hpack.fields(8192, 128))
+    let mut scratch = result.unwrap(hpack.scratch(4096, 8192))
+
+    for sess in 0u64 .. 350 {
+        let ceiling = ceilings[fuzz_below(mut rng, 6)]
+        let mut d = hpack.decoder(ceiling)
+        let mut m = hp_model_new(ceiling)
+        let n_blocks = 1 + fuzz_below(mut rng, 8)
+        for blk_i in 0u64 .. n_blocks {
+            // Optionally apply SETTINGS_HEADER_TABLE_SIZE allow() before block.
+            if fuzz_below(mut rng, 4) == 0 {
+                let new_allow = if ceiling == 0 {
+                    0
+                } else if fuzz_bool(mut rng) {
+                    ceilings[fuzz_below(mut rng, 6)]
+                } else {
+                    fuzz_below(mut rng, ceiling + 64)
+                }
+                hpack.allow(mut d, new_allow)
+                hp_model_allow(mut m, new_allow)
+            }
+            let mut wire: Bytes = list.new()
+            let mut want_fields = result.unwrap(hpack.fields(4096, 64))
+
+            // 0..3 dynamic table size updates at the start of the block (shrink to 0, partial
+            // shrink, grow up to allowed, dip-and-rise).
+            let n_updates = fuzz_below(mut rng, 4)
+            for _ in 0u64 .. n_updates {
+                let upd: u64 = if m.allowed == 0 {
+                    0u64
+                } else {
+                    match fuzz_below(mut rng, 5) {
+                        0 => 0u64,
+                        1 => m.allowed,
+                        2 => if m.allowed >= 32 {
+                            32u64
+                        } else {
+                            m.allowed
+                        },
+                        3 => if m.allowed >= 31 {
+                            31u64
+                        } else {
+                            m.allowed
+                        },
+                        _ => fuzz_below(mut rng, m.allowed + 1),
+                    }
+                }
+                http_wire.field_coding.write_prefixed(upd, 5, 0x20, mut wire)
+                hp_model_set_max(mut m, upd)
+            }
+
+            // 0..10 mixed field instructions.
+            let n_fields = fuzz_below(mut rng, 11)
+            for _ in 0u64 .. n_fields {
+                let dyn_count = list.len(m.entries)
+                let rep = fuzz_below(mut rng, 6)
+                if rep == 0 {
+                    // Indexed static (1..=61).
+                    let idx = 1 + fuzz_below(mut rng, 61)
+                    http_wire.field_coding.write_prefixed(idx, 7, 0x80, mut wire)
+                    let (sn, sv) = hp_static_entry(idx)
+                    hpack.push(mut want_fields, sn, sv, false)
+                } else if rep == 1 && dyn_count > 0 {
+                    // Indexed dynamic (62..=61+dyn_count).
+                    let d_idx = fuzz_below(mut rng, dyn_count)
+                    http_wire.field_coding.write_prefixed(62 + d_idx, 7, 0x80, mut wire)
+                    let (dn, dv) = hp_model_get_dyn(m, d_idx)
+                    hpack.push(mut want_fields, dn, dv, false)
+                } else {
+                    // Literal: incremental (0x40, 6-bit), without (0x00, 4-bit), never (0x10, 4-bit).
+                    let mode = fuzz_below(mut rng, 3)
+                    let (bits, mask, inc, never): (u64, u8, bool, bool) = match mode {
+                        0 => (6, 0x40, true, false),
+                        1 => (4, 0x00, false, false),
+                        _ => (4, 0x10, false, true),
+                    }
+                    let name_src = fuzz_below(mut rng, 3)
+                    let nm: Bytes = if name_src == 0 {
+                        // Static name index.
+                        let idx = 1 + fuzz_below(mut rng, 61)
+                        http_wire.field_coding.write_prefixed(idx, bits, mask, mut wire)
+                        let (sn, _) = hp_static_entry(idx)
+                        take sn
+                    } else if name_src == 1 && dyn_count > 0 {
+                        // Dynamic name index (can trigger self-referencing eviction!).
+                        let d_idx = fuzz_below(mut rng, dyn_count)
+                        http_wire.field_coding.write_prefixed(62 + d_idx, bits, mask, mut wire)
+                        let (dn, _) = hp_model_get_dyn(m, d_idx)
+                        take dn
+                    } else {
+                        // New literal name (Huffman or raw).
+                        http_wire.field_coding.write_prefixed(0, bits, mask, mut wire)
+                        let bin_name = fuzz_bool(mut rng)
+                        let s = hp_rand_str(mut rng, bin_name, 24)
+                        hp_put_string(s, fuzz_bool(mut rng), mut wire)
+                        take s
+                    }
+                    // Value: occasionally oversized (> max_size) or > 127 bytes (multi-byte length).
+                    let val: Bytes = if fuzz_below(mut rng, 12) == 0 {
+                        let bin_val = fuzz_bool(mut rng)
+                        hp_rand_str(mut rng, bin_val, 160)
+                    } else {
+                        let bin_val = fuzz_bool(mut rng)
+                        hp_rand_str(mut rng, bin_val, 28)
+                    }
+                    hp_put_string(val, fuzz_bool(mut rng), mut wire)
+                    hpack.push(mut want_fields, nm, val, never)
+                    if inc {
+                        hp_model_insert(mut m, nm, val)
+                    }
+                }
+            }
+
+            let res = hpack.decode_with(
+                mut d,
+                wire,
+                0,
+                list.len(wire),
+                1048576,
+                mut scratch,
+                mut decoded,
+            )
+            if res != Ok(Whole) {
+                return fail("hpack diff sess \(sess) blk \(blk_i)", "valid block refused")
+            }
+            if !fuzz_fields_eq(decoded, want_fields) {
+                return fail(
+                    "hpack diff sess \(sess) blk \(blk_i)",
+                    "decoded fields differ from model",
+                )
+            }
+            for fi in 0u64 .. hpack.count(want_fields) {
+                if hpack.sensitive(decoded, fi) != hpack.sensitive(want_fields, fi) {
+                    return fail("hpack diff sess \(sess) blk \(blk_i)", "sensitive flag mismatch")
+                }
+            }
+            let (got_size, got_max) = hpack.decoder_table(d, mut tbl)
+            if got_size != m.size
+                || got_max != m.max_size
+                || got_size > got_max
+                || got_max > m.allowed {
+                return fail(
+                    "hpack diff sess \(sess) blk \(blk_i)", "table size/max mismatch: got (\(got_size),\(got_max)) want (\(m.size),\(m.max_size))",
+                )
+            }
+            let cnt = list.len(m.entries)
+            if hpack.count(tbl) != cnt {
+                return fail(
+                    "hpack diff sess \(sess) blk \(blk_i)",
+                    "dynamic table entry count mismatch",
+                )
+            }
+            for di in 0u64 .. cnt {
+                let (en, ev) = hp_model_get_dyn(m, di)
+                if hpack.name(tbl, di) != en || hpack.value(tbl, di) != ev {
+                    return fail(
+                        "hpack diff sess \(sess) blk \(blk_i)", "dynamic table entry \(di) mismatch",
+                    )
+                }
+            }
+        }
+    }
+
+    // 2. Arbitrary-byte (0..255) hpack.encode -> hpack.decode round-trip fuzz with table resizes.
+    for trial in 0u64 .. 200 {
+        let enc_cap = ceilings[fuzz_below(mut rng, 6)]
+        let dec_cap = 4096u64
+        let mut e = hpack.encoder(enc_cap)
+        let mut d = hpack.decoder(dec_cap)
+        let mut peer_max: u64 = 4096
+        let mut blk: Bytes = list.new()
+        for step in 0u64 .. 6 {
+            if fuzz_below(mut rng, 3) == 0 {
+                let nm = ceilings[fuzz_below(mut rng, 6)]
+                if fuzz_bool(mut rng) {
+                    peer_max = nm
+                    hpack.limit(mut e, nm)
+                    hpack.allow(mut d, nm)
+                } else {
+                    hpack.resize(mut e, nm, peer_max)
+                }
+            }
+            let mut f = result.unwrap(hpack.fields(1024, 16))
+            for _ in 0u64 .. fuzz_below(mut rng, 8) {
+                let nm = hp_rand_str(mut rng, true, 32)
+                let val = hp_rand_str(mut rng, true, 140)
+                hpack.push(mut f, nm, val, fuzz_below(mut rng, 4) == 0)
+            }
+            list.clear(mut blk)
+            hpack.encode(mut e, f, mut blk)
+            if hpack.decode(mut d, blk, 0, list.len(blk), 1048576, mut decoded) != Ok(Whole)
+                || !fuzz_fields_eq(f, decoded) {
+                return fail(
+                    "binary encode/decode trial \(trial) step \(step)",
+                    "round-trip mismatch",
+                )
+            }
+            for fi in 0u64 .. hpack.count(f) {
+                if hpack.sensitive(f, fi) != hpack.sensitive(decoded, fi) {
+                    return fail(
+                        "binary encode/decode trial \(trial) step \(step)",
+                        "sensitive lost",
+                    )
+                }
+            }
+            let (ds, dm) = hpack.decoder_table(d, mut tbl)
+            if ds > dm || dm > peer_max {
+                return fail(
+                    "binary encode/decode trial \(trial) step \(step)",
+                    "table bound violated",
+                )
+            }
+        }
+    }
+
+    // 3. Exhaustive & randomized malformed HPACK wire oracle.
+    // 3a. Illegal Huffman padding (>7 bits, every non-1 padding bit flipped) & embedded EOS.
+    for s_i in 0u64 .. 150 {
+        let plain_len = 1 + fuzz_below(mut rng, 32)
+        let plain = hp_rand_str(mut rng, true, plain_len)
+        let mut hbytes: Bytes = list.new()
+        http_wire.field_coding.huffman_encode(plain, mut hbytes)
+        let hlen = list.len(hbytes)
+        // Append extra 0xff byte -> >= 8 bits of 1-padding -> MUST return Huffman error!
+        let mut over_pad: Bytes = list.new()
+        list.push(mut over_pad, 0x00)
+        http_wire.field_coding.write_prefixed(hlen + 1, 7, 0x80, mut over_pad)
+        list.append(mut over_pad, hbytes)
+        list.push(mut over_pad, 0xff)
+        list.push(mut over_pad, 0x00)
+        hp_expect_err("huffman >7-bit pad \(s_i)", 4096, over_pad, Huffman)?
+
+        // Exhaustive non-1 padding checks for 1..4-bit tails (shortest Huffman code is 5 bits,
+        // so EVERY non-all-1 pattern MUST fail with Huffman) + 7-bit valid & invalid tails.
+        if s_i == 0 {
+            // 3-bit padding: "0" (5 bits -> 0x07).
+            for mask in 1u64 .. 8 {
+                let bad_p: Bytes = [0x00, 0x81, 0x07u8 ^ int.narrow(mask), 0x00]
+                hp_expect_err("huffman 3-bit non-1 pad mask \(mask)", 4096, bad_p, Huffman)?
+            }
+            // 4-bit padding: "0000" (20 bits -> 0x00, 0x00, 0x0f).
+            for mask in 1u64 .. 16 {
+                let bad_p: Bytes = [0x00, 0x83, 0x00, 0x00, 0x0fu8 ^ int.narrow(mask), 0x00]
+                hp_expect_err("huffman 4-bit non-1 pad mask \(mask)", 4096, bad_p, Huffman)?
+            }
+            // 7-bit padding: "01201" (25 bits -> 4 bytes ending in 7 pad bits of 1s).
+            let mut valid_7pad: Bytes = [0x00]
+            hp_put_string(b"01201", true, mut valid_7pad)
+            list.push(mut valid_7pad, 0x00)
+            let mut d7 = hpack.decoder(4096)
+            if hpack.decode(mut d7, valid_7pad, 0, list.len(valid_7pad), 65536, mut decoded)
+                != Ok(Whole)
+                || hpack.name(decoded, 0) != b"01201" {
+                return fail("huffman valid 7-bit pad", "valid 7-bit padding rejected")
+            }
+            // Flipping bit 0 or bit 1 of the 7-bit tail yields 1111110 / 1111101 (no <=7-bit code).
+            for bit in [0u64, 1u64] {
+                let mut bad_7: Bytes = clone(valid_7pad)
+                bad_7[5] = bad_7[5] ^ int.narrow(1u64 << bit)
+                hp_expect_err("huffman 7-bit pad flip bit \(bit)", 4096, bad_7, Huffman)?
+            }
+            // Embedded EOS (30 consecutive 1-bits) at start, middle, and end.
+            hp_expect_err("huffman EOS at start", 4096, b"\x00\x84\xff\xff\xff\xff\x00", Huffman)?
+            hp_expect_err(
+                "huffman EOS in middle",
+                4096,
+                b"\x00\x86\x00\xff\xff\xff\xff\x07\x00",
+                Huffman,
+            )?
+            hp_expect_err("huffman EOS at end", 4096, b"\x00\x85\x00\xff\xff\xff\xff\x00", Huffman)?
+        }
+    }
+
+    // 3b. Varint overflow (>64-bit continuation chains & 64-bit overflow) and truncation
+    //     across ALL 4 HPACK prefix widths (7-bit, 6-bit, 5-bit, 4-bit).
+    let prefix_maxes: Inline[u8, 4] = [0xff, 0x7f, 0x3f, 0x0f]
+    for p_i in 0u64 .. 4 {
+        let lead = prefix_maxes[p_i]
+        // Truncated immediately after prefix-max byte.
+        hp_expect_err("varint truncated lead \(p_i)", 4096, [lead], Truncated)?
+        // Truncated after continuation bytes.
+        hp_expect_err("varint truncated cont \(p_i)", 4096, [lead, 0x80, 0x80], Truncated)?
+        // >64-bit continuation chains (11 bytes of 0x80 + 0x00, and 11 bytes of 0xff + 0x01).
+        let mut chain_zero: Bytes = list.new()
+        list.push(mut chain_zero, lead)
+        for _ in 0u64 .. 11 {
+            list.push(mut chain_zero, 0x80)
+        }
+        list.push(mut chain_zero, 0x00)
+        hp_expect_err("varint >64b zero chain \(p_i)", 4096, chain_zero, Integer)?
+
+        let mut chain_ones: Bytes = list.new()
+        list.push(mut chain_ones, lead)
+        for _ in 0u64 .. 11 {
+            list.push(mut chain_ones, 0xff)
+        }
+        list.push(mut chain_ones, 0x01)
+        hp_expect_err("varint >64b ones chain \(p_i)", 4096, chain_ones, Integer)?
+
+        // Exact 64-bit overflow at the 10th continuation byte (shift=63, value >= 2 -> overflows u64).
+        let mut ov64: Bytes = [lead, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02]
+        hp_expect_err("varint exact 64b overflow \(p_i)", 4096, ov64, Integer)?
+    }
+    // String-length varint overflow.
+    let mut str_ov: Bytes = [0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]
+    hp_expect_err("string len varint overflow", 4096, str_ov, Integer)?
+
+    // 3c. Out-of-bounds & stale dynamic indices + size update violations + truncated strings.
+    hp_expect_err("index 0", 4096, b"\x80", Index)?
+    hp_expect_err("index 62 empty table", 4096, b"\xbe", Index)?
+    hp_expect_err("literal-inc name index 62 empty", 4096, b"\x7e\x01a", Index)?
+    hp_expect_err("literal-no name index 62 empty", 4096, b"\x0f\x2f\x01a", Index)?
+    hp_expect_err("literal-never name index 62 empty", 4096, b"\x1f\x2f\x01a", Index)?
+    // Huge valid u64 index (still OOB -> Index).
+    let mut huge_idx: Bytes = list.new()
+    http_wire.field_coding.write_prefixed(1u64 << 50, 7, 0x80, mut huge_idx)
+    hp_expect_err("huge OOB index 2^50", 4096, huge_idx, Index)?
+
+    // Stale dynamic index after eviction via size update to 0 or oversized entry.
+    let mut d_stale = hpack.decoder(4096)
+    let mut ins_blk: Bytes = [0x40]
+    hp_put_string(b"x-temp", false, mut ins_blk)
+    hp_put_string(b"val", false, mut ins_blk)
+    if hpack.decode(mut d_stale, ins_blk, 0, list.len(ins_blk), 65536, mut decoded) != Ok(Whole) {
+        return fail("stale dyn setup", "insert failed")
+    }
+    // Reference index 62 succeeds before eviction.
+    if hpack.decode(mut d_stale, b"\xbe", 0, 1, 65536, mut decoded) != Ok(Whole)
+        || hpack.name(decoded, 0) != b"x-temp" {
+        return fail("stale dyn live ref", "live dyn index 62 failed")
+    }
+    // Size update to 0 followed by index 62 -> Index error!
+    if hpack.decode(mut d_stale, b"\x20\xbe", 0, 2, 65536, mut decoded) != Error(Index) {
+        return fail("stale dyn evicted ref", "evicted dyn index 62 was not rejected")
+    }
+
+    // Size update exceeding SETTINGS_HEADER_TABLE_SIZE & misplaced mid-block.
+    let mut upd_over: Bytes = list.new()
+    http_wire.field_coding.write_prefixed(257, 5, 0x20, mut upd_over)
+    hp_expect_err("size update 257 > allow 256", 256, upd_over, SizeUpdateTooLarge)?
+    hp_expect_err("size update mid-block after indexed", 4096, b"\x82\x20", SizeUpdateMisplaced)?
+    hp_expect_err(
+        "size update mid-block after literal-inc",
+        4096,
+        b"\x40\x01a\x01b\x20",
+        SizeUpdateMisplaced,
+    )?
+    hp_expect_err(
+        "size update mid-block after literal-no",
+        4096,
+        b"\x00\x01a\x01b\x20",
+        SizeUpdateMisplaced,
+    )?
+    hp_expect_err(
+        "size update mid-block after literal-never",
+        4096,
+        b"\x10\x01a\x01b\x20",
+        SizeUpdateMisplaced,
+    )?
+    // Truncated string payloads & missing value.
+    hp_expect_err("truncated raw string", 4096, b"\x00\x05abc", Truncated)?
+    hp_expect_err("truncated huff string", 4096, b"\x00\x85abc", Truncated)?
+    hp_expect_err("missing value after literal name", 4096, b"\x00\x01a", Truncated)?
+    hp_expect_err("missing value after indexed name", 4096, b"\x41", Truncated)?
+
+    // 4. 3,000 pure arbitrary-byte HPACK decode fuzz blocks across table & list caps
+    //    within a strict bounded-memory envelope.
+    let list_caps: Inline[u64, 4] = [0, 32, 128, 4096]
+    let mut fuzz_d0 = hpack.decoder(0)
+    let mut fuzz_d32 = hpack.decoder(32)
+    let mut fuzz_d256 = hpack.decoder(256)
+    let mut fuzz_d4096 = hpack.decoder(4096)
+    let mut fuzz_scratch = result.unwrap(hpack.scratch(4096, 128))
+    let mut fuzz_out = result.unwrap(hpack.fields(4096, 128))
+    let fuzz_budget = hpack.table_charge(32)
+        + hpack.table_charge(256)
+        + hpack.table_charge(4096)
+        + 8192
+    let mut raw_blocks: List[Bytes] = list.with_capacity(3000)
+    for _ in 0u64 .. 3000 {
+        let len = fuzz_below(mut rng, 129)
+        let mut blk: Bytes = list.new()
+        for _ in 0u64 .. len {
+            list.push(mut blk, fuzz_byte(mut rng))
+        }
+        list.push(mut raw_blocks, take blk)
+    }
+    let bounded_hp = bound bytes fuzz_budget {
+        let mut ok = true
+        for i in 0u64 .. 3000 {
+            let blk = raw_blocks[i]
+            let lmax = list_caps[i % 4]
+            let r = match i % 4 {
+                0 => hpack.decode_with(
+                    mut fuzz_d0,
+                    blk,
+                    0,
+                    list.len(blk),
+                    lmax,
+                    mut fuzz_scratch,
+                    mut fuzz_out,
+                ),
+                1 => hpack.decode_with(
+                    mut fuzz_d32,
+                    blk,
+                    0,
+                    list.len(blk),
+                    lmax,
+                    mut fuzz_scratch,
+                    mut fuzz_out,
+                ),
+                2 => hpack.decode_with(
+                    mut fuzz_d256,
+                    blk,
+                    0,
+                    list.len(blk),
+                    lmax,
+                    mut fuzz_scratch,
+                    mut fuzz_out,
+                ),
+                _ => hpack.decode_with(
+                    mut fuzz_d4096,
+                    blk,
+                    0,
+                    list.len(blk),
+                    lmax,
+                    mut fuzz_scratch,
+                    mut fuzz_out,
+                ),
+            }
+            if let Ok(_) = r {
+                if hpack.size(fuzz_out) > lmax {
+                    ok = false
+                    break
+                }
+            }
+        }
+        ok
+    }
+    if let Ok(true) = bounded_hp {} else {
+        return fail("hpack random fuzz", "exceeded allocation bound or list_max invariant")
+    }
+    for (
+        cap,
+        dec,
+    ) in [(0u64, fuzz_d0), (32u64, fuzz_d32), (256u64, fuzz_d256), (4096u64, fuzz_d4096)] {
+        let (sz, mx) = hpack.decoder_table(dec, mut tbl)
+        if sz > mx || mx > cap {
+            return fail("hpack random fuzz", "table size/max exceeded cap \(cap)")
+        }
+    }
+    Ok(())
+}

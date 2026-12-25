@@ -95,10 +95,12 @@ jobs:
         hirsel.ai/h2@6/laws/engine_two_phase_goaway_completes_accepted_and_rejects_above
         hirsel.ai/h2@6/laws/engine_unread_streams_leave_connection_credit_for_the_rest
         hirsel.ai/h2@6/laws/engine_worker_pool_reuses_slots_without_hot_allocations
+        hirsel.ai/h2@6/laws/frame_decoder_and_engine_ingress_fuzz
         hirsel.ai/h2@6/laws/frame_encoders_match_rfc9113_layouts
         hirsel.ai/h2@6/laws/frame_header_drops_the_reserved_bit
         hirsel.ai/h2@6/laws/h2spec_twin
         hirsel.ai/h2@6/laws/hpack_bomb_stops_storing_and_stays_in_sync
+        hirsel.ai/h2@6/laws/hpack_differential_and_wire_fuzz
         hirsel.ai/h2@6/laws/hpack_encode_decode_agree_under_table_changes
         hirsel.ai/h2@6/laws/hpack_indexed_dynamic_wrap_and_overflow
         hirsel.ai/h2@6/laws/hpack_refuses_desyncing_blocks
@@ -109,6 +111,7 @@ jobs:
         hirsel.ai/h2@6/laws/rfc7541_c4_requests_with_huffman_decode_and_encode
         hirsel.ai/h2@6/laws/rfc7541_c5_responses_without_huffman_decode
         hirsel.ai/h2@6/laws/rfc7541_c6_responses_with_huffman_decode_and_encode
+        hirsel.ai/h2@6/laws/rfc9113_smuggling_and_header_validation_oracle
         hirsel.ai/h2_server@2/h2_server/a_full_unit_queue_is_skipped_then_overload_is_closed
         hirsel.ai/h2_server@2/h2_server/a_peer_that_does_not_read_loses_lent_room_and_a_handler_at_work_keeps_it
         hirsel.ai/h2_server@2/h2_server/a_refused_second_unit_rolls_back_without_readiness
@@ -125,7 +128,7 @@ jobs:
         hirsel.ai/h2_server@2/h2_server/uploads_a_small_server_cannot_hold_are_refused_unprocessed_and_the_rest_finish
         hirsel.ai/h2_server@2/h2_server/widened_room_is_back_when_the_handler_ends
         hirsel.ai/h2_server@2/h2_server/widened_room_is_capped_and_never_keeps_other_connections_out
-      floors: '{". --grant Tasks --grant Net --grant Clock": 79, "server --grant Tasks --grant Cores=2 --grant Net --grant Clock": 16}'
+      floors: '{". --grant Tasks --grant Net --grant Clock": 82, "server --grant Tasks --grant Cores=2 --grant Net --grant Clock": 16}'
 
   # What hirsel add asks for: h2 alone must never need Cores or Stderr.
   released-toolchain:
