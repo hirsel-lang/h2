@@ -532,3 +532,165 @@ pub fn hpack_static_lookup_parity_all_entries_and_misses() -> Result[(), String]
     hpack.encode(mut denc, f, mut block)
     check_literal_prefix("sensitive prefers static name over dynamic", block, 0x10, 2)
 }
+
+fn push_raw_literal_inc(mut block: Bytes, nm: Bytes, val: Bytes) {
+    list.push(mut block, 0x40)
+    http_wire.field_coding.write_prefixed(list.len(nm), 7, 0, mut block)
+    list.append(mut block, nm)
+    http_wire.field_coding.write_prefixed(list.len(val), 7, 0, mut block)
+    list.append(mut block, val)
+}
+
+fn check_one_indexed(
+    label: String,
+    mut d: hpack.Decoder,
+    idx: u8,
+    want_name: Bytes,
+    want_val: Bytes,
+) -> Result[(), String] {
+    let mut block: Bytes = list.new()
+    list.push(mut block, idx)
+    let mut out = result.unwrap(hpack.fields(256, 4))
+    if hpack.decode(mut d, block, 0, 1, 65536, mut out) != Ok(Whole)
+        || hpack.count(out) != 1
+        || hpack.name(out, 0) != want_name
+        || hpack.value(out, 0) != want_val
+        || hpack.sensitive(out, 0) {
+        return fail(label, "indexed field mismatch")
+    }
+    Ok(())
+}
+
+@test
+pub fn hpack_indexed_dynamic_wrap_and_overflow() -> Result[(), String] {
+    let mut d = hpack.decoder(128)
+    let mut out = result.unwrap(hpack.fields(512, 16))
+    let mut block: Bytes = list.new()
+
+    // Ring length is 128. Entry A (10 + 86 = 96 B, esize 128) leaves next = 96.
+    let mut a_val: Bytes = list.new()
+    list.fill(mut a_val, 86, b'a')
+    push_raw_literal_inc(mut block, b"0123456789", a_val)
+    if hpack.decode(mut d, block, 0, list.len(block), 65536, mut out) != Ok(Whole) {
+        return fail("seed ring at 96", "refused")
+    }
+
+    // Entry B (20 + 24 = 44 B, esize 76): name at 96..116, value wraps 116..128 || 0..12.
+    let b_name = b"name-wrap-val-012345"
+    let b_val = b"value-wraps-across-ring!"
+    list.clear(mut block)
+    push_raw_literal_inc(mut block, b_name, b_val)
+    if hpack.decode(mut d, block, 0, list.len(block), 65536, mut out) != Ok(Whole) {
+        return fail("insert value-wrapping entry", "refused")
+    }
+    check_one_indexed("indexed wrap inside value", mut d, 0xbe, b_name, b_val)?
+
+    // Entry C (4 + 92 = 96 B, esize 128) starts at 12 and leaves next = 108.
+    let mut c_val: Bytes = list.new()
+    list.fill(mut c_val, 92, b'c')
+    list.clear(mut block)
+    push_raw_literal_inc(mut block, b"cccc", c_val)
+    if hpack.decode(mut d, block, 0, list.len(block), 65536, mut out) != Ok(Whole) {
+        return fail("seed ring at 108", "refused")
+    }
+
+    // Entry D (20 + 12 = 32 B, esize 64): name ends at 128, value starts at 0.
+    let d_name = b"exact-boundary-name!"
+    let d_val = b"after-bound!"
+    list.clear(mut block)
+    push_raw_literal_inc(mut block, d_name, d_val)
+    if hpack.decode(mut d, block, 0, list.len(block), 65536, mut out) != Ok(Whole) {
+        return fail("insert boundary-wrapping entry", "refused")
+    }
+    check_one_indexed("indexed wrap between name and value", mut d, 0xbe, d_name, d_val)?
+
+    // Advance next from 12 -> 44 -> 120.
+    let mut e1_val: Bytes = list.new()
+    list.fill(mut e1_val, 28, b'e')
+    let mut e2_val: Bytes = list.new()
+    list.fill(mut e2_val, 72, b'f')
+    list.clear(mut block)
+    push_raw_literal_inc(mut block, b"e111", e1_val)
+    push_raw_literal_inc(mut block, b"e222", e2_val)
+    if hpack.decode(mut d, block, 0, list.len(block), 65536, mut out) != Ok(Whole) {
+        return fail("seed ring at 120", "refused")
+    }
+
+    // Entry F (16 + 16 = 32 B, esize 64): name wraps 120..128 || 0..8, value at 8..24.
+    let f_name = b"wrap-inside-name"
+    let f_val = b"val-after-wrap!!"
+    list.clear(mut block)
+    push_raw_literal_inc(mut block, f_name, f_val)
+    if hpack.decode(mut d, block, 0, list.len(block), 65536, mut out) != Ok(Whole) {
+        return fail("insert name-wrapping entry", "refused")
+    }
+    check_one_indexed("indexed wrap inside name", mut d, 0xbe, f_name, f_val)?
+
+    // Add an empty-value dynamic entry G alongside wrapped F, then mix sensitive literals
+    // and static/dynamic indexed fields in one block to verify boundaries and sensitivity.
+    list.clear(mut block)
+    push_raw_literal_inc(mut block, b"z", b"")
+    if hpack.decode(mut d, block, 0, list.len(block), 65536, mut out) != Ok(Whole) {
+        return fail("insert empty-value dynamic entry", "refused")
+    }
+    let mixed = b"\x10\x01s\x01v\x82\x81\xbe\xbf\x10\x02s2\x02v2"
+    if hpack.decode(mut d, mixed, 0, list.len(mixed), 65536, mut out) != Ok(Whole)
+        || hpack.count(out) != 6
+        || hpack.name(out, 0) != b"s"
+        || hpack.value(out, 0) != b"v"
+        || !hpack.sensitive(out, 0)
+        || hpack.name(out, 1) != b":method"
+        || hpack.value(out, 1) != b"GET"
+        || hpack.sensitive(out, 1)
+        || hpack.name(out, 2) != b":authority"
+        || hpack.value(out, 2) != b""
+        || hpack.sensitive(out, 2)
+        || hpack.name(out, 3) != b"z"
+        || hpack.value(out, 3) != b""
+        || hpack.sensitive(out, 3)
+        || hpack.name(out, 4) != f_name
+        || hpack.value(out, 4) != f_val
+        || hpack.sensitive(out, 4)
+        || hpack.name(out, 5) != b"s2"
+        || hpack.value(out, 5) != b"v2"
+        || !hpack.sensitive(out, 5) {
+        return fail("mixed sensitive and indexed fields", "wrong fields or sensitivity")
+    }
+
+    // Overflow accounting and post-overflow validation + dynamic table updates:
+    // :method GET (42) fits <= 64; :scheme http (43) overflows -> 85;
+    // literal incremental x1: v1 (36) -> 121 and inserts at dyn 62;
+    // indexed dyn 62 (36) -> 157; :path / (38) -> 195.
+    let mut d2 = hpack.decoder(128)
+    let over_block = b"\x82\x86\x40\x02x1\x02v1\xbe\x84"
+    if hpack.decode(mut d2, over_block, 0, list.len(over_block), 64, mut out) != Ok(Over(195))
+        || hpack.count(out) != 1
+        || hpack.name(out, 0) != b":method"
+        || hpack.value(out, 0) != b"GET" {
+        return fail("post-overflow accounting and table update", "wrong fit or stored fields")
+    }
+    check_one_indexed("table entry inserted after overflow", mut d2, 0xbe, b"x1", b"v1")?
+
+    // Post-overflow invalid indices (index 0 and out-of-range dynamic index) still fail.
+    let bad_zero = b"\x82\x86\x80"
+    if hpack.decode(mut d2, bad_zero, 0, list.len(bad_zero), 64, mut out) != Error(Index) {
+        return fail("post-overflow index 0", "not refused with Index")
+    }
+    let bad_oob = b"\x82\x86\xbf"
+    if hpack.decode(mut d2, bad_oob, 0, list.len(bad_oob), 64, mut out) != Error(Index) {
+        return fail("post-overflow out-of-range dynamic index", "not refused with Index")
+    }
+
+    // Post-overflow eviction invalidates references to evicted entries in the same block.
+    let mut d3 = hpack.decoder(64)
+    let seed3 = b"\x40\x01a\x01b"
+    if hpack.decode(mut d3, seed3, 0, list.len(seed3), 65536, mut out) != Ok(Whole) {
+        return fail("seed 64-byte table", "refused")
+    }
+    let evict_then_ref = b"\x82\x40\x02cd\x04efgh\xbf"
+    if hpack.decode(mut d3, evict_then_ref, 0, list.len(evict_then_ref), 32, mut out)
+        != Error(Index) {
+        return fail("post-overflow evicted dynamic index", "not refused with Index")
+    }
+    Ok(())
+}

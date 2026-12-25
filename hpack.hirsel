@@ -266,23 +266,11 @@ fn find_static(nm: Bytes, val: Bytes) -> (Option[u64], Option[u64]) noalloc {
     (None, None)
 }
 
-fn static_bounds(i: u64) -> (u64, u64, u64, u64) {
-    let (name_at, name_len, val_at, value_len) = STATIC_ENTRIES[i - 1]
+fn append_static_name(i: u64, mut out: Bytes) {
+    let (name_at, name_len, _, _) = STATIC_ENTRIES[i - 1]
     let a: u64 = int.widen(name_at)
     let b: u64 = int.widen(name_len)
-    let c: u64 = int.widen(val_at)
-    let d: u64 = int.widen(value_len)
-    (a, a + b, c, c + d)
-}
-
-fn append_static_name(i: u64, mut out: Bytes) {
-    let (a, b, _, _) = static_bounds(i)
-    list.append(mut out, list.slice(string.as_bytes(STATIC_TEXT), a, b))
-}
-
-fn append_static_value(i: u64, mut out: Bytes) {
-    let (_, _, c, d) = static_bounds(i)
-    list.append(mut out, list.slice(string.as_bytes(STATIC_TEXT), c, d))
+    list.append(mut out, list.slice(string.as_bytes(STATIC_TEXT), a, a + b))
 }
 
 // The dynamic table (RFC 7541 §2.3.2, §4): a byte ring holding name ‖ value per entry and
@@ -601,15 +589,6 @@ fn index_name(t: Table, i: u64, mut buf: Bytes) -> Result[(), HpackError] {
     Ok(())
 }
 
-fn index_value(t: Table, i: u64, mut buf: Bytes) {
-    if i <= STATIC_COUNT {
-        append_static_value(i, mut buf)
-        return
-    }
-    let e = entry(t, i - STATIC_COUNT - 1)
-    ring_append(t, value_at(t, e), int.widen(e.value_len), mut buf)
-}
-
 /// Decodes the block input[at..end) onto out (cleared first) using a caller-owned scratch
 /// buffer. Every instruction is executed to the end of the block whatever list_max, so the
 /// table stays in sync with the peer's encoder; fields past list_max are not stored and the
@@ -630,6 +609,61 @@ pub fn decode_with(
     let mut over = false
     while i < end {
         let b = input[i]
+        if b & 0x80 != 0 {
+            // Indexed field: 1 index(7). Copy once directly into out.
+            fields_seen = true
+            let index = need(http_wire.field_coding.read_prefixed(input, mut i, end, 7))?
+            if index == 0 {
+                return Error(Index)
+            }
+            if index <= STATIC_COUNT {
+                let (name_at, name_len, _, value_len) = STATIC_ENTRIES[index - 1]
+                let nlen: u64 = int.widen(name_len)
+                let field_len = nlen + int.widen(value_len)
+                total += field_len + FIELD_OVERHEAD
+                if !over && total <= list_max {
+                    let start = list.len(out.buf)
+                    let na: u64 = int.widen(name_at)
+                    list.append(
+                        mut out.buf,
+                        list.slice(string.as_bytes(STATIC_TEXT), na, na + field_len),
+                    )
+                    list.push(
+                        mut out.spans,
+                        Span(
+                            name_end: start + nlen,
+                            value_end: start + field_len,
+                            sensitive: false,
+                        ),
+                    )
+                } else {
+                    over = true
+                }
+            } else {
+                if index - STATIC_COUNT > d.table.count {
+                    return Error(Index)
+                }
+                let e = entry(d.table, index - STATIC_COUNT - 1)
+                let nlen: u64 = int.widen(e.name_len)
+                let field_len = nlen + int.widen(e.value_len)
+                total += field_len + FIELD_OVERHEAD
+                if !over && total <= list_max {
+                    let start = list.len(out.buf)
+                    ring_append(d.table, int.widen(e.at), field_len, mut out.buf)
+                    list.push(
+                        mut out.spans,
+                        Span(
+                            name_end: start + nlen,
+                            value_end: start + field_len,
+                            sensitive: false,
+                        ),
+                    )
+                } else {
+                    over = true
+                }
+            }
+            continue
+        }
         if b & 0xe0 == 0x20 {
             // Dynamic table size update: 001 max(5).
             if fields_seen {
@@ -646,31 +680,21 @@ pub fn decode_with(
         list.clear(mut buf)
         let mut indexing = false
         let mut never = false
-        let name_end: u64 = if b & 0x80 != 0 {
-            // Indexed field: 1 index(7).
-            let index = need(http_wire.field_coding.read_prefixed(input, mut i, end, 7))?
-            index_name(d.table, index, mut buf)?
-            let name_end = list.len(buf)
-            index_value(d.table, index, mut buf)
-            name_end
+        let bits: u64 = if b & 0x40 != 0 {
+            indexing = true
+            6
         } else {
-            let bits: u64 = if b & 0x40 != 0 {
-                indexing = true
-                6
-            } else {
-                never = b & 0x10 != 0
-                4
-            }
-            let index = need(http_wire.field_coding.read_prefixed(input, mut i, end, bits))?
-            if index == 0 {
-                read_string(input, mut i, end, mut buf)?
-            } else {
-                index_name(d.table, index, mut buf)?
-            }
-            let name_end = list.len(buf)
-            read_string(input, mut i, end, mut buf)?
-            name_end
+            never = b & 0x10 != 0
+            4
         }
+        let index = need(http_wire.field_coding.read_prefixed(input, mut i, end, bits))?
+        if index == 0 {
+            read_string(input, mut i, end, mut buf)?
+        } else {
+            index_name(d.table, index, mut buf)?
+        }
+        let name_end = list.len(buf)
+        read_string(input, mut i, end, mut buf)?
         let value_end = list.len(buf)
         let esize = value_end + FIELD_OVERHEAD
         total += esize
