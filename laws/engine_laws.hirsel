@@ -2454,6 +2454,12 @@ pub fn engine_worker_pool_reuses_slots_without_hot_allocations() -> Result[(), S
     Ok(())
 }
 
+fn expected_window_update(stream: u32, inc: u32) -> Bytes {
+    let mut b: Bytes = list.new()
+    frame.write_window_update(stream, inc, mut b)
+    take b
+}
+
 @test
 pub fn engine_credit_release_is_independent_of_response_output() -> Result[(), String] {
     let mut l = h2.limits()
@@ -2467,7 +2473,16 @@ pub fn engine_credit_release_is_independent_of_response_output() -> Result[(), S
     remote_data(mut p, 1, block, false)
     remote_data(mut p, 3, block, false)
     let before = list.len(p.out)
-    engine.consumed(mut p.c, mut p.pool, 1, 16384)
+    // Sub-threshold release must emit nothing and request no retry, even on a 12-byte budget.
+    engine.consumed(mut p.c, mut p.pool, 1, 1024)
+    if list.len(p.out) != before
+        || engine.send_room(p.c, p.pool, 1) != 0
+        || engine.write_credit(mut p.c, mut p.pool, 12, mut p.out)
+        || engine.write_credit(mut p.c, mut p.pool, 1 << 20, mut p.out)
+        || list.len(p.out) != before {
+        return Error(string.from("sub-threshold credit release wrote or asked for retry"))
+    }
+    engine.consumed(mut p.c, mut p.pool, 1, 15360)
     if list.len(p.out) != before || engine.send_room(p.c, p.pool, 1) != 0 {
         return Error(string.from("credit release wrote or changed outbound DATA credit"))
     }
@@ -2476,21 +2491,51 @@ pub fn engine_credit_release_is_independent_of_response_output() -> Result[(), S
         || engine.write_credit(mut p.c, mut p.pool, 13, mut p.out) {
         return Error(string.from("blocked credit was lost or exceeded the control budget"))
     }
-    if credited(p.out, before, 1) != 16384
+    if list.slice(p.out, before, list.len(p.out)) != expected_window_update(1, 16384)
+        || credited(p.out, before, 1) != 16384
         || credited(p.out, before, 3) != 0
         || credited(p.out, before, 0) != 0 {
         return Error(string.from("control turn credited the other stream or unreleased bytes"))
     }
+    // Reset stream 3 so no stream slot remains, then release its delivered DATA:
+    // connection credit must still become due and respect a 12-byte budget retry.
     let mut reset: Bytes = list.new()
     frame.write_rst_stream(3, h2.code_wire(Cancel), mut reset)
     push(mut p, reset)
+    let after_reset = list.len(p.out)
     engine.consumed(mut p.c, mut p.pool, 3, 16384)
-    let _ = engine.write_credit(mut p.c, mut p.pool, 1 << 20, mut p.out)
-    if credited(p.out, before, 0) != 32768
+    if !engine.write_credit(mut p.c, mut p.pool, 12, mut p.out)
+        || list.len(p.out) != after_reset
+        || engine.write_credit(mut p.c, mut p.pool, 13, mut p.out) {
+        return Error(string.from("closed-stream connection credit lost or broke 12-byte retry"))
+    }
+    if list.slice(p.out, after_reset, list.len(p.out)) != expected_window_update(0, 32768)
+        || credited(p.out, before, 0) != 32768
         || credited(p.out, before, 3) != 0
         || !engine.release_stream(mut p.c, mut p.pool, 3)
         || engine.release_stream(mut p.c, mut p.pool, 3) {
         return Error(string.from("reset stranded delivered DATA or duplicated handler release"))
+    }
+    // Both stream and connection credit due together: 12 bytes emits 0 (retry),
+    // 13 bytes emits stream only (retry), next 13 bytes emits connection (done).
+    remote_data(mut p, 1, block, false)
+    remote_data(mut p, 1, block, false)
+    let both_from = list.len(p.out)
+    engine.consumed(mut p.c, mut p.pool, 1, 32768)
+    if !engine.write_credit(mut p.c, mut p.pool, 12, mut p.out)
+        || list.len(p.out) != both_from
+        || !engine.write_credit(mut p.c, mut p.pool, 13, mut p.out) {
+        return Error(string.from(
+            "12/13-byte budget failed when both stream and conn credit were due",
+        ))
+    }
+    let mid = list.len(p.out)
+    if list.slice(p.out, both_from, mid) != expected_window_update(1, 32768)
+        || engine.write_credit(mut p.c, mut p.pool, 13, mut p.out)
+        || list.slice(p.out, mid, list.len(p.out)) != expected_window_update(0, 32768) {
+        return Error(string.from(
+            "second 13-byte credit turn did not emit exact connection WINDOW_UPDATE",
+        ))
     }
     let from = list.len(p.out)
     let unavailable = text_fields(b":status: 503\nretry-after: 1\ncontent-length: 0\n")
@@ -2515,6 +2560,117 @@ pub fn engine_credit_release_is_independent_of_response_output() -> Result[(), S
     result.unwrap(hpack.decode(mut d, p.out, lo, hi, 1024, mut got))
     if hpack.value(got, 0) != b"503" || hpack.value(got, 1) != b"1" {
         return Error(string.from("final refusal changed HTTP status or retry delay"))
+    }
+    // Shrinking connection room (incoming DATA triggers conn_credit_due without new consumed).
+    let mut s1 = server(l, 0)
+    remote_headers(mut s1, 1, common("POST"), false)
+    remote_headers(mut s1, 3, common("POST"), false)
+    remote_headers(mut s1, 5, common("POST"), false)
+    remote_data(mut s1, 1, xs(12000), false)
+    engine.consumed(mut s1.c, mut s1.pool, 1, 12000)
+    let s1_before = list.len(s1.out)
+    if engine.write_credit(mut s1.c, mut s1.pool, 1 << 20, mut s1.out)
+        || list.len(s1.out) != s1_before {
+        return Error(string.from("sub-threshold release emitted before room shrank"))
+    }
+    // Unread DATA on streams 3 and 5 shrinks conn_recv from 53535 to 11535 < 12000 = conn_unacked.
+    remote_data(mut s1, 3, xs(16384), false)
+    remote_data(mut s1, 3, xs(16384), false)
+    remote_data(mut s1, 5, xs(9232), false)
+    let s1_due = list.len(s1.out)
+    if !engine.write_credit(mut s1.c, mut s1.pool, 12, mut s1.out)
+        || list.len(s1.out) != s1_due
+        || engine.write_credit(mut s1.c, mut s1.pool, 13, mut s1.out)
+        || list.slice(s1.out, s1_due, list.len(s1.out)) != expected_window_update(0, 12000) {
+        return Error(string.from(
+            "shrinking connection room on DATA arrival missed connection credit",
+        ))
+    }
+    // Shrinking connection room before consumed (consumed crosses shrunk conn_recv threshold).
+    let mut s2 = server(l, 0)
+    remote_headers(mut s2, 1, common("POST"), false)
+    remote_headers(mut s2, 3, common("POST"), false)
+    remote_headers(mut s2, 5, common("POST"), false)
+    remote_data(mut s2, 3, xs(16384), false)
+    remote_data(mut s2, 3, xs(16384), false)
+    remote_data(mut s2, 5, xs(9232), false)
+    remote_data(mut s2, 1, xs(12000), false)
+    let s2_due = list.len(s2.out)
+    engine.consumed(mut s2.c, mut s2.pool, 1, 12000)
+    if !engine.write_credit(mut s2.c, mut s2.pool, 12, mut s2.out)
+        || list.len(s2.out) != s2_due
+        || engine.write_credit(mut s2.c, mut s2.pool, 13, mut s2.out)
+        || list.slice(s2.out, s2_due, list.len(s2.out)) != expected_window_update(0, 12000) {
+        return Error(string.from("consumed below half-window missed shrunk connection room credit"))
+    }
+    // SETTINGS ACK lowers recv_target from 65535 to 16384, making held credit due without consumed.
+    let mut ls = h2.limits()
+    ls.tuning.initial_window_size = 16384
+    ls.tuning.connection_window = 65535
+    let mut ps = peer(Server, ls)
+    let mut hello: Bytes = list.new()
+    list.append(mut hello, string.as_bytes(frame.PREFACE))
+    frame.write_settings(list.new(), mut hello)
+    push(mut ps, hello)
+    remote_headers(mut ps, 1, common("POST"), false)
+    remote_data(mut ps, 1, xs(10000), false)
+    engine.consumed(mut ps.c, mut ps.pool, 1, 10000)
+    let ps_before = list.len(ps.out)
+    if engine.write_credit(mut ps.c, mut ps.pool, 1 << 20, mut ps.out)
+        || list.len(ps.out) != ps_before {
+        return Error(string.from("credit emitted before SETTINGS ACK lowered recv_target"))
+    }
+    let mut ack: Bytes = list.new()
+    frame.write_settings_ack(mut ack)
+    push(mut ps, ack)
+    let ps_due = list.len(ps.out)
+    if !engine.write_credit(mut ps.c, mut ps.pool, 12, mut ps.out)
+        || list.len(ps.out) != ps_due
+        || engine.write_credit(mut ps.c, mut ps.pool, 13, mut ps.out)
+        || list.slice(ps.out, ps_due, list.len(ps.out)) != expected_window_update(1, 10000) {
+        return Error(string.from("SETTINGS ACK did not surface newly due stream credit"))
+    }
+    // Padding plus sub-threshold consumed crosses stream threshold on the final byte.
+    let mut pp = server(l, 0)
+    remote_headers(mut pp, 1, common("POST"), false)
+    let mut padded: Bytes = list.new()
+    list.push(mut padded, 200u8)
+    list.append(mut padded, xs(16183))
+    let mut pad_tail: Bytes = list.new()
+    list.fill(mut pad_tail, 200, 0u8)
+    list.append(mut padded, pad_tail)
+    push_frame(mut pp, frame.DATA, frame.PADDED, 1, padded)
+    let pp_before = list.len(pp.out)
+    engine.consumed(mut pp.c, mut pp.pool, 1, 16182)
+    if engine.write_credit(mut pp.c, mut pp.pool, 1 << 20, mut pp.out)
+        || list.len(pp.out) != pp_before {
+        return Error(string.from("padded DATA credit fired one byte below threshold"))
+    }
+    engine.consumed(mut pp.c, mut pp.pool, 1, 1)
+    if !engine.write_credit(mut pp.c, mut pp.pool, 12, mut pp.out)
+        || list.len(pp.out) != pp_before
+        || engine.write_credit(mut pp.c, mut pp.pool, 13, mut pp.out)
+        || list.slice(pp.out, pp_before, list.len(pp.out)) != expected_window_update(1, 16384) {
+        return Error(string.from("padded DATA plus consumed missed exact stream WINDOW_UPDATE"))
+    }
+    // Ended stream (END_STREAM on DATA) skips stream credit and still emits connection credit.
+    let mut pe = server(l, 0)
+    remote_headers(mut pe, 1, common("POST"), false)
+    remote_headers(mut pe, 3, common("POST"), false)
+    remote_data(mut pe, 1, block, true)
+    remote_data(mut pe, 3, block, true)
+    let pe_before = list.len(pe.out)
+    engine.consumed(mut pe.c, mut pe.pool, 1, 16384)
+    if engine.write_credit(mut pe.c, mut pe.pool, 1 << 20, mut pe.out)
+        || list.len(pe.out) != pe_before {
+        return Error(string.from("ended stream emitted stream credit"))
+    }
+    engine.consumed(mut pe.c, mut pe.pool, 3, 16384)
+    if !engine.write_credit(mut pe.c, mut pe.pool, 12, mut pe.out)
+        || list.len(pe.out) != pe_before
+        || engine.write_credit(mut pe.c, mut pe.pool, 13, mut pe.out)
+        || list.slice(pe.out, pe_before, list.len(pe.out)) != expected_window_update(0, 32768) {
+        return Error(string.from("ended streams missed exact connection credit"))
     }
     Ok(())
 }

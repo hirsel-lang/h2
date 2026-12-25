@@ -1078,6 +1078,10 @@ fn recv_target(c: Connection) -> u64 {
     }
 }
 
+fn stream_credit_due(c: Connection, gone: bool, recv_phase: Phase, recv_unacked: u64) -> bool {
+    !gone && recv_phase != Ended && recv_unacked > 0 && recv_unacked >= recv_target(c) / 2
+}
+
 /// Bytes held unread by some streams never come back on their own, so waiting for a fixed
 /// share of the window can leave the peer without credit. Owing no less than the peer has
 /// left returns credit at half of whatever is not held.
@@ -2802,6 +2806,7 @@ pub fn consumed(mut c: Connection, mut p: StreamPool, stream: u32, n: u64) {
         return
     }
     assert(n <= c.conn_delivered)
+    let mut stream_due = false
     if let Some(i) = find(c, p, stream) {
         let unread = p.streams.rows[i].value.delivered
         assert(n <= unread)
@@ -2816,11 +2821,20 @@ pub fn consumed(mut c: Connection, mut p: StreamPool, stream: u32, n: u64) {
             restore_data_budget(mut c, back)
         }
         p.streams.rows[i].value.delivered -= n
-        p.streams.rows[i].value.recv_unacked += n
+        let unacked = p.streams.rows[i].value.recv_unacked + n
+        p.streams.rows[i].value.recv_unacked = unacked
+        if !c.credit_pending {
+            stream_due = stream_credit_due(
+                c,
+                p.streams.rows[i].value.gone,
+                p.streams.rows[i].value.recv_phase,
+                unacked,
+            )
+        }
     }
     c.conn_delivered -= n
     c.conn_unacked += n
-    c.credit_pending = c.credit_pending || n > 0
+    c.credit_pending = c.credit_pending || stream_due || conn_credit_due(c)
 }
 
 /// Emits due WINDOW_UPDATE frames within the caller's control output budget.
@@ -2839,11 +2853,12 @@ pub fn write_credit(mut c: Connection, mut p: StreamPool, budget: u64, mut out: 
     while cursor != NO_SLOT {
         let i: u64 = int.widen(cursor)
         cursor = p.streams.rows[i].next
-        let stream = p.streams.rows[i].value
-        if !stream.gone
-            && stream.recv_phase != Ended
-            && stream.recv_unacked > 0
-            && stream.recv_unacked >= recv_target(c) / 2 {
+        if stream_credit_due(
+            c,
+            p.streams.rows[i].value.gone,
+            p.streams.rows[i].value.recv_phase,
+            p.streams.rows[i].value.recv_unacked,
+        ) {
             if frames_left == 0 {
                 return true
             }
