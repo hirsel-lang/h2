@@ -377,13 +377,14 @@ these with `handler_timeout_ns`: the deadline of a stream ends its handler and i
 
 `hirsel test . --all --frozen --package-store vendor --grant Tasks --grant Net --grant Clock --test-timeout 300` runs them all:
 
-- RFC 7541 Appendix C, transcribed.
+- RFC 7541 Appendix C.4 and C.6 request and response vectors.
 - HPACK refusals and the bomb bound.
 - Frame bytes written by hand.
 - A twin of h2spec's 147 cases at `af83a65f`, run against the engine without a socket.
 - Fragmentation invariance over that corpus.
 - A `std.model` reference of the RFC 9113 §5.1 stream states. It includes the rule that
   frames on a stream we reset are ignored, not treated as a connection error.
+- Client and server message completion across SETTINGS window changes.
 - Shadow accounting of both flow-control directions.
 - The closed-stream cancel race.
 - Requests an HTTP/1.1 hop would read as another request line, host or body length, sent

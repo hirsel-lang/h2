@@ -641,7 +641,7 @@ pub fn rst_code(mut t: Twin, stream: u32, code: u32) -> Result[(), String] {
     }
 }
 
-pub type Mode: key = Live | Splits | Collect
+pub type Mode: key = Splits | Collect
 
 /// Rows run, and with Collect each row's client bytes.
 pub type Runs {
@@ -649,7 +649,7 @@ pub type Runs {
     corpus: List[Bytes]
 }
 
-/// Runs one twin row. Live: the row's own checks. Splits: the row's client bytes are
+/// Checks one twin row. In Splits mode, the row's client bytes are
 /// fed again whole, split at every position (around every frame boundary for inputs over
 /// 2 KiB), and one byte at a time; each run's trace and output must equal the live run's.
 pub fn row(
@@ -662,9 +662,6 @@ pub fn row(
     let mut t = twin()
     if let Error(e) = run_body(mut t) {
         return fail(id, e)
-    }
-    if mode == Live {
-        return Ok(())
     }
     if mode == Collect {
         let mut b: Bytes = list.new()
@@ -1979,10 +1976,4 @@ pub fn twin_rows(mode: Mode) -> Result[Runs, String] {
         fail(string.from("twin"), string.from("the twin must hold h2spec's 147 cases"))?
     }
     Ok(take n)
-}
-
-@test
-pub fn h2spec_twin() -> Result[(), String] {
-    twin_rows(Live)?
-    Ok(())
 }

@@ -318,6 +318,13 @@ pub fn connection_pool(l: h2.Limits) -> Result[StreamPool, Refusal] {
     }
 }
 
+/// Each INITIAL_WINDOW_SIZE shifts every stream by the same delta. The peak checks
+/// every intermediate window for overflow in a single pass over the streams (§6.9.2).
+type WindowChange: key {
+    last: u32,
+    peak: u32
+}
+
 /// The receive phase: what the next input bytes are.
 type Rx: key =
     RxPreface(got: u64)
@@ -325,7 +332,7 @@ type Rx: key =
     | RxFixed(h: frame.Header, need: u64, got: u64)
     | RxData(stream: u32, slot: u32, left: u64, pad: u64, end_stream: bool)
     | RxBlock(left: u64, pad: u64, end_headers: bool)
-    | RxEntries(left: u64, got: u64)
+    | RxEntries(left: u64, got: u64, window: WindowChange)
     | RxDebug(left: u64)
     | RxPriority(left: u64)
     | RxSkip(left: u64)
@@ -382,7 +389,6 @@ pub opaque type Connection: send {
     memory_head: u64,
     memory_count: u64,
     peer: h2.Settings,
-    settings_initial: u32,
     unacked: bool,
     acked: bool,
     conn_send: i64,
@@ -638,7 +644,6 @@ fn build(role: h2.Role, l: h2.Limits, pool: Unique) -> Result[Connection, Capaci
         memory_head: 0,
         memory_count: 0,
         peer: h2.initial_settings(),
-        settings_initial: 65535,
         unacked: false,
         acked: false,
         conn_send: DEFAULT_WINDOW,
@@ -1419,21 +1424,22 @@ fn receive_core(
                     )
                 }
             },
-            RxEntries(left, got) => {
+            RxEntries(left, got, window) => {
                 if left == 0 {
                     c.rx = RxHeader(got: 0)
-                    return settings_done(mut c, mut p, mut out)
+                    return settings_done(mut c, mut p, window, mut out)
                 }
                 if at == end {
                     return Ok(NeedMore)
                 }
                 let g = fill_carry(mut c, got, 6, input, mut at)
                 if g < 6 {
-                    c.rx = RxEntries(left, got: g)
+                    c.rx = RxEntries(left, got: g, window)
                     continue
                 }
-                c.rx = RxEntries(left: left - 6, got: 0)
-                apply_setting(mut c, mut out)?
+                let mut next = window
+                apply_setting(mut c, mut next, mut out)?
+                c.rx = RxEntries(left: left - 6, got: 0, window: next)
             },
             RxDebug(left) => {
                 if left == 0 {
@@ -1678,8 +1684,9 @@ fn on_header(
         if length % 6 != 0 {
             return Error(conn_error(mut c, FrameLength(k), mut out))
         }
-        c.settings_initial = c.peer.initial_window_size
-        c.rx = RxEntries(left: length, got: 0)
+        let initial = c.peer.initial_window_size
+        let window = WindowChange(last: initial, peak: initial)
+        c.rx = RxEntries(left: length, got: 0, window)
         return Ok(None)
     }
     if k == frame.PUSH_PROMISE {
@@ -2028,7 +2035,7 @@ fn data_header(
     }
     s.recv_window -= charge
     put_live(mut p, i, s)
-    if s.recv_window < 0 {
+    if s.recv_window < 0 && !(charge == 0 && end_stream) {
         credit_conn(mut c, length, mut out)?
         skip(mut c, data + pad_after)
         return Ok(Some(stream_error_at(mut c, mut p, id, Some(i), ReceiveWindow, mut out)?))
@@ -2460,7 +2467,11 @@ fn on_window_update(
 }
 
 /// One 6-byte SETTINGS entry is in the carry; applied in wire order.
-fn apply_setting(mut c: Connection, mut out: Bytes) -> Result[(), ConnError] {
+fn apply_setting(
+    mut c: Connection,
+    mut window: WindowChange,
+    mut out: Bytes,
+) -> Result[(), ConnError] {
     let a: u16 = int.widen(c.carry[0])
     let b: u16 = int.widen(c.carry[1])
     let id = (a << 8) | b
@@ -2478,7 +2489,8 @@ fn apply_setting(mut c: Connection, mut out: Bytes) -> Result[(), ConnError] {
         if v > 2147483647 {
             return Error(conn_error(mut c, SettingValue(id), mut out))
         }
-        c.peer.initial_window_size = v
+        window.last = v
+        window.peak = order.max(window.peak, v)
     } else if id == frame.SETTINGS_MAX_FRAME_SIZE {
         if v < 16384 || v > 16777215 {
             return Error(conn_error(mut c, SettingValue(id), mut out))
@@ -2497,20 +2509,26 @@ fn apply_setting(mut c: Connection, mut out: Bytes) -> Result[(), ConnError] {
 
 /// After a SETTINGS frame's last entry: the encoder's table limit, the window delta on
 /// every live stream, then the ACK.
-fn settings_done(mut c: Connection, mut p: StreamPool, mut out: Bytes) -> Result[Event, ConnError] {
+fn settings_done(
+    mut c: Connection,
+    mut p: StreamPool,
+    window: WindowChange,
+    mut out: Bytes,
+) -> Result[Event, ConnError] {
     let size: u64 = int.widen(c.peer.header_table_size)
     hpack.limit(mut c.encoder, size)
-    let fresh: i64 = int.widen(c.peer.initial_window_size)
-    let old: i64 = int.widen(c.settings_initial)
+    let fresh: i64 = int.widen(window.last)
+    let old: i64 = int.widen(c.peer.initial_window_size)
+    let peak: i64 = int.widen(window.peak)
     let delta = fresh - old
-    if delta != 0 {
+    if delta != 0 || peak > old {
         let mut cursor = c.stream_head
         while cursor != NO_SLOT {
             let i: u64 = int.widen(cursor)
             cursor = p.streams.rows[i].next
             let mut s = live_at(p, i)
             let before = s.send_window
-            if before + delta > WINDOW_MAX {
+            if before + (peak - old) > WINDOW_MAX {
                 return Error(conn_error(mut c, WindowOverflow, mut out))
             }
             s.send_window = before + delta
@@ -2521,7 +2539,7 @@ fn settings_done(mut c: Connection, mut p: StreamPool, mut out: Bytes) -> Result
             put_live(mut p, i, s)
         }
     }
-    c.settings_initial = c.peer.initial_window_size
+    c.peer.initial_window_size = window.last
     frame.write_settings_ack(mut out)
     react(mut c, mut out)?
     nuisance(mut c, mut out)?

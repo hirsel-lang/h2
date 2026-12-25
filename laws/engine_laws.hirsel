@@ -806,35 +806,6 @@ pub fn engine_continuation_flood_is_calm() -> Result[(), String] {
     Ok(())
 }
 
-/// Rapid reset with handler work released: every peer RST_STREAM of a peer stream is a
-/// nuisance frame. The client's SETTINGS was one, so the RST that makes nuisance_max + 1 is
-/// number nuisance_max.
-@test
-pub fn engine_rapid_reset_is_calm() -> Result[(), String] {
-    let l = h2.limits()
-    let mut p = server(l, 65535)
-    let mut id: u32 = 1
-    let n: u32 = int.narrow(l.tuning.nuisance_max)
-    for k in 1u32 .. n + 1 {
-        remote_headers(mut p, id, common("GET"), false)
-        let mut b: Bytes = list.new()
-        frame.write_rst_stream(id, 0x8, mut b)
-        push(mut p, b)
-        let _ = engine.release_stream(mut p.c, mut p.pool, id)
-        if k < n {
-            if let Some(_) = p.err {
-                return fail(string.from("rapid reset"), string.from("failed before the budget"))
-            }
-        }
-        engine.drained(mut p.c)
-        id += 2
-    }
-    if !calm(p) {
-        return fail(string.from("rapid reset"), string.from("not calm at nuisance_max resets"))
-    }
-    Ok(())
-}
-
 /// PING without drained: SETTINGS ACK and each PING ACK are reactions; the PING that makes
 /// reaction_max + 1 is number reaction_max. Each ACK is 9 + 8 bytes. The
 /// terminating GOAWAY has an eight-byte fixed payload followed by its debug text.

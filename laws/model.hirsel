@@ -506,3 +506,309 @@ pub fn engine_conforms_to_the_stream_model() -> Result[(), String] {
         Error(()) => Error(string.from("stream model conformance falsified")),
     }
 }
+
+type Ending: key = OnHead | EmptyEnd | TrailerEnd
+
+/// RFC 9113 §§5.1, 8.1. One stream, request followed by response. Each DATA frame
+/// is handed to the recipient separately, so a nonempty payload starts at byte 9.
+fn message_trace(ending: Ending, body: bool, response: bool) -> List[engine.Event] {
+    let mut events: List[engine.Event] = [Head(stream: 1, end_stream: ending == OnHead)]
+    if body {
+        list.push(mut events, Data(stream: 1, lo: 9, hi: 11, end_stream: false))
+    }
+    if !response {
+        list.push(mut events, SettingsAcked)
+    }
+    match ending {
+        OnHead => {},
+        EmptyEnd => list.push(mut events, Data(stream: 1, lo: 0, hi: 0, end_stream: true)),
+        TrailerEnd => list.push(mut events, Trailers(stream: 1)),
+    }
+    take events
+}
+
+fn transfer(mut sender: Peer, mut receiver: Peer) {
+    push(mut receiver, sender.out)
+    list.clear(mut sender.out)
+    engine.drained(mut sender.c)
+}
+
+fn finish_message(
+    mut sender: Peer,
+    mut receiver: Peer,
+    ending: Ending,
+    body: bool,
+    response: bool,
+) -> Result[(), String] {
+    let trailers = text_fields(b"x-finished: yes\n")
+    match ending {
+        OnHead => {},
+        EmptyEnd => {
+            if engine.send_data(
+                mut sender.c,
+                mut sender.pool,
+                1,
+                b"",
+                0,
+                0,
+                true,
+                9,
+                mut sender.out,
+            )
+                != Ok(0)
+                || sender.out != b"\x00\x00\x00\x00\x01\x00\x00\x00\x01" {
+                return Error("missing empty DATA END_STREAM")
+            }
+            transfer(mut sender, mut receiver)
+        },
+        TrailerEnd => {
+            if let Error(
+                _,
+            ) = engine.send_headers(
+                mut sender.c,
+                mut sender.pool,
+                1,
+                trailers,
+                true,
+                mut sender.scratch,
+                mut sender.out,
+            ) {
+                return Error("terminal trailers refused")
+            }
+            transfer(mut sender, mut receiver)
+            if !same_fields(engine.scratch_fields(receiver.scratch), trailers) {
+                return Error("lost terminal fields")
+            }
+        },
+    }
+    let sent: engine.StreamState = if response {
+        Closed
+    } else {
+        HalfClosedLocal
+    }
+    let received: engine.StreamState = if response {
+        Closed
+    } else {
+        HalfClosedRemote
+    }
+    if receiver.err != None
+        || receiver.events != message_trace(ending, body, response)
+        || engine.state(sender.c, sender.pool, 1) != sent
+        || engine.state(receiver.c, receiver.pool, 1) != received {
+        return Error("message events or half-close state diverged")
+    }
+    list.clear(mut receiver.events)
+    if body {
+        engine.consumed(mut receiver.c, mut receiver.pool, 1, 2)
+    }
+    Ok(())
+}
+
+fn two_bytes(mut sender: Peer, mut receiver: Peer) -> Result[(), String] {
+    if engine.send_data(mut sender.c, mut sender.pool, 1, b"ab", 0, 2, false, 11, mut sender.out)
+        != Ok(2)
+        || sender.out != b"\x00\x00\x02\x00\x00\x00\x00\x00\x01ab" {
+        return Error("two body bytes were not sent intact")
+    }
+    transfer(mut sender, mut receiver)
+    Ok(())
+}
+
+fn message_pair(
+    method: String,
+    status: String,
+    request_end: Ending,
+    response_end: Ending,
+    window: u64,
+) -> Result[(), String] {
+    let mut limits = h2.limits()
+    limits.tuning.connection_window = 65535
+    limits.tuning.initial_window_size = 2
+    let mut cl = peer(Client, limits)
+    limits.tuning.initial_window_size = window
+    let mut srv = peer(Server, limits)
+    transfer(mut cl, mut srv)
+    if srv.events != [PeerSettings] || srv.err != None {
+        return Error("client preface")
+    }
+    list.clear(mut srv.events)
+
+    let upload = method == "POST" && request_end != OnHead
+    let mut req = common(method)
+    if upload {
+        string.push(mut req, "content-length: 2\n")
+    }
+    let fields = text_fields(string.as_bytes(req))
+    if engine.open(mut cl.c, mut cl.pool, fields, request_end == OnHead, mut cl.scratch, mut cl.out)
+        != Ok(1) {
+        return Error("request refused")
+    }
+    transfer(mut cl, mut srv)
+    if !same_fields(engine.scratch_fields(srv.scratch), fields) {
+        return Error("request fields")
+    }
+    if upload {
+        two_bytes(mut cl, mut srv)?
+    }
+
+    // The request overtakes the server preface. Its two unread bytes count against
+    // the reduced window on ACK, leaving -2, -1 or 0 bytes of stream credit.
+    transfer(mut srv, mut cl)
+    let remaining: u64 = if upload {
+        0
+    } else {
+        window
+    }
+    if cl.err != None
+        || cl.events != [PeerSettings, SettingsAcked]
+        || engine.send_room(cl.c, cl.pool, 1) != remaining {
+        return Error("request credit after server SETTINGS")
+    }
+    list.clear(mut cl.events)
+    transfer(mut cl, mut srv)
+    finish_message(mut cl, mut srv, request_end, upload, false)?
+
+    let bodyless = method == "HEAD" || status == "204"
+    let download = !bodyless && response_end != OnHead
+    let mut text = ":status: \(status)\n"
+    if status != "204" && (method == "HEAD" || download) {
+        string.push(mut text, "content-length: 2\n")
+    }
+    let reply = text_fields(string.as_bytes(text))
+    if let Error(
+        _,
+    ) = engine.send_headers(
+        mut srv.c,
+        mut srv.pool,
+        1,
+        reply,
+        response_end == OnHead,
+        mut srv.scratch,
+        mut srv.out,
+    ) {
+        return Error("response refused")
+    }
+    transfer(mut srv, mut cl)
+    if !same_fields(engine.scratch_fields(cl.scratch), reply) {
+        return Error("response fields")
+    }
+    if response_end != OnHead {
+        if engine.send_room(srv.c, srv.pool, 1) != 2 {
+            return Error("client SETTINGS did not fund the response")
+        }
+        if bodyless {
+            if engine.send_data(mut srv.c, mut srv.pool, 1, b"x", 0, 1, false, 10, mut srv.out)
+                != Error(Message(ContentLengthMismatch))
+                || !list.is_empty(srv.out) {
+                return Error("body byte accepted on HEAD or 204")
+            }
+        } else {
+            two_bytes(mut srv, mut cl)?
+            if engine.send_room(srv.c, srv.pool, 1) != 0 {
+                return Error("response did not spend the stream window")
+            }
+        }
+    }
+    finish_message(mut srv, mut cl, response_end, download, true)?
+    if !engine.release_stream(mut srv.c, mut srv.pool, 1) || engine.live_work(srv.c) != 0 {
+        return Error("completed request retained work")
+    }
+    Ok(())
+}
+
+fn terminal_debt(padded: bool) -> Result[(), String] {
+    let mut limits = h2.limits()
+    limits.tuning.initial_window_size = 0
+    let mut p = peer(Server, limits)
+    let mut start: Bytes = list.new()
+    list.append(mut start, string.as_bytes(frame.PREFACE))
+    frame.write_settings(list.new(), mut start)
+    push(mut p, start)
+    let mut req = common("POST")
+    string.push(mut req, "content-length: 2\n")
+    remote_headers(mut p, 1, req, false)
+    remote_data(mut p, 1, b"a", false)
+    push_frame(mut p, frame.SETTINGS, frame.ACK, 0, b"")
+    list.clear(mut p.events)
+    let from = list.len(p.out)
+    let want: engine.Event = if padded {
+        push_frame(mut p, frame.DATA, frame.PADDED | frame.END_STREAM, 1, b"\x00")
+        StreamError(stream: 1, code: FlowControl, why: ReceiveWindow)
+    } else {
+        remote_data(mut p, 1, b"", true)
+        StreamError(stream: 1, code: Protocol, why: Malformed(ContentLengthMismatch))
+    }
+    let code: u32 = if padded {
+        3
+    } else {
+        1
+    }
+    if p.err != None
+        || p.events != [want]
+        || rst_code_in(p.out, from, 1) != Some(code)
+        || engine.state(p.c, p.pool, 1) != Closed {
+        return Error("window debt confused padding with empty completion or masked truncation")
+    }
+    Ok(())
+}
+
+/// §6.5.3 and §6.9.2. Only stream 1 has one extra byte of credit.
+/// The last setting restores the original size or reduces it, even on overflow.
+fn repeated_window(peak: u32, last: u32) -> Result[(), String] {
+    let mut p = client(h2.limits())
+    for id in [1u32, 3u32] {
+        if engine.open(mut p.c, mut p.pool, request(), false, mut p.scratch, mut p.out) != Ok(id) {
+            return Error("opening streams before SETTINGS")
+        }
+    }
+    window_update_raw(mut p, 1, 1)
+    list.clear(mut p.events)
+    list.clear(mut p.out)
+    let id = frame.SETTINGS_INITIAL_WINDOW_SIZE
+    let mut wire: Bytes = list.new()
+    frame.write_settings([(id, 0), (id, peak), (id, last)], mut wire)
+    push(mut p, list.slice(wire, 0, 21))
+    if p.err != None || !list.is_empty(p.events) || !list.is_empty(p.out) {
+        return Error("partial SETTINGS produced a result")
+    }
+    push(mut p, list.slice(wire, 21, 27))
+    if peak == 2147483647 {
+        if p.err != Some(engine.ConnError(code: FlowControl, why: WindowOverflow))
+            || !list.is_empty(p.events)
+            || list.len(p.out) != 17
+            || p.out[3] != frame.GOAWAY
+            || list.slice(p.out, 13, 17) != b"\x00\x00\x00\x03" {
+            return Error("later SETTINGS masked a stream window overflow")
+        }
+    } else {
+        let room: u64 = int.widen(last)
+        if p.err != None
+            || p.events != [PeerSettings]
+            || p.out != b"\x00\x00\x00\x04\x01\x00\x00\x00\x00"
+            || engine.send_room(p.c, p.pool, 1) != std.order.min(65535, room + 1)
+            || engine.send_room(p.c, p.pool, 3) != room {
+            return Error("SETTINGS lost per-stream credit or changed connection credit")
+        }
+    }
+    Ok(())
+}
+
+@test
+pub fn engine_message_completion_across_settings() -> Result[(), String] {
+    for window in 0u64 .. 3 {
+        for request_end in [OnHead, EmptyEnd, TrailerEnd] {
+            for response_end in [OnHead, EmptyEnd, TrailerEnd] {
+                message_pair("POST", "200", request_end, response_end, window)?
+                message_pair("HEAD", "200", request_end, response_end, window)?
+                message_pair("GET", "204", request_end, response_end, window)?
+            }
+        }
+    }
+    for last in [3u32, 65535u32] {
+        repeated_window(2147483646, last)?
+        repeated_window(2147483647, last)?
+    }
+    terminal_debt(false)?
+    terminal_debt(true)?
+    Ok(())
+}

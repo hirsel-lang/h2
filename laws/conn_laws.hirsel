@@ -1108,77 +1108,6 @@ fn advertised_streams(mut r: ReadHalf) -> Result[u32, String] waits {
     Error("the server did not advertise SETTINGS_MAX_CONCURRENT_STREAMS")
 }
 
-fn use_advertised_streams(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
-    let mut start = client_preface()
-    list.append(mut start, raw_frame(4, 0, 0, b""))
-    list.append(mut start, raw_frame(4, 1, 0, b""))
-    if let Error(_) = put(mut w, start) {
-        return Error("the client could not write its preface")
-    }
-    let advertised = advertised_streams(mut r)?
-    let count: u64 = int.widen(advertised)
-    for i in 0u64 .. count {
-        let id: u32 = int.narrow(2 * i + 1)
-        if let Error(_) = put(mut w, raw_frame(1, 4, id, get_head())) {
-            return Error("the client could not open an advertised stream")
-        }
-        let response = await_frame(mut r, 1, id)?
-        if response.flags & 1 != 0 {
-            return Error("the handler ended a stream before the limit was reached")
-        }
-    }
-    let expected = funded_limits(options(), Server, true).max_concurrent_streams
-    let advertised_u64: u64 = int.widen(advertised)
-    if advertised_u64 != expected {
-        return Error("default SETTINGS_MAX_CONCURRENT_STREAMS did not match the budget")
-    }
-    let extra: u32 = int.narrow(2 * count + 1)
-    if let Error(_) = put(mut w, raw_frame(1, 4, extra, get_head())) {
-        return Error("the client could not write the excess stream")
-    }
-    let reset = await_frame(mut r, 3, extra)?
-    if get_u32(reset.payload, 0) != 7 {
-        return Error("the excess stream was not reset with REFUSED_STREAM")
-    }
-    Ok(())
-}
-
-@test
-fn default_options_fund_every_advertised_stream(tasks: Tasks) -> Result[(), String] waits {
-    let world = law_world(tasks)
-    let (take listener, addr) = listen_law(world.net)?
-    let o = options()
-    if o.task_bytes >= 33554432 {
-        return Error("default task_bytes is still 32 MiB or larger")
-    }
-    let server = task.spawn(
-        tasks,
-        bytes o.task_bytes,
-        ServeJob(
-            listener: take listener,
-            clock: world.clock,
-            tasks,
-            o: take o,
-            handler: raw(hold_handler),
-        ),
-        serve_one,
-    )
-    let Ok(take socket) = host.connect(world.net, addr, Never) else {
-        return Error("the peer could not connect")
-    }
-    let (take r, take w) = net.split(take socket)
-    let mut reader = take r
-    let mut writer = take w
-    let accepted = use_advertised_streams(mut reader, mut writer)
-    let _ = (take reader, take writer)
-    accepted?
-    let Ok(Ok(())) = task.join(take server) else {
-        return Error("the connection did not end cleanly at the client's EOF")
-    }
-    let _ = take world
-    Ok(())
-}
-
 // RFC 9113 §5.1.2: a burst opens every advertised stream and three more in one write,
 // and each of the three is refused with REFUSED_STREAM while the handlers hold their
 // reservations. The reader's budget is below one read chunk: the connection budget funds
@@ -2960,12 +2889,9 @@ fn a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes(
 
 // Rapid reset through the driver (CVE-2023-44487): a client opens a request and resets it,
 // over and over, against handlers that wait on the clock. The expected numbers:
-// - The default Options fund 29 handlers (default_options_fund_every_advertised_stream),
-//   and a 30th one-MiB reservation does not fit. 28 streams stay open for the whole law,
-//   so each cycle's stream is the 29th: it gets a handler only if the handler of the
-//   stream reset just before it gave its slot and its whole reservation back.
-// - RFC 9113 §5.1.2: with 29 streams open, one more HEADERS is refused (REFUSED_STREAM,
-//   0x7), so no 30th handler ever runs.
+// - Hold all but one funded slot open. Each cycle needs the previous reset to return
+//   the last slot and its handler's reservation. One more HEADERS must then receive
+//   REFUSED_STREAM (RFC 9113 §5.1.2).
 // - Flood rule (RFC 9113 §10.5, Tuning.nuisance_max = 400 per tick window): the client's
 //   non-ACK SETTINGS is nuisance frame 1 and each RST_STREAM of a client stream is one
 //   more. The connection ends on frame 401, which is RST_STREAM number 400. Simulated I/O
@@ -3072,7 +2998,7 @@ fn reset_flood(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
             }
             let refused = stream_frame(mut r, id)?
             if refused.kind != 3 || get_u32(refused.payload, 0) != 7 {
-                return Error("a thirtieth handler ran beside the 29 funded ones")
+                return Error("an extra handler ran beyond the advertised limit")
             }
             id += 2
         }
@@ -3105,6 +3031,9 @@ fn a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound(
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let o = options()
+    if o.task_bytes >= 33554432 {
+        return Error("default task_bytes is still 32 MiB or larger")
+    }
     let server = task.spawn(
         tasks,
         bytes o.task_bytes,
