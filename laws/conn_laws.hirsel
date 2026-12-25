@@ -4437,3 +4437,551 @@ fn trapped_connections_release_their_slots_and_loans_in_each_unit(
     }
     Ok(())
 }
+
+fn read_exact_until(mut r: ReadHalf, n: u64, until: Until) -> Result[Bytes, NetError] waits {
+    let mut b: Bytes = list.with_capacity(n)
+    while list.len(b) < n {
+        match host.recv_bounded(mut r, mut b, n - list.len(b), until) {
+            Ok(0) => return Error(Reset),
+            Ok(_) => {},
+            Error(e) => return Error(e),
+        }
+    }
+    Ok(take b)
+}
+
+fn read_frame_until(mut r: ReadHalf, until: Until) -> Result[Frame, NetError] waits {
+    let head = read_exact_until(mut r, 9, until)?
+    let mut n: u64 = 0
+    for i in 0u64 .. 3 {
+        let byte: u64 = int.widen(head[i])
+        n = (n << 8) | byte
+    }
+    let payload = read_exact_until(mut r, n, until)?
+    Ok(Frame(
+        kind: head[3],
+        flags: head[4],
+        stream: get_u32(head, 5) & 0x7fffffff,
+        payload: take payload,
+    ))
+}
+
+fn tls_law_byte(tag: u64, off: u64) -> u8 noalloc {
+    int.narrow((tag * 31 + off * 17 + (off >> 8)) & 0xff)
+}
+
+fn tls_law_fill(tag: u64, start: u64, n: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut b, tls_law_byte(tag, start + i))
+    }
+    take b
+}
+
+fn parse_u64_slice(b: Bytes, lo: u64, hi: u64) -> Option[u64] noalloc {
+    if lo >= hi {
+        return None
+    }
+    let mut v: u64 = 0
+    for i in lo .. hi {
+        let c = b[i]
+        if c < 48 || c > 57 {
+            return None
+        }
+        v = v * 10 + (int.widen(c - 48) : u64)
+    }
+    Some(v)
+}
+
+fn parse_tls_path(path: Bytes) -> Option[(bool, u64, u64)] noalloc {
+    if list.len(path) < 6 || path[0] != 47 || path[2] != 47 {
+        return None
+    }
+    let is_direct = if path[1] == 100 {
+        true
+    } else if path[1] == 114 {
+        false
+    } else {
+        return None
+    }
+    let mut sep: u64 = 0
+    for i in 3u64 .. list.len(path) {
+        if path[i] == 47 {
+            sep = i
+            break
+        }
+    }
+    if sep == 0 {
+        return None
+    }
+    let Some(tag) = parse_u64_slice(path, 3, sep) else {
+        return None
+    }
+    let Some(size) = parse_u64_slice(path, sep + 1, list.len(path)) else {
+        return None
+    }
+    Some((is_direct, tag, size))
+}
+
+fn tls_path_bytes(is_direct: bool, tag: u64, size: u64) -> Bytes {
+    let mode = if is_direct {
+        "d"
+    } else {
+        "r"
+    }
+    clone(string.as_bytes("/\(mode)/\(tag)/\(size)"))
+}
+
+fn find_path_field(fields: hpack.Fields) -> Option[Bytes] {
+    for i in 0u64 .. hpack.count(fields) {
+        if hpack.name(fields, i) == b":path" {
+            return Some(clone(hpack.value(fields, i)))
+        }
+    }
+    None
+}
+
+fn tls_flush_direct(_: (), fields: hpack.Fields) -> Option[Reply] {
+    let Some(path) = find_path_field(fields) else {
+        return None
+    }
+    let Some((is_direct, tag, size)) = parse_tls_path(path) else {
+        return None
+    }
+    if !is_direct {
+        return None
+    }
+    let mut head = result.unwrap(hpack.fields(256, 4))
+    hpack.push(mut head, b":status", b"200", false)
+    hpack.push(mut head, b"x-tag", string.as_bytes("\(tag)"), false)
+    Some(Reply(head: take head, body: tls_law_fill(tag, 0, size)))
+}
+
+fn tls_flush_raw(_: (), take s: Stream) waits {
+    let Ok(Head(take fields, _)) = next(s) else {
+        return
+    }
+    let Some(path) = find_path_field(fields) else {
+        return
+    }
+    let Some((_, tag, size)) = parse_tls_path(path) else {
+        return
+    }
+    let mut head = result.unwrap(hpack.fields(256, 4))
+    hpack.push(mut head, b":status", b"200", false)
+    hpack.push(mut head, b"x-tag", string.as_bytes("\(tag)"), false)
+    if size == 0 {
+        let _ = respond(s, head, true)
+        return
+    }
+    if let Error(_) = respond(s, head, false) {
+        return
+    }
+    let step: u64 = if tag % 3 == 0 {
+        4096
+    } else if tag % 3 == 1 {
+        16384
+    } else {
+        16385
+    }
+    let mut off: u64 = 0
+    while off < size {
+        let take_n = std.order.min(step, size - off)
+        let last = off + take_n == size
+        if let Error(_) = write(s, tls_law_fill(tag, off, take_n), last) {
+            return
+        }
+        off += take_n
+    }
+}
+
+type TlsFlushServer: send {
+    listener: Listener,
+    clock: Clock,
+    tasks: Tasks,
+    o: Options,
+    roots: Sender[Bytes],
+    via_serve_connection: bool
+}
+
+fn serve_tls_flush(take job: TlsFlushServer) -> Result[(), Error] waits {
+    let TlsFlushServer(
+        listener: take l,
+        clock,
+        tasks,
+        o: take o,
+        roots: take roots,
+        via_serve_connection,
+    ) = take job
+    let mut listener = take l
+    let v = provide.random(6455)
+    let from = option.unwrap(std.time.from_unix_ms(0))
+    let to = option.unwrap(std.time.from_unix_ms(4102444800000))
+    let mut ca = result.unwrap(std.https.run_ca(v, "h2 law CA", from, to))
+    let mut names: List[std.x509_build.San] = list.new()
+    list.push(mut names, Dns("h2.test"))
+    let mut certified: List[std.https.Identity] = list.new()
+    list.push(mut certified, result.unwrap(std.https.issue(mut ca, v, "h2.test", names)))
+    let mut pem: Bytes = list.new()
+    std.https.push_roots(mut pem, ca)
+    let _ = channel.send(roots, take pem)
+    let Ok((take socket, _)) = host.accept(mut listener, Never) else {
+        return Error(Closed)
+    }
+    let Some(take held) = std.https.server(take certified) else {
+        return Error(Closed)
+    }
+    let (take r, take w) = accept_h2(take socket, held, Never)?
+    let handler = direct(tls_flush_direct, 2000000, tls_flush_raw)
+    if via_serve_connection {
+        serve_connection(tasks, clock, None, take r, take w, take o, (), handler)
+    } else {
+        let limits = funded_limits(o, Server, true)
+        let lend_max = beyond(o)
+        serve_transport(
+            tasks,
+            clock,
+            None,
+            limits,
+            true,
+            take r,
+            take w,
+            take o,
+            Serving(state: arc.new(()), handler),
+            None,
+            None,
+            lend_max,
+        )
+    }
+}
+
+type ExpectedStream {
+    id: u32,
+    tag: u64,
+    want: u64,
+    got: u64,
+    headed: bool,
+    ended: bool
+}
+
+fn find_expected(list_in: List[ExpectedStream], id: u32) -> Option[u64] noalloc {
+    for i in 0u64 .. list.len(list_in) {
+        if list_in[i].id == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn drain_expected(
+    mut reader: ReadHalf,
+    mut decoder: hpack.Decoder,
+    clock: Clock,
+    mut expected: List[ExpectedStream],
+    total: u64,
+    pause_every: u64,
+) -> Result[(), String] waits {
+    let mut remaining = total
+    let mut frames_seen: u64 = 0
+    while remaining > 0 {
+        let until = At(clock, host.mono_ns(clock) + 5000000000)
+        let Ok(take f) = read_frame_until(mut reader, until) else {
+            return Error("timed out or closed while \(remaining) TLS streams remained unfinished")
+        }
+        if f.kind == 3 || f.kind == 7 {
+            return Error(
+                "unexpected control termination frame kind \(f.kind) on stream \(f.stream)",
+            )
+        }
+        if f.kind != 1 && f.kind != 0 {
+            continue
+        }
+        let Some(idx) = find_expected(expected, f.stream) else {
+            return Error("frame for unexpected stream \(f.stream)")
+        }
+        if expected[idx].ended {
+            return Error("frame arrived after END_STREAM on stream \(f.stream)")
+        }
+        if f.kind == 1 {
+            if expected[idx].headed {
+                return Error("duplicate HEADERS on stream \(f.stream)")
+            }
+            if f.flags & 4 == 0 {
+                return Error("expected END_HEADERS on stream \(f.stream)")
+            }
+            let mut decoded = result.unwrap(hpack.fields(256, 8))
+            if let Error(
+                _,
+            ) = hpack.decode(mut decoder, f.payload, 0, list.len(f.payload), 4096, mut decoded) {
+                return Error("HPACK decode failed on stream \(f.stream)")
+            }
+            let mut status_ok = false
+            let mut tag_ok = false
+            let want_tag = string.as_bytes("\(expected[idx].tag)")
+            for j in 0u64 .. hpack.count(decoded) {
+                let n = hpack.name(decoded, j)
+                let v = hpack.value(decoded, j)
+                if n == b":status" && v == b"200" {
+                    status_ok = true
+                }
+                if n == b"x-tag" && v == want_tag {
+                    tag_ok = true
+                }
+            }
+            if !status_ok || !tag_ok {
+                return Error("HEADERS mismatch on stream \(f.stream)")
+            }
+            expected[idx].headed = true
+        } else {
+            if !expected[idx].headed {
+                return Error("DATA before HEADERS on stream \(f.stream)")
+            }
+            let base = expected[idx].got
+            let n = list.len(f.payload)
+            if base + n > expected[idx].want {
+                return Error(
+                    "DATA overflow on stream \(f.stream): got \(base + n) > \(expected[idx].want)",
+                )
+            }
+            let tag = expected[idx].tag
+            for j in 0u64 .. n {
+                let want_byte = tls_law_byte(tag, base + j)
+                if f.payload[j] != want_byte {
+                    return Error("corrupt byte on stream \(f.stream) at offset \(base + j)")
+                }
+            }
+            expected[idx].got = base + n
+        }
+        if f.flags & 1 != 0 {
+            if !expected[idx].headed || expected[idx].got != expected[idx].want {
+                return Error(
+                    "premature END_STREAM on stream \(f.stream): got \(expected[idx].got) of \(expected[idx].want)",
+                )
+            }
+            expected[idx].ended = true
+            remaining -= 1
+        }
+        frames_seen += 1
+        if pause_every > 0 && frames_seen % pause_every == 0 && frames_seen <= pause_every * 3 {
+            host.sleep_until(clock, host.mono_ns(clock) + 15000000)
+        }
+    }
+    Ok(())
+}
+
+fn run_tls_flush_case(
+    tasks: Tasks,
+    n: Net,
+    clock: Clock,
+    via_serve_connection: bool,
+    tight_buffers: bool,
+) -> Result[(), String] waits {
+    let mut tcp = net.tcp_defaults()
+    if tight_buffers {
+        tcp.send_bytes = 4096
+        tcp.recv_bytes = 4096
+    }
+    let (
+        take listener,
+        addr,
+    ) = match host.listen_with(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 1, tcp) {
+        Ok(take pair) => pair,
+        Error(_) => return Error("the scripted listener could not listen"),
+    }
+    let mut o = options()
+    o.max_concurrent_streams = Some(16)
+    o.handler_bytes = 65536
+    o.task_bytes = engine.reservation(h2.limits()) + 2 * o.io_bytes + 16 * o.handler_bytes + 2 * MIB
+    let (take tell, take told): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes + 2 * MIB,
+        TlsFlushServer(
+            listener: take listener,
+            clock,
+            tasks,
+            o: take o,
+            roots: take tell,
+            via_serve_connection,
+        ),
+        serve_tls_flush,
+    )
+    let Ok(take socket) = host.connect_with(n, addr, tcp, Never) else {
+        return Error("client connect failed")
+    }
+    let Ok(take pem) = channel.receive(told) else {
+        return Error("missing test certificate")
+    }
+    let (
+        take r,
+        take w,
+    ) = match tls.connect(n, take socket, "h2.test", Roots(take pem), ["h2"], Never) {
+        Ok((take r, take w, _)) => (take r, take w),
+        Error(e) => {
+            let tag = match e {
+                Denied => "Denied",
+                Reset => "Reset",
+                Refused => "Refused",
+                TimedOut => "TimedOut",
+                Aborted => "Aborted",
+                _ => "Other",
+            }
+            let s_tag = match task.join(take server) {
+                Ok(Ok(())) => "server Ok",
+                Ok(Error(NoAlpn)) => "server NoAlpn",
+                Ok(Error(Closed)) => "server Closed",
+                Ok(Error(Timeout)) => "server Timeout",
+                Ok(Error(Net(_))) => "server Net",
+                Ok(Error(_)) => "server OtherErr",
+                Error(_) => "server TaskErr",
+            }
+            return Error("TLS handshake failed: \(tag) / \(s_tag)")
+        },
+    }
+    let mut reader = take r
+    let mut writer = take w
+    let mut decoder = hpack.decoder(4096)
+
+    // Wide flow-control windows so TCP socket send/recv buffers (not H2 windows) apply backpressure.
+    let mut preface = client_preface()
+    list.append(mut preface, raw_frame(4, 0, 0, b"\x00\x04\x00\x20\x00\x00"))
+    list.append(mut preface, raw_frame(4, 1, 0, b""))
+    list.append(mut preface, raw_frame(8, 0, 0, b"\x02\x00\x00\x00"))
+    if let Error(_) = put(mut writer, preface) {
+        return Error("failed to write preface")
+    }
+
+    let mut next_id: u32 = 1
+    let mut next_tag: u64 = 1
+
+    // Phase 1: inline single-record and multi-record TLS replies around the 16384 B boundary.
+    let inline_sizes: Inline[u64, 8] = [0, 1, 113, 16375, 16384, 16385, 32768, 49153]
+    let mut phase1_req: Bytes = list.new()
+    let mut phase1_exp: List[ExpectedStream] = list.new()
+    for i in 0u64 .. 8 {
+        let is_direct = i % 2 == 0
+        let size = inline_sizes[i]
+        let id = next_id
+        let tag = next_tag
+        next_id += 2
+        next_tag += 1
+        list.append(mut phase1_req, ask_path(id, tls_path_bytes(is_direct, tag, size), true))
+        list.push(
+            mut phase1_exp,
+            ExpectedStream(id, tag, want: size, got: 0, headed: false, ended: false),
+        )
+    }
+    if let Error(_) = put(mut writer, phase1_req) {
+        return Error("failed to write phase 1 requests")
+    }
+    let p1_count = list.len(phase1_exp)
+    drain_expected(mut reader, mut decoder, clock, mut phase1_exp, p1_count, 0)?
+
+    // Phase 2: on tight socket buffers, sweep single-record direct bursts (1..6 x 12 KiB)
+    // with idle tails so the final <= 16384 B TLS record hits EAGAIN at `at == end` with
+    // buffered ciphertext in TlsStream.outgoing, catching any missing confirm_sent in flush()
+    // or write_all().
+    if tight_buffers {
+        for count in [1u64, 2u64, 3u64, 4u64, 6u64] {
+            let mut exp: List[ExpectedStream] = list.new()
+            for _ in 0u64 .. count {
+                let id = next_id
+                let tag = next_tag
+                next_id += 2
+                next_tag += 1
+                let size: u64 = if count == 1 {
+                    16000
+                } else {
+                    12000
+                }
+                if let Error(
+                    _,
+                ) = put(mut writer, ask_path(id, tls_path_bytes(true, tag, size), true)) {
+                    return Error("failed to write tight-buffer direct request")
+                }
+                list.push(
+                    mut exp,
+                    ExpectedStream(id, tag, want: size, got: 0, headed: false, ended: false),
+                )
+                host.sleep_until(clock, host.mono_ns(clock) + 5000000)
+            }
+            host.sleep_until(clock, host.mono_ns(clock) + 20000000)
+            let total = list.len(exp)
+            drain_expected(mut reader, mut decoder, clock, mut exp, total, 0)?
+        }
+    }
+
+    // Phase 3: force real TCP backpressure -> TimedOut -> Writer handoff across mixed direct/raw
+    // streams (both multi-record at < end and final-record at == end with buffered TLS ciphertext),
+    // then stop writing requests and drain the entire idle tail under a bounded deadline.
+    let mut phase2_req: Bytes = list.new()
+    let mut phase2_exp: List[ExpectedStream] = list.new()
+    let burst_sizes: Inline[u64, 6] = [17, 4096, 16384, 16385, 32768, 49153]
+    for i in 0u64 .. 16 {
+        let raw_large = i < 10
+        let is_direct = !raw_large
+        let size: u64 = if raw_large {
+            if i % 2 == 0 {
+                1048576u64
+            } else {
+                786432u64
+            }
+        } else {
+            burst_sizes[i - 10]
+        }
+        let id = next_id
+        let tag = next_tag
+        next_id += 2
+        next_tag += 1
+        list.append(mut phase2_req, ask_path(id, tls_path_bytes(is_direct, tag, size), true))
+        list.push(
+            mut phase2_exp,
+            ExpectedStream(id, tag, want: size, got: 0, headed: false, ended: false),
+        )
+    }
+    if let Error(_) = put(mut writer, phase2_req) {
+        return Error("failed to write phase 2 burst")
+    }
+    // Let the server saturate the kernel loopback buffer and transition through TimedOut -> Writer.
+    host.sleep_until(clock, host.mono_ns(clock) + 80000000)
+    let p2_count = list.len(phase2_exp)
+    drain_expected(mut reader, mut decoder, clock, mut phase2_exp, p2_count, 24)?
+
+    // Phase 3: verify inline TLS resumes cleanly after Writer handoff completes.
+    let mut phase3_req: Bytes = list.new()
+    let mut phase3_exp: List[ExpectedStream] = list.new()
+    for (is_direct, size) in [(true, 0u64), (true, 16385u64), (false, 32769u64), (true, 257u64)] {
+        let id = next_id
+        let tag = next_tag
+        next_id += 2
+        next_tag += 1
+        list.append(mut phase3_req, ask_path(id, tls_path_bytes(is_direct, tag, size), true))
+        list.push(
+            mut phase3_exp,
+            ExpectedStream(id, tag, want: size, got: 0, headed: false, ended: false),
+        )
+    }
+    if let Error(_) = put(mut writer, phase3_req) {
+        return Error("failed to write phase 3 recovery requests")
+    }
+    let p3_count = list.len(phase3_exp)
+    drain_expected(mut reader, mut decoder, clock, mut phase3_exp, p3_count, 0)?
+
+    let _ = (take reader, take writer)
+    match task.join(take server) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Error(_)) => Error("TLS server did not exit cleanly"),
+        Error(_) => Error("TLS server task failed"),
+    }
+}
+
+@test
+fn tls_inline_flush_and_writer_handoff_preserve_frames_without_stalling(
+    tasks: Tasks,
+    n: Net,
+    clock: Clock,
+) -> Result[(), String] waits {
+    run_tls_flush_case(tasks, n, clock, false, true)?;
+    run_tls_flush_case(tasks, n, clock, true, true)?;
+    run_tls_flush_case(tasks, n, clock, false, false)
+}

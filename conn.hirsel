@@ -575,9 +575,10 @@ fn read_loop(take job: ReadJob) -> Option[ReadHalf] waits {
 
 fn write_all(mut w: WriteHalf, b: Bytes, until: Until) -> Result[(), NetError] waits {
     let end = list.len(b)
+    let empty = list.slice(b, end, end)
     let mut at: u64 = 0
     while at < end {
-        match host.send_pair(mut w, list.slice(b, at, end), list.slice(b, end, end), until) {
+        match host.send_pair(mut w, list.slice(b, at, end), empty, until) {
             Ok(n) if n > 0 => {
                 at += n
             },
@@ -585,6 +586,7 @@ fn write_all(mut w: WriteHalf, b: Bytes, until: Until) -> Result[(), NetError] w
             Error(error) => return Error(error),
         }
     }
+    let _ = host.send_pair(mut w, empty, empty, until)?
     Ok(())
 }
 
@@ -702,7 +704,7 @@ type Live {
     owed: u32,
     /// None, like alive, for a reply made without a task.
     tx: Option[Sender[Item]],
-    held: Deque[Item],
+    held: Option[Deque[Item]],
     held_bytes: u64,
     /// Body bytes on the channel not yet read.
     unread: u64,
@@ -963,7 +965,7 @@ fn blank_live(
     Live(
         id,
         tx: take tx,
-        held: deque.new(),
+        held: None,
         held_bytes: 0,
         unread: 0,
         sending: None,
@@ -1017,6 +1019,13 @@ fn body_size(item: Item) -> u64 {
     }
 }
 
+fn held_empty(held: Option[Deque[Item]]) -> bool noalloc {
+    match held {
+        Some(d) => deque.len(d) == 0,
+        None => true,
+    }
+}
+
 /// Queues item on slot i's channel, holding it when the channel is full. False when the
 /// application dropped the stream.
 fn deliver(mut m: Machine, i: u64, take item: Item) -> bool {
@@ -1029,7 +1038,7 @@ fn deliver(mut m: Machine, i: u64, take item: Item) -> bool {
     if size > 0 && size < FULL_FRAME {
         m.streams[i].owed += 1
     }
-    if deque.len(m.streams[i].held) == 0 {
+    if held_empty(m.streams[i].held) {
         match offer(m.streams[i], take item) {
             Ok(()) => {
                 m.streams[i].unread += size
@@ -1046,31 +1055,26 @@ fn deliver(mut m: Machine, i: u64, take item: Item) -> bool {
     true
 }
 
-/// Holds item. Body bytes fill the held buffer before them, then one of their own, and the
-/// buffers of one stream never take more than its window: what they have room for beyond
-/// their bytes is the peer's still to send.
-fn hold(mut s: Live, take item: Item, size: u64, window: u64) {
-    let left = int.saturating_sub(window, s.unread + s.held_bytes)
-    s.held_bytes += size
+fn push_held(mut q: Deque[Item], take item: Item, size: u64, left: u64) {
     let (take data, end): (Bytes, bool) = match take item {
         Got(Body(take body, last)) => (take body, last),
         take other => {
-            deque.push_back(mut s.held, take other)
+            deque.push_back(mut q, take other)
             return
         },
     }
     let mut at: u64 = 0
-    match deque.pop_back(mut s.held) {
+    match deque.pop_back(mut q) {
         Some(Got(Body(take prior, false))) => {
             let mut tail = take prior
             at = std.order.min(size, list.capacity(tail) - list.len(tail))
             list.append(mut tail, list.slice(data, 0, at))
-            deque.push_back(mut s.held, Got(Body(take tail, end && at == size)))
+            deque.push_back(mut q, Got(Body(take tail, end && at == size)))
             if at == size {
                 return
             }
         },
-        Some(take other) => deque.push_back(mut s.held, take other),
+        Some(take other) => deque.push_back(mut q, take other),
         None => {},
     }
     let rest = size - at
@@ -1081,7 +1085,21 @@ fn hold(mut s: Live, take item: Item, size: u64, window: u64) {
     }
     let mut part: Bytes = list.with_capacity(std.order.max(rest, least))
     list.append(mut part, list.slice(data, at, size))
-    deque.push_back(mut s.held, Got(Body(take part, end)))
+    deque.push_back(mut q, Got(Body(take part, end)))
+}
+
+/// Holds item. Body bytes fill the held buffer before them, then one of their own, and the
+/// buffers of one stream never take more than its window: what they have room for beyond
+/// their bytes is the peer's still to send.
+fn hold(mut s: Live, take item: Item, size: u64, window: u64) {
+    let left = int.saturating_sub(window, s.unread + s.held_bytes)
+    s.held_bytes += size
+    let mut q = match replace(mut s.held, None) {
+        Some(take d) => take d,
+        None => deque.new(),
+    }
+    push_held(mut q, take item, size, left)
+    s.held = Some(take q)
 }
 
 /// The room a piece's buffer may have to spare.
@@ -1104,7 +1122,11 @@ fn trimmed(take item: Item) -> Item {
 
 /// Moves held items to slot i's channel while it has room.
 fn flush_held(mut m: Machine, i: u64) {
-    while let Some(take item) = deque.pop_front(mut m.streams[i].held) {
+    let Some(take d) = replace(mut m.streams[i].held, None) else {
+        return
+    }
+    let mut q = take d
+    while let Some(take item) = deque.pop_front(mut q) {
         let size = body_size(item)
         match offer(m.streams[i], trimmed(take item)) {
             Ok(()) => {
@@ -1112,15 +1134,18 @@ fn flush_held(mut m: Machine, i: u64) {
                 m.streams[i].unread += size
             },
             Error(Full(take back)) => {
-                deque.push_front(mut m.streams[i].held, take back)
+                deque.push_front(mut q, take back)
+                m.streams[i].held = Some(take q)
                 return
             },
             Error(Closed(take back)) => {
-                deque.push_front(mut m.streams[i].held, take back)
+                deque.push_front(mut q, take back)
+                m.streams[i].held = Some(take q)
                 return
             },
         }
     }
+    m.streams[i].held = Some(take q)
 }
 
 /// The most body bytes a peer can have sent on one stream that nobody has read.
@@ -1390,7 +1415,7 @@ fn wants_data(s: Live) -> bool {
         Some(_) => true,
         None => false,
     }
-    !s.ended && !writes && s.unread == 0 && deque.len(s.held) == 0
+    !s.ended && !writes && s.unread == 0 && held_empty(s.held)
 }
 
 /// Starts the count of s anew.
@@ -1654,7 +1679,7 @@ fn retired(m: Machine, i: u64) -> bool {
     }
     s.ended
         && quiet
-        && deque.len(s.held) == 0
+        && held_empty(s.held)
         && s.unread == 0
         && engine.state(m.c, m.pool, s.id) == Closed
 }
@@ -2262,7 +2287,7 @@ fn hold_output(mut m: Machine, t: u64) -> bool waits {
                 let lull = m.streams[i].lull
                 m.streams[i].apart = lull
                 m.streams[i].lull = std.order.min(2 * lull, APART)
-                let empty = m.streams[i].unread == 0 && deque.len(m.streams[i].held) == 0
+                let empty = m.streams[i].unread == 0 && held_empty(m.streams[i].held)
                 if lull == APART || (!slow && empty) {
                     m.streams[i].owed = 0
                 }
@@ -2784,23 +2809,45 @@ fn keep_output(mut m: Machine, take sent: Bytes) {
     }
 }
 
-/// Writes out. A cleartext socket is tried here first, and the writer gets what it does not
-/// take. TLS always goes to the writer: a send cut short can leave ciphertext behind that
-/// only a later send would flush. On a supplied clock a past deadline sends nothing.
-/// Returns true if all of out went here, so no Written follows.
+/// Writes out. Both cleartext and TLS sockets are tried inline first with a non-blocking
+/// deadline, confirming that any buffered TLS ciphertext reached the socket before clearing
+/// out. Whatever does not leave immediately goes to the writer. On a supplied clock a past
+/// deadline sends nothing. Returns true if all of out went here, so no Written follows.
 fn flush(mut m: Machine, link: Link, t: u64, until: Until) -> Result[bool, Error] waits {
-    if list.len(m.out) == 0 {
+    let end = list.len(m.out)
+    if end == 0 {
         return Ok(false)
     }
     let Some(take idle) = replace(mut m.write, None) else {
         return Ok(false)
     }
     let mut half = take idle
+    let empty = list.slice(m.out, 0, 0)
     let mut at: u64 = 0
-    if !m.secured {
-        match host.send_pair(mut half, m.out, b"", At(m.clock, t)) {
-            Ok(n) => {
-                at = n
+    let mut confirmed = false
+    let inline_until = At(m.clock, t)
+    while at < end {
+        match host.send_pair(mut half, list.slice(m.out, at, end), empty, inline_until) {
+            Ok(n) if n > 0 => {
+                at += n
+            },
+            Ok(_) => {
+                m.write = Some(take half)
+                list.clear(mut m.out)
+                return Error(net_error(Reset))
+            },
+            Error(TimedOut) => break,
+            Error(error) => {
+                m.write = Some(take half)
+                list.clear(mut m.out)
+                return Error(net_error(error))
+            },
+        }
+    }
+    if at == end {
+        match host.send_pair(mut half, empty, empty, inline_until) {
+            Ok(_) => {
+                confirmed = true
             },
             Error(TimedOut) => {},
             Error(error) => {
@@ -2809,16 +2856,16 @@ fn flush(mut m: Machine, link: Link, t: u64, until: Until) -> Result[bool, Error
                 return Error(net_error(error))
             },
         }
-        if at == list.len(m.out) {
-            m.write = Some(take half)
-            engine.drained(mut m.c)
-            if list.capacity(m.out) <= KEPT_OUTPUT {
-                list.clear(mut m.out)
-            } else {
-                m.out = list.new()
-            }
-            return Ok(true)
+    }
+    if confirmed {
+        m.write = Some(take half)
+        engine.drained(mut m.c)
+        if list.capacity(m.out) <= KEPT_OUTPUT {
+            list.clear(mut m.out)
+        } else {
+            m.out = list.new()
         }
+        return Ok(true)
     }
     let body = replace(mut m.out, list.new())
     match channel.try_send(link.output, WritePacket(write: take half, body: take body, at, until)) {
