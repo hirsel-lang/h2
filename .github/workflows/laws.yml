@@ -78,6 +78,8 @@ jobs:
         hirsel.ai/h2@6/laws/engine_goaway_sent_gives_minimal_processing
         hirsel.ai/h2@6/laws/engine_head_state_tracks_partial_headers_and_continuations
         hirsel.ai/h2@6/laws/engine_idle_memory_is_within_16kib_cap
+        hirsel.ai/h2@6/laws/engine_inbound_data_slot_multiplexed_and_chunked_matches_oracle
+        hirsel.ai/h2@6/laws/engine_inbound_data_slot_recycling_and_shared_pool_isolation
         hirsel.ai/h2@6/laws/engine_no_content_response_keeps_its_content_length
         hirsel.ai/h2@6/laws/engine_ping_backlog_is_calm
         hirsel.ai/h2@6/laws/engine_quiet_tables_follow_the_acknowledgement
@@ -128,7 +130,7 @@ jobs:
         hirsel.ai/h2_server@2/h2_server/uploads_a_small_server_cannot_hold_are_refused_unprocessed_and_the_rest_finish
         hirsel.ai/h2_server@2/h2_server/widened_room_is_back_when_the_handler_ends
         hirsel.ai/h2_server@2/h2_server/widened_room_is_capped_and_never_keeps_other_connections_out
-      floors: '{". --grant Tasks --grant Net --grant Clock": 82, "server --grant Tasks --grant Cores=2 --grant Net --grant Clock": 16}'
+      floors: '{". --grant Tasks --grant Net --grant Clock": 84, "server --grant Tasks --grant Cores=2 --grant Net --grant Clock": 16}'
 
   # What hirsel add asks for: h2 alone must never need Cores or Stderr.
   released-toolchain:

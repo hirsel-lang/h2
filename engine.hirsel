@@ -285,7 +285,7 @@ type Rx: key =
     RxPreface(got: u64)
     | RxHeader(got: u64)
     | RxFixed(h: frame.Header, need: u64, got: u64)
-    | RxData(stream: u32, left: u64, pad: u64, end_stream: bool)
+    | RxData(stream: u32, slot: u32, left: u64, pad: u64, end_stream: bool)
     | RxBlock(left: u64, pad: u64, end_headers: bool)
     | RxEntries(left: u64, got: u64)
     | RxDebug(left: u64)
@@ -712,6 +712,20 @@ fn check_pool(c: Connection, p: StreamPool) noalloc {
     assert(c.pool == p.identity)
 }
 
+fn resolve_data_slot(c: Connection, p: StreamPool, id: u32, slot: u32) -> Option[u64] noalloc {
+    check_pool(c, p)
+    if slot == NO_SLOT {
+        return None
+    }
+    let i: u64 = int.widen(slot)
+    if i < list.len(p.streams.rows)
+        && !p.streams.rows[i].value.gone
+        && p.streams.rows[i].value.id == id {
+        return Some(i)
+    }
+    find(c, p, id)
+}
+
 fn find(c: Connection, p: StreamPool, id: u32) -> Option[u64] noalloc {
     if c.scheduled_slot != NO_SLOT {
         let i: u64 = int.widen(c.scheduled_slot)
@@ -797,8 +811,14 @@ fn drop_slot(mut c: Connection, mut p: StreamPool, i: u64) noalloc {
     if s.scheduled {
         absprio.deactivate(mut c.scheduler, mut p.nodes, i)
     }
-    if c.scheduled_slot == int.narrow(i) {
+    let dropped: u32 = int.narrow(i)
+    if c.scheduled_slot == dropped {
         c.scheduled_slot = NO_SLOT
+    }
+    if let RxData(stream, slot: current, left, pad, end_stream) = c.rx {
+        if current == dropped {
+            c.rx = RxData(stream, slot: NO_SLOT, left, pad, end_stream)
+        }
     }
     c.stream_head = vacate(mut p.streams, c.stream_head, i)
 }
@@ -1034,17 +1054,19 @@ fn nuisance(mut c: Connection, mut out: Bytes) -> Result[(), ConnError] {
 /// RST_STREAM for id, the record (if any) closed and remembered as reset. Handler work
 /// credit in p.work is NOT released here; server-sent error resets also count against
 /// pending_reset_max, local_error_reset_max and max_malformed_streams (MadeYouReset).
-fn stream_error(
+fn stream_error_at(
     mut c: Connection,
     mut p: StreamPool,
     id: u32,
+    slot: Option[u64],
     why: StreamReason,
     mut out: Bytes,
 ) -> Result[Event, ConnError] {
     let code = stream_code(why)
     frame.write_rst_stream(id, h2.code_wire(code), mut out)
     let mut window = peer_window(c)
-    if let Some(i) = find(c, p, id) {
+    if let Some(i) = slot {
+        assert(p.streams.rows[i].value.id == id && !p.streams.rows[i].value.gone)
         window = p.streams.rows[i].value.recv_window
         drop_slot(mut c, mut p, i)
     }
@@ -1068,6 +1090,17 @@ fn stream_error(
     }
     react(mut c, mut out)?
     Ok(StreamError(stream: id, code, why))
+}
+
+fn stream_error(
+    mut c: Connection,
+    mut p: StreamPool,
+    id: u32,
+    why: StreamReason,
+    mut out: Bytes,
+) -> Result[Event, ConnError] {
+    let slot = find(c, p, id)
+    stream_error_at(mut c, mut p, id, slot, why, mut out)
 }
 
 fn recv_target(c: Connection) -> u64 {
@@ -1229,7 +1262,7 @@ fn receive_core(
                     return Ok(ev)
                 }
             },
-            RxData(stream, left, pad, end_stream) => {
+            RxData(stream, slot, left, pad, end_stream) => {
                 if at == end {
                     return Ok(NeedMore)
                 }
@@ -1242,13 +1275,22 @@ fn receive_core(
                 at += n
                 let rest = left - n
                 c.rx = if rest > 0 {
-                    RxData(stream, left: rest, pad, end_stream)
+                    RxData(stream, slot, left: rest, pad, end_stream)
                 } else if pad > 0 {
                     RxSkip(left: pad)
                 } else {
                     RxHeader(got: 0)
                 }
-                return data_chunk(mut c, mut p, stream, lo, at, rest == 0 && end_stream, mut out)
+                return data_chunk(
+                    mut c,
+                    mut p,
+                    stream,
+                    slot,
+                    lo,
+                    at,
+                    rest == 0 && end_stream,
+                    mut out,
+                )
             },
             RxBlock(left, pad, end_headers) => {
                 if end_headers && list.len(c.block) == 0 && left + pad <= end - at {
@@ -1895,7 +1937,7 @@ fn data_header(
         credit_conn(mut c, length, mut out)?
         skip(mut c, data + pad_after)
         if remembered(c, id) {
-            return Ok(Some(stream_error(mut c, mut p, id, Closed, mut out)?))
+            return Ok(Some(stream_error_at(mut c, mut p, id, None, Closed, mut out)?))
         }
         late(mut c, length, mut out)?
         return Ok(Some(Ignored))
@@ -1904,25 +1946,34 @@ fn data_header(
     if s.state == HalfClosedRemote {
         credit_conn(mut c, length, mut out)?
         skip(mut c, data + pad_after)
-        return Ok(Some(stream_error(mut c, mut p, id, HalfClosed, mut out)?))
+        return Ok(Some(stream_error_at(mut c, mut p, id, Some(i), HalfClosed, mut out)?))
     }
     p.streams.rows[i].value.recv_window -= charge
     if p.streams.rows[i].value.recv_window < 0 {
         credit_conn(mut c, length, mut out)?
         skip(mut c, data + pad_after)
-        return Ok(Some(stream_error(mut c, mut p, id, ReceiveWindow, mut out)?))
+        return Ok(Some(stream_error_at(mut c, mut p, id, Some(i), ReceiveWindow, mut out)?))
     }
     if s.recv_phase != BodyNext {
         credit_conn(mut c, length, mut out)?
         skip(mut c, data + pad_after)
-        return Ok(Some(stream_error(mut c, mut p, id, Malformed(DataBeforeHead), mut out)?))
+        return Ok(Some(
+            stream_error_at(mut c, mut p, id, Some(i), Malformed(DataBeforeHead), mut out)?,
+        ))
     }
     if let Some(left) = s.recv_length {
         if data > left {
             credit_conn(mut c, length, mut out)?
             skip(mut c, data + pad_after)
             return Ok(Some(
-                stream_error(mut c, mut p, id, Malformed(ContentLengthMismatch), mut out)?,
+                stream_error_at(
+                    mut c,
+                    mut p,
+                    id,
+                    Some(i),
+                    Malformed(ContentLengthMismatch),
+                    mut out,
+                )?,
             ))
         }
         p.streams.rows[i].value.recv_length = Some(left - data)
@@ -1935,77 +1986,87 @@ fn data_header(
     charge_data_frame(mut c, mut p, i, data, end_stream, mut out)?
     if data == 0 {
         skip(mut c, pad_after)
-        let at_end: Event = Data(stream: id, lo: 0, hi: 0, end_stream)
         if end_stream {
-            return Ok(Some(peer_ended(mut c, mut p, id, at_end, mut out)?))
+            if let PeerError(ev: err) = peer_ended_slot(mut c, mut p, i, id, mut out)? {
+                return Ok(Some(err))
+            }
         }
-        return Ok(Some(at_end))
+        return Ok(Some(Data(stream: id, lo: 0, hi: 0, end_stream)))
     }
-    c.rx = RxData(stream: id, left: data, pad: pad_after, end_stream)
+    c.rx = RxData(stream: id, slot: int.narrow(i), left: data, pad: pad_after, end_stream)
     Ok(None)
 }
+
+type PeerEnd: key = PeerKept | PeerClosed | PeerError(ev: Event)
 
 /// Delivers input[lo..hi) of a DATA frame; end_stream on its last chunk.
 fn data_chunk(
     mut c: Connection,
     mut p: StreamPool,
     id: u32,
+    slot: u32,
     lo: u64,
     hi: u64,
     end_stream: bool,
     mut out: Bytes,
 ) -> Result[Event, ConnError] {
     let n = hi - lo
-    let Some(i) = find(c, p, id) else {
+    let Some(i) = resolve_data_slot(c, p, id, slot) else {
         credit_conn(mut c, n, mut out)?
         return Ok(Ignored)
     }
-    let ev: Event = Data(stream: id, lo, hi, end_stream)
     if end_stream {
-        let ended = peer_ended(mut c, mut p, id, ev, mut out)?
-        if let StreamError(..) = ended {
-            credit_conn(mut c, n, mut out)?
-            return Ok(ended)
+        match peer_ended_slot(mut c, mut p, i, id, mut out)? {
+            PeerError(ev: ended) => {
+                credit_conn(mut c, n, mut out)?
+                return Ok(ended)
+            },
+            PeerClosed => {
+                c.conn_delivered += n
+                return Ok(Data(stream: id, lo, hi, end_stream: true))
+            },
+            PeerKept => {},
         }
-        // The wire stream may already have returned its slot.
-        if let Some(slot) = find(c, p, id) {
-            p.streams.rows[slot].value.delivered += n
-        }
-    } else {
-        p.streams.rows[i].value.delivered += n
     }
+    p.streams.rows[i].value.delivered += n
     c.conn_delivered += n
-    Ok(ev)
+    Ok(Data(stream: id, lo, hi, end_stream))
 }
 
-/// The peer ended its side of id with ev's frame: the content-length check, then the
-/// state transition. A stream the peer ends after we did is remembered.
-fn peer_ended(
+/// The peer ended its side of id at validated slot i: the content-length check, then
+/// the state transition. A stream the peer ends after we did is remembered.
+fn peer_ended_slot(
     mut c: Connection,
     mut p: StreamPool,
+    i: u64,
     id: u32,
-    ev: Event,
     mut out: Bytes,
-) -> Result[Event, ConnError] {
-    let Some(i) = find(c, p, id) else {
-        return Ok(ev)
-    }
-    let s = p.streams.rows[i].value
-    if let Some(left) = s.recv_length {
-        let checked = c.role == Server || s.data_seen
+) -> Result[PeerEnd, ConnError] {
+    check_pool(c, p)
+    assert(p.streams.rows[i].value.id == id && !p.streams.rows[i].value.gone)
+    if let Some(left) = p.streams.rows[i].value.recv_length {
+        let checked = c.role == Server || p.streams.rows[i].value.data_seen
         if checked && left != 0 {
-            return stream_error(mut c, mut p, id, Malformed(ContentLengthMismatch), mut out)
+            let err = stream_error_at(
+                mut c,
+                mut p,
+                id,
+                Some(i),
+                Malformed(ContentLengthMismatch),
+                mut out,
+            )?
+            return Ok(PeerError(ev: err))
         }
     }
     p.streams.rows[i].value.recv_phase = Ended
-    if s.state == HalfClosedLocal {
+    if p.streams.rows[i].value.state == HalfClosedLocal {
         p.streams.rows[i].value.state = Closed
         drop_slot(mut c, mut p, i)
         remember(mut c, id)
-    } else {
-        p.streams.rows[i].value.state = HalfClosedRemote
+        return Ok(PeerClosed)
     }
-    Ok(ev)
+    p.streams.rows[i].value.state = HalfClosedRemote
+    Ok(PeerKept)
 }
 
 /// A header block fragment of fragment bytes and pad bytes of padding follows.
@@ -2074,31 +2135,41 @@ fn finish_block(
     }
     let s = p.streams.rows[i].value
     if s.state == HalfClosedRemote {
-        return stream_error(mut c, mut p, id, HalfClosed, mut out)
+        return stream_error_at(mut c, mut p, id, Some(i), HalfClosed, mut out)
     }
     if self_dependent {
-        return stream_error(mut c, mut p, id, SelfDependency, mut out)
+        return stream_error_at(mut c, mut p, id, Some(i), SelfDependency, mut out)
     }
     if let Over(_) = fit {
-        return stream_error(mut c, mut p, id, HeaderListTooLarge, mut out)
+        return stream_error_at(mut c, mut p, id, Some(i), HeaderListTooLarge, mut out)
     }
     if s.recv_phase == BodyNext {
         if !end_stream {
-            return stream_error(mut c, mut p, id, Malformed(TrailersWithoutEndStream), mut out)
+            return stream_error_at(
+                mut c,
+                mut p,
+                id,
+                Some(i),
+                Malformed(TrailersWithoutEndStream),
+                mut out,
+            )
         }
         if let Error(f) = check_fields(decoded, TrailerBlock) {
-            return stream_error(mut c, mut p, id, Malformed(f), mut out)
+            return stream_error_at(mut c, mut p, id, Some(i), Malformed(f), mut out)
         }
-        return peer_ended(mut c, mut p, id, Trailers(stream: id), mut out)
+        if let PeerError(ev: err) = peer_ended_slot(mut c, mut p, i, id, mut out)? {
+            return Ok(err)
+        }
+        return Ok(Trailers(stream: id))
     }
     // A client's stream awaiting its response head.
     let shape = match check_fields(decoded, ResponseHead) {
         Ok(x) => x,
-        Error(f) => return stream_error(mut c, mut p, id, Malformed(f), mut out),
+        Error(f) => return stream_error_at(mut c, mut p, id, Some(i), Malformed(f), mut out),
     }
     if shape.status < 200 {
         if end_stream || shape.status == 101 {
-            return stream_error(mut c, mut p, id, Malformed(BadStatus), mut out)
+            return stream_error_at(mut c, mut p, id, Some(i), Malformed(BadStatus), mut out)
         }
         return Ok(Informational(stream: id))
     }
@@ -2110,11 +2181,12 @@ fn finish_block(
     } else {
         shape.content_length
     }
-    let ev: Event = Head(stream: id, end_stream)
     if end_stream {
-        return peer_ended(mut c, mut p, id, ev, mut out)
+        if let PeerError(ev: err) = peer_ended_slot(mut c, mut p, i, id, mut out)? {
+            return Ok(err)
+        }
     }
-    Ok(ev)
+    Ok(Head(stream: id, end_stream))
 }
 
 /// A decoded block for an id with no live record: opens a stream (server), or is refused,
@@ -2164,20 +2236,20 @@ fn block_without_record(
     c.peer_last = id
     let pending_prio = take_pending_priority(mut c, id)
     if self_dependent {
-        return stream_error(mut c, mut p, id, SelfDependency, mut out)
+        return stream_error_at(mut c, mut p, id, None, SelfDependency, mut out)
     }
     if c.peer_live >= c.l.max_concurrent_streams
         || c.work_count >= c.l.max_concurrent_streams
         || full(p.streams)
         || full(p.work) {
-        return stream_error(mut c, mut p, id, Refused, mut out)
+        return stream_error_at(mut c, mut p, id, None, Refused, mut out)
     }
     if let Over(_) = fit {
-        return stream_error(mut c, mut p, id, HeaderListTooLarge, mut out)
+        return stream_error_at(mut c, mut p, id, None, HeaderListTooLarge, mut out)
     }
     let shape = match check_fields(decoded, RequestHead) {
         Ok(x) => x,
-        Error(f) => return stream_error(mut c, mut p, id, Malformed(f), mut out),
+        Error(f) => return stream_error_at(mut c, mut p, id, None, Malformed(f), mut out),
     }
     let prio = match pending_prio {
         Some(priority) => priority,
@@ -2189,11 +2261,12 @@ fn block_without_record(
     p.streams.rows[i].value.recv_phase = BodyNext
     p.streams.rows[i].value.recv_length = shape.content_length
     p.streams.rows[i].value.no_content = shape.head
-    let ev: Event = Head(stream: id, end_stream)
     if end_stream {
-        return peer_ended(mut c, mut p, id, ev, mut out)
+        if let PeerError(ev: err) = peer_ended_slot(mut c, mut p, i, id, mut out)? {
+            return Ok(err)
+        }
     }
-    Ok(ev)
+    Ok(Head(stream: id, end_stream))
 }
 
 fn on_rst(
@@ -2378,8 +2451,14 @@ fn goaway_done(mut c: Connection, mut p: StreamPool) -> Event {
         if !s.gone && !peer_initiated(c, s.id) && s.id > last {
             p.streams.rows[i].value.gone = true
             p.streams.rows[i].value.state = Closed
-            if c.scheduled_slot == int.narrow(i) {
+            let gone_slot: u32 = int.narrow(i)
+            if c.scheduled_slot == gone_slot {
                 c.scheduled_slot = NO_SLOT
+            }
+            if let RxData(stream, slot: current, left, pad, end_stream) = c.rx {
+                if current == gone_slot {
+                    c.rx = RxData(stream, slot: NO_SLOT, left, pad, end_stream)
+                }
             }
             c.live -= 1
             c.local_live -= 1
@@ -3086,6 +3165,9 @@ pub fn discard_streams(mut c: Connection, mut p: StreamPool) {
         drop_slot(mut c, mut p, int.widen(c.stream_head))
     }
     c.scheduled_slot = NO_SLOT
+    if let RxData(stream, slot: _, left, pad, end_stream) = c.rx {
+        c.rx = RxData(stream, slot: NO_SLOT, left, pad, end_stream)
+    }
     c.pending = 0
     while c.work_head != NO_SLOT {
         let i: u64 = int.widen(c.work_head)

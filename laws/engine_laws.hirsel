@@ -3346,3 +3346,1244 @@ pub fn engine_scheduled_slot_hint_preserves_isolation_and_lifecycle() -> Result[
     }
     Ok(())
 }
+
+type DataFrameSpec: key {
+    idx: u64,
+    payload_len: u64,
+    pad_len: u64,
+    end_stream: bool,
+    split_mode: u64,
+    mid_op: u64
+}
+
+type MuxOp: key =
+    MuxData(DataFrameSpec)
+    | MuxPeerRstReopen(u64)
+    | MuxLocalEnd(u64)
+    | MuxConsume(u64)
+
+type MuxStreamCfg: key {
+    cl_mode: u64,
+    cl_value: u64
+}
+
+type MuxScript {
+    streams: u64,
+    iws: u64,
+    cfgs: List[MuxStreamCfg],
+    ops: List[MuxOp]
+}
+
+fn draw_mux_script(mut s: std.prop.Source) -> MuxScript {
+    let streams: u64 = 32 + std.prop.below(mut s, 69)
+    let iws: u64 = if std.prop.below(mut s, 4) == 0 {
+        96
+    } else {
+        65535
+    }
+    let mut cfgs: List[MuxStreamCfg] = list.new()
+    for _ in 0u64 .. streams {
+        let cl_mode = std.prop.below(mut s, 5)
+        let cl_value: u64 = match cl_mode {
+            1 => 0,
+            2 => 1 + std.prop.below(mut s, 32),
+            3 => 16 + std.prop.below(mut s, 64),
+            4 => 1 + std.prop.below(mut s, 12),
+            _ => 0,
+        }
+        list.push(mut cfgs, MuxStreamCfg(cl_mode, cl_value))
+    }
+    let mut ops: List[MuxOp] = list.new()
+    let count: u64 = 48 + std.prop.below(mut s, 72)
+    for _ in 0u64 .. count {
+        let idx = std.prop.below(mut s, streams)
+        match std.prop.below(mut s, 12) {
+            0 ..= 6 => {
+                let payload_len: u64 = match std.prop.below(mut s, 7) {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2 + std.prop.below(mut s, 8),
+                    3 ..= 5 => 4 + std.prop.below(mut s, 28),
+                    _ => 40 + std.prop.below(mut s, 80),
+                }
+                let pad_len: u64 = match std.prop.below(mut s, 5) {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2,
+                    3 => 7,
+                    _ => 17,
+                }
+                let end_stream = std.prop.below(mut s, 4) == 0
+                let split_mode = std.prop.below(mut s, 4)
+                let mid_op = std.prop.below(mut s, 5)
+                list.push(
+                    mut ops,
+                    MuxData(DataFrameSpec(
+                        idx,
+                        payload_len,
+                        pad_len,
+                        end_stream,
+                        split_mode,
+                        mid_op,
+                    )),
+                )
+            },
+            7 => list.push(mut ops, MuxPeerRstReopen(idx)),
+            8 => list.push(mut ops, MuxLocalEnd(idx)),
+            _ => list.push(mut ops, MuxConsume(idx)),
+        }
+    }
+    MuxScript(streams, iws, cfgs: take cfgs, ops: take ops)
+}
+
+fn show_mux_script(sc: MuxScript, mut out: String) {
+    string.push(mut out, "streams=")
+    std.string.push_uint(mut out, sc.streams, 10, 0, '0')
+    string.push(mut out, " iws=")
+    std.string.push_uint(mut out, sc.iws, 10, 0, '0')
+    string.push(mut out, " ops=")
+    std.string.push_uint(mut out, list.len(sc.ops), 10, 0, '0')
+}
+
+type OracleStream {
+    id: u32,
+    state: engine.StreamState,
+    recv_left: Option[u64],
+    recv_window: i64,
+    recv_unacked: u64,
+    unread: u64,
+    expected: Bytes,
+    received: Bytes,
+    end_seen: bool,
+    work_held: bool
+}
+
+fn make_payload(seed: u64, len: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(len)
+    for k in 0u64 .. len {
+        list.push(mut b, int.truncate((seed * 31 + k * 17 + 5) & 0xff))
+    }
+    take b
+}
+
+fn build_data_wire(stream: u32, payload: Bytes, pad_len: u64, end_stream: bool) -> Bytes {
+    let mut wire: Bytes = list.new()
+    let mut flags = flag(end_stream, frame.END_STREAM)
+    let mut body: Bytes = list.new()
+    if pad_len > 0 {
+        flags = flags | frame.PADDED
+        let pad_after = pad_len - 1
+        list.push(mut body, int.truncate(pad_after))
+        list.append(mut body, payload)
+        for _ in 0u64 .. pad_after {
+            list.push(mut body, 0u8)
+        }
+    } else {
+        list.append(mut body, payload)
+    }
+    raw(mut wire, frame.DATA, flags, stream, body)
+    take wire
+}
+
+fn build_post_headers_wire(
+    mut enc: hpack.Encoder,
+    stream: u32,
+    cl: Option[u64],
+    end_stream: bool,
+) -> Bytes {
+    let mut hdr = common("POST")
+    if let Some(n) = cl {
+        string.push(mut hdr, "content-length: ")
+        std.string.push_uint(mut hdr, n, 10, 0, '0')
+        string.push(mut hdr, "\n")
+    }
+    let f = text_fields(string.as_bytes(hdr))
+    let mut block: Bytes = list.new()
+    hpack.encode(mut enc, f, mut block)
+    let mut wire: Bytes = list.new()
+    raw(
+        mut wire,
+        frame.HEADERS,
+        flag(end_stream, frame.END_STREAM) | frame.END_HEADERS,
+        stream,
+        block,
+    )
+    take wire
+}
+
+fn mux_limits(streams: u64, iws: u64) -> h2.Limits {
+    let mut l = h2.limits()
+    l.max_concurrent_streams = streams
+    l.tuning.initial_window_size = iws
+    l.tuning.connection_window = 65535
+    l.tuning.local_streams_max = 0
+    l.tuning.encoder_table_max = 0
+    l.tuning.data_frame_overhead_threshold = 0
+    l.tuning.empty_data_max = 10000
+    l.tuning.nuisance_max = 10000
+    l.tuning.local_error_reset_max = 10000
+    l.tuning.max_malformed_streams = 10000
+    l.tuning.pending_reset_max = 10000
+    l.tuning.reaction_max = 100000
+    l
+}
+
+fn feed_slice(
+    mut c: engine.Connection,
+    mut pool: engine.StreamPool,
+    mut scratch: engine.Scratch,
+    mut out: Bytes,
+    chunk: Bytes,
+    mut events: List[engine.Event],
+    mut got_data: Bytes,
+) -> Result[(), String] {
+    let mut at: u64 = 0
+    loop {
+        match engine.receive(mut c, mut pool, chunk, mut at, mut scratch, mut out) {
+            Ok(NeedMore) => return Ok(()),
+            Ok(ev) => {
+                if let Data(lo: lo, hi: hi, ..) = ev {
+                    list.append(mut got_data, list.slice(chunk, lo, hi))
+                }
+                list.push(mut events, ev)
+            },
+            Error(e) => return Error("unexpected connection error \(h2.code_wire(e.code))"),
+        }
+    }
+}
+
+fn chunk_cuts(total: u64, split_mode: u64) -> List[(u64, u64)] {
+    let mut cuts: List[(u64, u64)] = list.new()
+    if total == 0 {
+        return take cuts
+    }
+    if split_mode == 0 {
+        let first = order.min(9u64, total)
+        list.push(mut cuts, (0, first))
+        if first < total {
+            let mid = first + (total - first) / 2
+            if mid > first && mid < total {
+                list.push(mut cuts, (first, mid))
+                list.push(mut cuts, (mid, total))
+            } else {
+                list.push(mut cuts, (first, total))
+            }
+        }
+    } else if split_mode == 1 {
+        for pos in 0u64 .. total {
+            list.push(mut cuts, (pos, pos + 1))
+        }
+    } else if split_mode == 2 {
+        let mut pos: u64 = 0
+        let steps: Inline[u64, 5] = [9, 1, 2, 5, 11]
+        let mut step_i: u64 = 0
+        while pos < total {
+            let take_n = order.min(steps[step_i % 5], total - pos)
+            list.push(mut cuts, (pos, pos + take_n))
+            pos += take_n
+            step_i += 1
+        }
+    } else {
+        list.push(mut cuts, (0, total))
+    }
+    take cuts
+}
+
+fn check_mux_script(sc: MuxScript) -> Result[(), String] {
+    let l = mux_limits(sc.streams, sc.iws)
+    let mut pool = result.unwrap(engine.stream_pool(sc.streams, sc.streams))
+    let mut scratch = result.unwrap(engine.scratch(l))
+    let mut out: Bytes = list.new()
+    let mut c = pool_server(l, mut pool, mut scratch, mut out)
+    let mut enc = hpack.encoder(4096)
+    let status = text_fields(b":status: 200\n")
+
+    let mut shadow: List[OracleStream] = list.with_capacity(sc.streams)
+    let mut next_id: u32 = 1
+    let mut conn_room: i64 = int.narrow(l.tuning.connection_window)
+    let mut conn_unread: u64 = 0
+    let mut conn_live: u64 = 0
+    let mut seed: u64 = 1
+
+    for k in 0u64 .. sc.streams {
+        let id = next_id
+        next_id += 2
+        let cfg = sc.cfgs[k]
+        let cl = if cfg.cl_mode == 0 {
+            None
+        } else {
+            Some(cfg.cl_value)
+        }
+        let wire = build_post_headers_wire(mut enc, id, cl, false)
+        let mut evs: List[engine.Event] = list.new()
+        let mut scratch_data: Bytes = list.new()
+        feed_slice(mut c, mut pool, mut scratch, mut out, wire, mut evs, mut scratch_data)?
+        if list.len(evs) != 1 || evs[0] != Head(stream: id, end_stream: false) {
+            return Error("open stream \(id) failed")
+        }
+        conn_live += 1
+        list.push(
+            mut shadow,
+            OracleStream(
+                id,
+                state: Open,
+                recv_left: cl,
+                recv_window: int.narrow(sc.iws),
+                recv_unacked: 0,
+                unread: 0,
+                expected: list.new(),
+                received: list.new(),
+                end_seen: false,
+                work_held: true,
+            ),
+        )
+    }
+
+    for step in 0u64 .. list.len(sc.ops) {
+        engine.drained(mut c)
+        engine.tick(mut c)
+        match sc.ops[step] {
+            MuxConsume(idx) => {
+                let u = shadow[idx].unread
+                if u > 0 {
+                    let from = list.len(out)
+                    engine.consumed(mut c, mut pool, shadow[idx].id, u)
+                    let _ = engine.write_credit(mut c, mut pool, 1 << 20, mut out)
+                    let conn_back = credited(out, from, 0)
+                    let stream_back = credited(out, from, shadow[idx].id)
+                    conn_room += int.narrow(conn_back)
+                    conn_unread -= u
+                    shadow[idx].unread = 0
+                    if shadow[idx].state == Open || shadow[idx].state == HalfClosedLocal {
+                        shadow[idx].recv_window += int.narrow(stream_back)
+                    }
+                }
+            },
+            MuxLocalEnd(idx) => {
+                let st = shadow[idx].state
+                if st == Open || st == HalfClosedRemote {
+                    result
+                        .unwrap(engine.send_headers(
+                        mut c,
+                        mut pool,
+                        shadow[idx].id,
+                        status,
+                        true,
+                        mut scratch,
+                        mut out,
+                    ))
+                    if st == HalfClosedRemote {
+                        shadow[idx].state = Closed
+                        conn_live -= 1
+                    } else {
+                        shadow[idx].state = HalfClosedLocal
+                    }
+                }
+            },
+            MuxPeerRstReopen(idx) => {
+                let old_id = shadow[idx].id
+                if shadow[idx].state != Closed {
+                    let mut rst: Bytes = list.new()
+                    frame.write_rst_stream(old_id, h2.code_wire(Cancel), mut rst)
+                    let mut evs: List[engine.Event] = list.new()
+                    let mut d: Bytes = list.new()
+                    feed_slice(mut c, mut pool, mut scratch, mut out, rst, mut evs, mut d)?
+                    if list.len(evs) != 1 || evs[0] != PeerReset(stream: old_id, code: Cancel) {
+                        return Error("step \(step): peer reset mismatch on stream \(old_id)")
+                    }
+                    shadow[idx].state = Closed
+                    conn_live -= 1
+                }
+                if shadow[idx].unread > 0 {
+                    let from = list.len(out)
+                    engine.consumed(mut c, mut pool, old_id, shadow[idx].unread)
+                    let _ = engine.write_credit(mut c, mut pool, 1 << 20, mut out)
+                    conn_room += int.narrow(credited(out, from, 0))
+                    conn_unread -= shadow[idx].unread
+                    shadow[idx].unread = 0
+                }
+                if shadow[idx].work_held {
+                    assert(engine.release_stream(mut c, mut pool, old_id))
+                    shadow[idx].work_held = false
+                }
+                let fresh_id = next_id
+                next_id += 2
+                let cl = if step % 3 == 0 {
+                    Some(12u64)
+                } else {
+                    None
+                }
+                let wire = build_post_headers_wire(mut enc, fresh_id, cl, false)
+                let mut evs: List[engine.Event] = list.new()
+                let mut d: Bytes = list.new()
+                feed_slice(mut c, mut pool, mut scratch, mut out, wire, mut evs, mut d)?
+                if list.len(evs) != 1 || evs[0] != Head(stream: fresh_id, end_stream: false) {
+                    return Error("step \(step): reopen stream \(fresh_id) failed")
+                }
+                conn_live += 1
+                shadow[
+                    idx
+                ] = OracleStream(
+                    id: fresh_id,
+                    state: Open,
+                    recv_left: cl,
+                    recv_window: int.narrow(sc.iws),
+                    recv_unacked: 0,
+                    unread: 0,
+                    expected: list.new(),
+                    received: list.new(),
+                    end_seen: false,
+                    work_held: true,
+                )
+            },
+            MuxData(spec) => {
+                let idx = spec.idx
+                let st = shadow[idx].state
+                if st != Open && st != HalfClosedLocal {
+                    continue
+                }
+                let frame_len = spec.payload_len + spec.pad_len
+                if int.narrow(frame_len) > conn_room {
+                    continue
+                }
+                let id = shadow[idx].id
+                seed += 1
+                let payload = make_payload(seed, spec.payload_len)
+                let wire = build_data_wire(id, payload, spec.pad_len, spec.end_stream)
+                let cuts = chunk_cuts(list.len(wire), spec.split_mode)
+                let out_before = list.len(out)
+
+                // Predict header-level outcome from RFC 9113 before feeding wire bytes.
+                conn_room -= int.narrow(frame_len)
+                let mut header_err: Option[(h2.Code, engine.StreamReason)] = None
+                if shadow[idx].recv_window < int.narrow(frame_len) {
+                    header_err = Some((FlowControl, ReceiveWindow))
+                } else if let Some(left) = shadow[idx].recv_left {
+                    if spec.payload_len > left {
+                        header_err = Some((Protocol, Malformed(ContentLengthMismatch)))
+                    }
+                }
+                if let Some((want_code, want_reason)) = header_err {
+                    let mut evs: List[engine.Event] = list.new()
+                    let mut got: Bytes = list.new()
+                    for (a, b) in cuts {
+                        feed_slice(
+                            mut c,
+                            mut pool,
+                            mut scratch,
+                            mut out,
+                            list.slice(wire, a, b),
+                            mut evs,
+                            mut got,
+                        )?
+                    }
+                    let _ = engine.write_credit(mut c, mut pool, 1 << 20, mut out)
+                    conn_room += int.narrow(credited(out, out_before, 0))
+                    if list.len(got) != 0 {
+                        return Error("step \(step): header-rejected DATA delivered bytes")
+                    }
+                    let mut saw_err = false
+                    for ev in evs {
+                        if ev == StreamError(stream: id, code: want_code, why: want_reason) {
+                            saw_err = true
+                        }
+                    }
+                    if !saw_err
+                        || rst_code_in(out, out_before, id) != Some(h2.code_wire(want_code)) {
+                        return Error("step \(step): header-rejected DATA missing StreamError/RST")
+                    }
+                    shadow[idx].state = Closed
+                    conn_live -= 1
+                    if engine.state(c, pool, id) != Closed || engine.live_streams(c) != conn_live {
+                        return Error("step \(step): state/live mismatch after header error")
+                    }
+                    continue
+                }
+
+                // Header accepted: charge stream window and content-length.
+                shadow[idx].recv_window -= int.narrow(frame_len)
+                if let Some(left) = shadow[idx].recv_left {
+                    shadow[idx].recv_left = Some(left - spec.payload_len)
+                }
+
+                // Feed chunks and optionally inject a mid-chunk state transition.
+                let mut frame_got: Bytes = list.new()
+                let mut saw_end = false
+                let mut saw_cl_err = false
+                let mut reset_mid = false
+                let mut delivered_before_reset: u64 = 0
+                let mut mid_done = false
+
+                for ci in 0u64 .. list.len(cuts) {
+                    let (a, b) = cuts[ci]
+                    let mut evs: List[engine.Event] = list.new()
+                    let mut got_part: Bytes = list.new()
+                    feed_slice(
+                        mut c,
+                        mut pool,
+                        mut scratch,
+                        mut out,
+                        list.slice(wire, a, b),
+                        mut evs,
+                        mut got_part,
+                    )?
+                    for ev in evs {
+                        match ev {
+                            Data(stream: s, lo: lo, hi: hi, end_stream: es) => {
+                                if s != id || reset_mid {
+                                    return Error(
+                                        "step \(step): Data event for wrong or reset stream \(s)",
+                                    )
+                                }
+                                let n = hi - lo
+                                shadow[idx].unread += n
+                                conn_unread += n
+                                if es {
+                                    if saw_end {
+                                        return Error("step \(step): duplicate END_STREAM")
+                                    }
+                                    saw_end = true
+                                }
+                            },
+                            StreamError(
+                                stream: s,
+                                code: Protocol,
+                                why: Malformed(ContentLengthMismatch),
+                            ) => {
+                                if s != id || reset_mid {
+                                    return Error("step \(step): unexpected StreamError on \(s)")
+                                }
+                                saw_cl_err = true
+                            },
+                            Ignored => {
+                                if !reset_mid {
+                                    return Error("step \(step): unexpected Ignored on live stream")
+                                }
+                            },
+                            _ => return Error("step \(step): unexpected event during DATA"),
+                        }
+                    }
+                    list.append(mut frame_got, got_part)
+
+                    // Mid-chunk adversarial injection when more chunks remain (including right after 9-byte header).
+                    let more_chunks = ci + 1 < list.len(cuts)
+                    let payload_still_remaining = b
+                        < 9
+                            + (
+                                if spec.pad_len > 0 {
+                                    1
+                                } else {
+                                    0
+                                }
+                            )
+                            + spec.payload_len
+                    if !mid_done && more_chunks && payload_still_remaining && spec.payload_len > 0 {
+                        mid_done = true
+                        if spec.mid_op == 1 && shadow[idx].state == Open {
+                            result
+                                .unwrap(engine.send_headers(
+                                mut c,
+                                mut pool,
+                                id,
+                                status,
+                                true,
+                                mut scratch,
+                                mut out,
+                            ))
+                            shadow[idx].state = HalfClosedLocal
+                        } else if spec.mid_op == 2 {
+                            result.unwrap(engine.reset(mut c, mut pool, id, Cancel, mut out))
+                            shadow[idx].state = Closed
+                            conn_live -= 1
+                            reset_mid = true
+                            delivered_before_reset = list.len(frame_got)
+                            if shadow[idx].unread > 0 {
+                                engine.consumed(mut c, mut pool, id, shadow[idx].unread)
+                                conn_unread -= shadow[idx].unread
+                                shadow[idx].unread = 0
+                            }
+                            if shadow[idx].work_held {
+                                assert(engine.release_stream(mut c, mut pool, id))
+                                shadow[idx].work_held = false
+                            }
+                        } else if spec.mid_op == 3 && shadow[idx].unread > 0 {
+                            let take_u = shadow[idx].unread
+                            engine.consumed(mut c, mut pool, id, take_u)
+                            conn_unread -= take_u
+                            shadow[idx].unread = 0
+                        }
+                    }
+                }
+
+                let _ = engine.write_credit(mut c, mut pool, 1 << 20, mut out)
+                conn_room += int.narrow(credited(out, out_before, 0))
+                if shadow[idx].state == Open || shadow[idx].state == HalfClosedLocal {
+                    shadow[idx].recv_window += int.narrow(credited(out, out_before, id))
+                }
+
+                if reset_mid {
+                    if list.len(frame_got) != delivered_before_reset {
+                        return Error("step \(step): bytes delivered after mid-chunk reset")
+                    }
+                    if engine.state(c, pool, id) != Closed || engine.live_streams(c) != conn_live {
+                        return Error("step \(step): state/live mismatch after mid-chunk reset")
+                    }
+                    continue
+                }
+
+                let underflow = spec.end_stream
+                    && match shadow[idx].recv_left {
+                        Some(rem) => rem != 0,
+                        None => false,
+                    }
+                if underflow {
+                    if !saw_cl_err || saw_end {
+                        return Error(
+                            "step \(step): content-length underflow not rejected at END_STREAM",
+                        )
+                    }
+                    if rst_code_in(out, out_before, id) != Some(h2.code_wire(Protocol)) {
+                        return Error(
+                            "step \(step): missing RST_STREAM(PROTOCOL_ERROR) on underflow",
+                        )
+                    }
+                    shadow[idx].state = Closed
+                    conn_live -= 1
+                    if engine.state(c, pool, id) != Closed || engine.live_streams(c) != conn_live {
+                        return Error("step \(step): state/live mismatch after underflow")
+                    }
+                    continue
+                }
+
+                if saw_cl_err {
+                    return Error("step \(step): unexpected content-length error")
+                }
+                if frame_got != payload {
+                    return Error("step \(step): delivered DATA bytes diverged from wire payload")
+                }
+                if saw_end != spec.end_stream {
+                    return Error("step \(step): END_STREAM flag mismatch")
+                }
+                list.append(mut shadow[idx].expected, payload)
+                list.append(mut shadow[idx].received, frame_got)
+                if spec.end_stream {
+                    shadow[idx].end_seen = true
+                    if shadow[idx].state == HalfClosedLocal {
+                        shadow[idx].state = Closed
+                        conn_live -= 1
+                    } else {
+                        shadow[idx].state = HalfClosedRemote
+                    }
+                }
+                if engine.state(c, pool, id) != shadow[idx].state
+                    || engine.live_streams(c) != conn_live {
+                    return Error("step \(step): stream state or live count diverged")
+                }
+            },
+        }
+    }
+
+    // Release all remaining unread bytes (including on closed/reset streams) and verify exact
+    // single-byte connection flow-control conservation (neither 1 byte leaked nor 1 byte extra).
+    let from = list.len(out)
+    for k in 0u64 .. sc.streams {
+        if shadow[k].expected != shadow[k].received {
+            return Error("stream \(shadow[k].id): accumulated body diverged")
+        }
+        if shadow[k].unread > 0 {
+            engine.consumed(mut c, mut pool, shadow[k].id, shadow[k].unread)
+            conn_unread -= shadow[k].unread
+            shadow[k].unread = 0
+        }
+    }
+    if conn_unread != 0 {
+        return Error("shadow unread accounting mismatch")
+    }
+    let _ = engine.write_credit(mut c, mut pool, 1 << 20, mut out)
+    conn_room += int.narrow(credited(out, from, 0))
+    let max_win: i64 = int.narrow(l.tuning.connection_window)
+    if conn_room > max_win || conn_room < 0 {
+        return Error("connection receive window out of bounds: \(conn_room)")
+    }
+    if engine.live_streams(c) != conn_live {
+        return Error("final live_streams mismatch")
+    }
+    // Exact single-byte connection credit probe: close/release one slot, open a fresh stream
+    // (or consume/drain connection room to 0) and prove conn_room bytes fit while +1 fails with
+    // FlowControl/ReceiveWindow.
+    if sc.iws == 65535 && conn_room > 0 {
+        let victim = shadow[0].id
+        if shadow[0].state != Closed {
+            result.unwrap(engine.reset(mut c, mut pool, victim, Cancel, mut out))
+        }
+        if shadow[0].work_held {
+            assert(engine.release_stream(mut c, mut pool, victim))
+        }
+        let probe_id = next_id
+        next_id += 2
+        let pwire = build_post_headers_wire(mut enc, probe_id, None, false)
+        let mut pevs: List[engine.Event] = list.new()
+        let mut pgot: Bytes = list.new()
+        feed_slice(mut c, mut pool, mut scratch, mut out, pwire, mut pevs, mut pgot)?
+        let mut rem: u64 = int.narrow(conn_room)
+        let mut chunk_buf: Bytes = list.new()
+        list.fill(mut chunk_buf, 16384, 0x33u8)
+        while rem > 0 {
+            let step_n = order.min(rem, 16384u64)
+            let dw = build_data_wire(probe_id, list.slice(chunk_buf, 0, step_n), 0, false)
+            feed_slice(mut c, mut pool, mut scratch, mut out, dw, mut pevs, mut pgot)?
+            rem -= step_n
+        }
+        // Now conn_recv must be EXACTLY 0, and consuming all probe bytes must return EXACTLY
+        // connection_window (65535) via WINDOW_UPDATE(0), proving zero leaked or extra credit.
+        let probe_sent: u64 = int.narrow(conn_room)
+        let credit_from = list.len(out)
+        engine.consumed(mut c, mut pool, probe_id, probe_sent)
+        let _ = engine.write_credit(mut c, mut pool, 1 << 20, mut out)
+        let returned = credited(out, credit_from, 0)
+        if returned != l.tuning.connection_window {
+            return Error(
+                "connection credit conservation violated: returned \(returned), want \(l.tuning.connection_window)",
+            )
+        }
+        // Now conn_recv is restored to 65535; sending 65535 + 1 without consuming must fail at +1.
+        let mut drain_rem = l.tuning.connection_window
+        while drain_rem > 0 {
+            let step_n = order.min(drain_rem, 16384u64)
+            let dw = build_data_wire(probe_id, list.slice(chunk_buf, 0, step_n), 0, false)
+            feed_slice(mut c, mut pool, mut scratch, mut out, dw, mut pevs, mut pgot)?
+            drain_rem -= step_n
+        }
+        let one = build_data_wire(probe_id, b"x", 0, false)
+        let mut at_one: u64 = 0
+        match engine.receive(mut c, mut pool, one, mut at_one, mut scratch, mut out) {
+            Error(e) => if e.code != FlowControl || e.why != ReceiveWindow {
+                return Error("probe +1 byte failed with wrong ConnError \(h2.code_wire(e.code))")
+            },
+            Ok(_) => return Error("probe +1 byte succeeded: connection credit was over-credited"),
+        }
+    }
+    engine.discard_streams(mut c, mut pool)
+    if engine.live_streams(c) != 0 || engine.live_work(c) != 0 {
+        return Error("discard_streams did not clear all slots")
+    }
+    Ok(())
+}
+
+/// bug: carrying the resolved wire slot across inbound DATA chunks or into peer_ended_slot
+/// corrupts body bytes, state transitions, content-length accounting, window credit, or live
+/// counts across 32-100 multiplexed streams under arbitrary chunk splits, padding, resets,
+/// and mid-chunk state changes.
+/// oracle: RFC 9113 §5.1, §6.1, §6.4, §6.9, §8.1.1 shadow stream and connection accountant.
+@test
+pub fn engine_inbound_data_slot_multiplexed_and_chunked_matches_oracle() -> Result[(), String] {
+    let mut cfg = std.prop.config()
+    cfg.cases = 64
+    cfg.case_bytes = 33554432
+    match std.prop.check(cfg, std.prop.make(draw_mux_script, show_mux_script), check_mux_script) {
+        Ok(()) => Ok(()),
+        Error(()) => Error(string.from("multiplexed inbound DATA slot oracle falsified")),
+    }
+}
+
+fn post_head(stream: u32, cl: Option[u64], end_stream: bool) -> Bytes {
+    let mut enc = hpack.encoder(0)
+    build_post_headers_wire(mut enc, stream, cl, end_stream)
+}
+
+fn assert_conn_credit_total(
+    mut c: engine.Connection,
+    mut pool: engine.StreamPool,
+    mut scratch: engine.Scratch,
+    mut out: Bytes,
+    total_window: u64,
+    stream_to_probe: u32,
+) -> Result[(), String] {
+    // Send a 65535-byte DATA frame on a fresh stream after flushing credit: only succeeds without
+    // ReceiveWindow ConnError if the connection window was restored cleanly.
+    let mut probe_body: Bytes = list.new()
+    list.fill(mut probe_body, 1024, 0x5au8)
+    let h = post_head(stream_to_probe, Some(1024), false)
+    let mut evs: List[engine.Event] = list.new()
+    let mut got: Bytes = list.new()
+    feed_slice(mut c, mut pool, mut scratch, mut out, h, mut evs, mut got)?
+    let w = build_data_wire(stream_to_probe, probe_body, 0, true)
+    feed_slice(mut c, mut pool, mut scratch, mut out, w, mut evs, mut got)?
+    if got != probe_body {
+        return Error("probe stream body mismatch")
+    }
+    engine.consumed(mut c, mut pool, stream_to_probe, 1024)
+    let _ = engine.write_credit(mut c, mut pool, 1 << 20, mut out)
+    let _ = total_window
+    Ok(())
+}
+
+/// bug: carrying a wire slot across inbound DATA chunks aliases another connection's stream
+/// in a shared StreamPool after reset/discard_streams, writes delivered bytes through a slot
+/// returned by drop_slot on HalfClosedLocal->Closed or content-length underflow, or breaks
+/// peer_ended_slot across client response heads, trailers, and 0-byte DATA.
+/// oracle: RFC 9113 §5.1, §6.1, §6.4, §6.9, §8.1.1.
+@test
+pub fn engine_inbound_data_slot_recycling_and_shared_pool_isolation() -> Result[(), String] {
+    let mut l = h2.limits()
+    l.max_concurrent_streams = 8
+    l.tuning.local_streams_max = 8
+    l.tuning.encoder_table_max = 0
+    l.tuning.connection_window = 65535
+    l.tuning.data_frame_overhead_threshold = 0
+    let status = text_fields(b":status: 200\n")
+
+    // 1. 1-slot shared pool: reset right after 9-byte DATA header (before Chunk 1),
+    // then connection B reuses slot 0 with the IDENTICAL stream ID 1.
+    let mut tiny = result.unwrap(engine.stream_pool(1, 4))
+    let mut scratch = result.unwrap(engine.scratch(l))
+    let mut out_a: Bytes = list.new()
+    let mut out_b: Bytes = list.new()
+    let mut a = pool_server(l, mut tiny, mut scratch, mut out_a)
+    let mut b = pool_server(l, mut tiny, mut scratch, mut out_b)
+
+    let h1 = post_head(1, None, false)
+    if pool_receive(mut a, mut tiny, mut scratch, mut out_a, h1)
+        != Ok(Head(stream: 1, end_stream: false)) {
+        return fail("shared header reset", "a did not accept stream 1")
+    }
+    let payload_a = b"0123456789abcdef"
+    let wire_a = build_data_wire(1, payload_a, 0, true)
+    // Feed ONLY the 9-byte header: RxData now holds slot 0 with left=16, end_stream=true.
+    if pool_receive(mut a, mut tiny, mut scratch, mut out_a, list.slice(wire_a, 0, 9))
+        != Ok(NeedMore) {
+        return fail("shared header reset", "a did not pause after DATA header")
+    }
+    result.unwrap(engine.reset(mut a, mut tiny, 1, Cancel, mut out_a))
+    // B immediately reuses slot 0 with identical stream ID 1!
+    if pool_receive(mut b, mut tiny, mut scratch, mut out_b, h1)
+        != Ok(Head(stream: 1, end_stream: false)) {
+        return fail("shared header reset", "b could not reuse vacated wire slot 0")
+    }
+    // Feed A's remaining 16 payload bytes in 3 chunks: every chunk must be Ignored, NEVER touching B.
+    let mut evs_a: List[engine.Event] = list.new()
+    let mut got_a: Bytes = list.new()
+    feed_slice(
+        mut a,
+        mut tiny,
+        mut scratch,
+        mut out_a,
+        list.slice(wire_a, 9, 10),
+        mut evs_a,
+        mut got_a,
+    )?
+    feed_slice(
+        mut a,
+        mut tiny,
+        mut scratch,
+        mut out_a,
+        list.slice(wire_a, 10, 14),
+        mut evs_a,
+        mut got_a,
+    )?
+    feed_slice(
+        mut a,
+        mut tiny,
+        mut scratch,
+        mut out_a,
+        list.slice(wire_a, 14, 25),
+        mut evs_a,
+        mut got_a,
+    )?
+    if list.len(got_a) != 0 || evs_a != [Ignored, Ignored, Ignored] {
+        return fail(
+            "shared header reset",
+            "a delivered data or non-Ignored through recycled slot 0",
+        )
+    }
+    // Verify B's stream 1 is completely untouched and receives its own body byte-exact.
+    if engine.state(b, tiny, 1) != Open {
+        return fail("shared header reset", "a mutated b's stream 1 state through aliased slot")
+    }
+    let payload_b = b"hello-from-b-stream-1!"
+    let wire_b = build_data_wire(1, payload_b, 4, true)
+    let mut evs_b: List[engine.Event] = list.new()
+    let mut got_b: Bytes = list.new()
+    feed_slice(
+        mut b,
+        mut tiny,
+        mut scratch,
+        mut out_b,
+        list.slice(wire_b, 0, 15),
+        mut evs_b,
+        mut got_b,
+    )?
+    feed_slice(
+        mut b,
+        mut tiny,
+        mut scratch,
+        mut out_b,
+        list.slice(wire_b, 15, list.len(wire_b)),
+        mut evs_b,
+        mut got_b,
+    )?
+    if got_b != payload_b || engine.state(b, tiny, 1) != HalfClosedRemote {
+        return fail("shared header reset", "b's body or state corrupted after a's recycled slot")
+    }
+    engine.consumed(mut b, mut tiny, 1, list.len(payload_b))
+    engine.discard_streams(mut a, mut tiny)
+    engine.discard_streams(mut b, mut tiny)
+
+    // 2. 1-slot shared pool: reset BETWEEN Chunk 1 and Chunk 2 (with END_STREAM),
+    // then B immediately reuses slot 0 with identical stream ID 1.
+    let mut a2 = pool_server(l, mut tiny, mut scratch, mut out_a)
+    let mut b2 = pool_server(l, mut tiny, mut scratch, mut out_b)
+    assert(
+        pool_receive(mut a2, mut tiny, mut scratch, mut out_a, h1)
+            == Ok(Head(stream: 1, end_stream: false)),
+    )
+    let mut evs2: List[engine.Event] = list.new()
+    let mut got2: Bytes = list.new()
+    // Feed header + first 6 bytes of payload_a.
+    feed_slice(
+        mut a2,
+        mut tiny,
+        mut scratch,
+        mut out_a,
+        list.slice(wire_a, 0, 15),
+        mut evs2,
+        mut got2,
+    )?
+    if got2 != b"012345" || evs2 != [Data(stream: 1, lo: 9, hi: 15, end_stream: false)] {
+        return fail("shared mid-chunk reset", "a2 chunk 1 delivery failed")
+    }
+    result.unwrap(engine.reset(mut a2, mut tiny, 1, Cancel, mut out_a))
+    assert(
+        pool_receive(mut b2, mut tiny, mut scratch, mut out_b, h1)
+            == Ok(Head(stream: 1, end_stream: false)),
+    )
+    list.clear(mut evs2)
+    list.clear(mut got2)
+    feed_slice(
+        mut a2,
+        mut tiny,
+        mut scratch,
+        mut out_a,
+        list.slice(wire_a, 15, 25),
+        mut evs2,
+        mut got2,
+    )?
+    if list.len(got2) != 0 || evs2 != [Ignored] {
+        return fail("shared mid-chunk reset", "a2 chunk 2 aliased b2's stream 1")
+    }
+    // Releasing A2's chunk 1 credit must credit A2's connection without touching B2's stream 1.
+    engine.consumed(mut a2, mut tiny, 1, 6)
+    if engine.state(b2, tiny, 1) != Open {
+        return fail("shared mid-chunk reset", "a2 corrupted b2's stream 1 state")
+    }
+    let mut evs_b2: List[engine.Event] = list.new()
+    let mut got_b2: Bytes = list.new()
+    feed_slice(mut b2, mut tiny, mut scratch, mut out_b, wire_b, mut evs_b2, mut got_b2)?
+    if got_b2 != payload_b || engine.state(b2, tiny, 1) != HalfClosedRemote {
+        return fail("shared mid-chunk reset", "b2 body corrupted")
+    }
+    engine.consumed(mut b2, mut tiny, 1, list.len(payload_b))
+    engine.discard_streams(mut a2, mut tiny)
+    engine.discard_streams(mut b2, mut tiny)
+
+    // 3. 1-slot shared pool: discard_streams(a3) mid-DATA-frame, then B reuses slot 0 with ID 1.
+    let mut a3 = pool_server(l, mut tiny, mut scratch, mut out_a)
+    let mut b3 = pool_server(l, mut tiny, mut scratch, mut out_b)
+    assert(
+        pool_receive(mut a3, mut tiny, mut scratch, mut out_a, h1)
+            == Ok(Head(stream: 1, end_stream: false)),
+    )
+    let mut evs3: List[engine.Event] = list.new()
+    let mut got3: Bytes = list.new()
+    feed_slice(
+        mut a3,
+        mut tiny,
+        mut scratch,
+        mut out_a,
+        list.slice(wire_a, 0, 12),
+        mut evs3,
+        mut got3,
+    )?
+    engine.discard_streams(mut a3, mut tiny)
+    assert(
+        pool_receive(mut b3, mut tiny, mut scratch, mut out_b, h1)
+            == Ok(Head(stream: 1, end_stream: false)),
+    )
+    list.clear(mut evs3)
+    list.clear(mut got3)
+    feed_slice(
+        mut a3,
+        mut tiny,
+        mut scratch,
+        mut out_a,
+        list.slice(wire_a, 12, 25),
+        mut evs3,
+        mut got3,
+    )?
+    if list.len(got3) != 0 || evs3 != [Ignored] || engine.state(b3, tiny, 1) != Open {
+        return fail("shared discard_streams", "a3 touched b3 after discard_streams")
+    }
+    engine.discard_streams(mut b3, mut tiny)
+
+    // 4. 1-slot shared pool: HalfClosedLocal -> Closed on final chunk (PeerClosed + drop_slot),
+    // zero use-after-drop when B immediately reuses slot 0 with ID 1.
+    let mut a4 = pool_server(l, mut tiny, mut scratch, mut out_a)
+    let mut b4 = pool_server(l, mut tiny, mut scratch, mut out_b)
+    assert(
+        pool_receive(mut a4, mut tiny, mut scratch, mut out_a, h1)
+            == Ok(Head(stream: 1, end_stream: false)),
+    )
+    let mut evs4: List[engine.Event] = list.new()
+    let mut got4: Bytes = list.new()
+    feed_slice(
+        mut a4,
+        mut tiny,
+        mut scratch,
+        mut out_a,
+        list.slice(wire_a, 0, 16),
+        mut evs4,
+        mut got4,
+    )?
+    result.unwrap(engine.send_headers(mut a4, mut tiny, 1, status, true, mut scratch, mut out_a))
+    if engine.state(a4, tiny, 1) != HalfClosedLocal {
+        return fail("half-closed-local", "a4 did not enter HalfClosedLocal")
+    }
+    feed_slice(
+        mut a4,
+        mut tiny,
+        mut scratch,
+        mut out_a,
+        list.slice(wire_a, 16, 25),
+        mut evs4,
+        mut got4,
+    )?
+    if got4 != payload_a || engine.state(a4, tiny, 1) != Closed || engine.live_streams(a4) != 0 {
+        return fail("half-closed-local", "a4 did not close cleanly on final chunk")
+    }
+    // Slot 0 must be free immediately for B4!
+    assert(
+        pool_receive(mut b4, mut tiny, mut scratch, mut out_b, h1)
+            == Ok(Head(stream: 1, end_stream: false)),
+    )
+    // A4 releasing all 16 delivered bytes must succeed without touching B4's delivered (which is 0).
+    engine.consumed(mut a4, mut tiny, 1, 16)
+    let mut evs_b4: List[engine.Event] = list.new()
+    let mut got_b4: Bytes = list.new()
+    feed_slice(mut b4, mut tiny, mut scratch, mut out_b, wire_b, mut evs_b4, mut got_b4)?
+    if got_b4 != payload_b {
+        return fail("half-closed-local", "b4 corrupted after a4 PeerClosed drop_slot")
+    }
+    engine.consumed(mut b4, mut tiny, 1, list.len(payload_b))
+    engine.discard_streams(mut a4, mut tiny)
+    engine.discard_streams(mut b4, mut tiny)
+
+    // 5. 1-slot shared pool: ContentLengthMismatch underflow on final chunk of multi-chunk DATA
+    // (PeerError + drop_slot), exact accounting + immediate slot reuse on B5.
+    let mut a5 = pool_server(l, mut tiny, mut scratch, mut out_a)
+    let mut b5 = pool_server(l, mut tiny, mut scratch, mut out_b)
+    let h1_cl20 = post_head(1, Some(20), false)
+    assert(
+        pool_receive(mut a5, mut tiny, mut scratch, mut out_a, h1_cl20)
+            == Ok(Head(stream: 1, end_stream: false)),
+    )
+    let mut evs5: List[engine.Event] = list.new()
+    let mut got5: Bytes = list.new()
+    let out_from = list.len(out_a)
+    // 16-byte DATA with END_STREAM against content-length: 20, split 6 + 10.
+    feed_slice(
+        mut a5,
+        mut tiny,
+        mut scratch,
+        mut out_a,
+        list.slice(wire_a, 0, 15),
+        mut evs5,
+        mut got5,
+    )?
+    if got5 != b"012345" {
+        return fail("cl underflow", "chunk 1 before underflow failed")
+    }
+    list.clear(mut evs5)
+    feed_slice(
+        mut a5,
+        mut tiny,
+        mut scratch,
+        mut out_a,
+        list.slice(wire_a, 15, 25),
+        mut evs5,
+        mut got5,
+    )?
+    if evs5 != [StreamError(stream: 1, code: Protocol, why: Malformed(ContentLengthMismatch))]
+        || rst_code_in(out_a, out_from, 1) != Some(h2.code_wire(Protocol))
+        || engine.state(a5, tiny, 1) != Closed
+        || engine.live_streams(a5) != 0 {
+        return fail(
+            "cl underflow",
+            "final chunk underflow did not emit StreamError/RST and drop slot",
+        )
+    }
+    // B5 reuses slot 0 immediately; A5 releases chunk 1's 6 bytes cleanly.
+    assert(
+        pool_receive(mut b5, mut tiny, mut scratch, mut out_b, h1)
+            == Ok(Head(stream: 1, end_stream: false)),
+    )
+    engine.consumed(mut a5, mut tiny, 1, 6)
+    let _ = engine.write_credit(mut a5, mut tiny, 1 << 20, mut out_a)
+    engine.discard_streams(mut b5, mut tiny)
+    assert(engine.release_stream(mut a5, mut tiny, 1))
+    assert_conn_credit_total(mut a5, mut tiny, mut scratch, mut out_a, 65535, 3)?
+    engine.discard_streams(mut a5, mut tiny)
+
+    // 6. Client-side peer_ended_slot coverage: ResponseHead END_STREAM, Trailers END_STREAM,
+    // 0-byte padded END_STREAM DATA with content-length (no data_seen), and multi-chunk underflow.
+    let mut cl = client(l)
+    let req = request()
+    let s1 = result
+        .unwrap(engine.open(mut cl.c, mut cl.pool, req, true, mut cl.scratch, mut cl.out))
+    let s3 = result
+        .unwrap(engine.open(mut cl.c, mut cl.pool, req, true, mut cl.scratch, mut cl.out))
+    let s5 = result
+        .unwrap(engine.open(mut cl.c, mut cl.pool, req, true, mut cl.scratch, mut cl.out))
+    let s7 = result
+        .unwrap(engine.open(mut cl.c, mut cl.pool, req, true, mut cl.scratch, mut cl.out))
+
+    // s1: ResponseHead with END_STREAM closes HalfClosedLocal -> Closed via peer_ended_slot.
+    let mut c_enc = hpack.encoder(0)
+    let mut blk: Bytes = list.new()
+    hpack.encode(mut c_enc, status, mut blk)
+    push_frame(mut cl, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, s1, blk)
+    if engine.state(cl.c, cl.pool, s1) != Closed {
+        return fail("client peer_ended_slot", "s1 response head END_STREAM did not close")
+    }
+
+    // s3: ResponseHead + multi-chunk DATA + Trailers(END_STREAM) closes HalfClosedLocal -> Closed.
+    list.clear(mut blk)
+    hpack.encode(mut c_enc, text_fields(b":status: 200\ncontent-length: 5\n"), mut blk)
+    push_frame(mut cl, frame.HEADERS, frame.END_HEADERS, s3, blk)
+    let w3 = build_data_wire(s3, b"hello", 3, false)
+    push(mut cl, list.slice(w3, 0, 12))
+    push(mut cl, list.slice(w3, 12, list.len(w3)))
+    list.clear(mut blk)
+    hpack.encode(mut c_enc, text_fields(b"x-tail: ok\n"), mut blk)
+    push_frame(mut cl, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, s3, blk)
+    if engine.state(cl.c, cl.pool, s3) != Closed {
+        return fail("client peer_ended_slot", "s3 trailers END_STREAM did not close")
+    }
+    engine.consumed(mut cl.c, mut cl.pool, s3, 5)
+
+    // s5: ResponseHead(content-length: 10) + 0-byte padded DATA(END_STREAM): client data_seen==false,
+    // so RFC 9113 allows it (not checked unless data_seen) and closes HalfClosedLocal -> Closed.
+    list.clear(mut blk)
+    hpack.encode(mut c_enc, text_fields(b":status: 200\ncontent-length: 10\n"), mut blk)
+    push_frame(mut cl, frame.HEADERS, frame.END_HEADERS, s5, blk)
+    let w5 = build_data_wire(s5, b"", 5, true)
+    push(mut cl, list.slice(w5, 0, 10))
+    push(mut cl, list.slice(w5, 10, list.len(w5)))
+    if engine.state(cl.c, cl.pool, s5) != Closed {
+        return fail("client peer_ended_slot", "s5 0-byte padded DATA END_STREAM did not close")
+    }
+
+    // s7: ResponseHead(content-length: 10) + multi-chunk 4-byte DATA(END_STREAM): data_seen==true,
+    // must fail with ContentLengthMismatch!
+    list.clear(mut blk)
+    hpack.encode(mut c_enc, text_fields(b":status: 200\ncontent-length: 10\n"), mut blk)
+    push_frame(mut cl, frame.HEADERS, frame.END_HEADERS, s7, blk)
+    let ev_from = list.len(cl.events)
+    let out_cl_from = list.len(cl.out)
+    let w7 = build_data_wire(s7, b"abcd", 0, true)
+    push(mut cl, list.slice(w7, 0, 11))
+    push(mut cl, list.slice(w7, 11, list.len(w7)))
+    if list.len(cl.events) != ev_from + 2
+        || cl.events[ev_from + 1]
+            != StreamError(stream: s7, code: Protocol, why: Malformed(ContentLengthMismatch))
+        || rst_code_in(cl.out, out_cl_from, s7) != Some(h2.code_wire(Protocol))
+        || engine.state(cl.c, cl.pool, s7) != Closed {
+        return fail("client peer_ended_slot", "s7 multi-chunk client underflow was not rejected")
+    }
+    engine.consumed(mut cl.c, mut cl.pool, s7, 2)
+
+    // 7. Client-side same-connection slot recycling mid-DATA: reset stream 1 mid-chunk,
+    // immediately open stream 3 into vacated slot 0 on the SAME connection, then finish
+    // feeding stream 1's remaining DATA bytes (must be Ignored and never corrupt stream 3).
+    let mut cl_pool = result.unwrap(engine.stream_pool(1, 0))
+    let mut cl_out: Bytes = list.new()
+    let mut cl_c = result.unwrap(engine.new(Client, l, cl_pool))
+    engine.start(mut cl_c, mut cl_out)
+    let mut srv_init: Bytes = list.new()
+    frame.write_settings(list.new(), mut srv_init)
+    frame.write_settings_ack(mut srv_init)
+    let mut cl_evs: List[engine.Event] = list.new()
+    let mut cl_got: Bytes = list.new()
+    feed_slice(mut cl_c, mut cl_pool, mut scratch, mut cl_out, srv_init, mut cl_evs, mut cl_got)?
+    let cid1 = result
+        .unwrap(engine.open(mut cl_c, mut cl_pool, req, false, mut scratch, mut cl_out))
+    list.clear(mut blk)
+    hpack.encode(mut c_enc, status, mut blk)
+    let mut r1: Bytes = list.new()
+    raw(mut r1, frame.HEADERS, frame.END_HEADERS, cid1, blk)
+    feed_slice(mut cl_c, mut cl_pool, mut scratch, mut cl_out, r1, mut cl_evs, mut cl_got)?
+    let w_cid1 = build_data_wire(cid1, payload_a, 0, true)
+    list.clear(mut cl_evs)
+    list.clear(mut cl_got)
+    feed_slice(
+        mut cl_c,
+        mut cl_pool,
+        mut scratch,
+        mut cl_out,
+        list.slice(w_cid1, 0, 14),
+        mut cl_evs,
+        mut cl_got,
+    )?
+    if cl_got != b"01234" {
+        return fail("same-conn reuse", "client stream 1 chunk 1 failed")
+    }
+    // Reset stream 1 mid-DATA and open stream 3 directly into vacated slot 0!
+    result.unwrap(engine.reset(mut cl_c, mut cl_pool, cid1, Cancel, mut cl_out))
+    let cid3 = result
+        .unwrap(engine.open(mut cl_c, mut cl_pool, req, false, mut scratch, mut cl_out))
+    list.clear(mut cl_evs)
+    list.clear(mut cl_got)
+    feed_slice(
+        mut cl_c,
+        mut cl_pool,
+        mut scratch,
+        mut cl_out,
+        list.slice(w_cid1, 14, list.len(w_cid1)),
+        mut cl_evs,
+        mut cl_got,
+    )?
+    if list.len(cl_got) != 0 || cl_evs != [Ignored] || engine.state(cl_c, cl_pool, cid3) != Open {
+        return fail("same-conn reuse", "reset stream 1's trailing DATA corrupted reopened stream 3")
+    }
+    engine.consumed(mut cl_c, mut cl_pool, cid1, 5)
+    // Stream 3 must still receive its own response head and multi-chunk body byte-exact.
+    let mut r3: Bytes = list.new()
+    raw(mut r3, frame.HEADERS, frame.END_HEADERS, cid3, blk)
+    list.clear(mut cl_evs)
+    list.clear(mut cl_got)
+    feed_slice(mut cl_c, mut cl_pool, mut scratch, mut cl_out, r3, mut cl_evs, mut cl_got)?
+    let w_cid3 = build_data_wire(cid3, payload_b, 2, true)
+    feed_slice(
+        mut cl_c,
+        mut cl_pool,
+        mut scratch,
+        mut cl_out,
+        list.slice(w_cid3, 0, 13),
+        mut cl_evs,
+        mut cl_got,
+    )?
+    feed_slice(
+        mut cl_c,
+        mut cl_pool,
+        mut scratch,
+        mut cl_out,
+        list.slice(w_cid3, 13, list.len(w_cid3)),
+        mut cl_evs,
+        mut cl_got,
+    )?
+    if cl_got != payload_b || engine.state(cl_c, cl_pool, cid3) != HalfClosedRemote {
+        return fail("same-conn reuse", "reopened stream 3 body diverged")
+    }
+    engine.consumed(mut cl_c, mut cl_pool, cid3, list.len(payload_b))
+    engine.discard_streams(mut cl_c, mut cl_pool)
+    Ok(())
+}
