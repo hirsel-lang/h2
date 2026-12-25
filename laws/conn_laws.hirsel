@@ -4285,6 +4285,10 @@ fn pool_note(index: u64, take event: PoolEvent) -> PoolNote {
     (index, take event)
 }
 
+fn no_tls(_server: Option[std.https.Server]) -> Option[std.https.Server] {
+    None
+}
+
 /// Two connections of 2 MiB and 8 MiB to lend fit in 16 MiB, so a loan that a trap kept would
 /// refuse the next one.
 fn trapping_unit(take job: TrapJob) -> Result[(), Error] waits {
@@ -4300,6 +4304,7 @@ fn trapping_unit(take job: TrapJob) -> Result[(), Error] waits {
         take events,
         index,
         pool_note,
+        no_tls,
         trap_after_loan,
     )
 }
@@ -4390,10 +4395,7 @@ fn trapped_connections_release_their_slots_and_loans_in_each_unit(
     let mut units: List[Task[Result[(), Error]]] = list.new()
     for index in 0u64 .. 2 {
         let job = TrapJob(tasks, clock: world.clock, events: conn.client(events), index)
-        list.push(
-            mut units,
-            result.unwrap(task.spawn_unit(tasks, bytes 16 * MIB, take job, trapping_unit)),
-        )
+        list.push(mut units, task.spawn_unit(tasks, bytes 16 * MIB, take job, trapping_unit))
         let Ok((_, Online(take to))) = conn.receive_until(rx, At(world.clock, 5000000000)) else {
             return Error("a unit did not start")
         }

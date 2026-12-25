@@ -449,8 +449,8 @@ pub fn serve[X: cross, S: shareable + send](
         )
         let run: fn(take Launch[X, S]) -> bool waits = run_unit
         let child = match placement {
-            None => task.spawn_unit(tasks, bytes limits.unit_bytes, take launch, run),
-            Some(c) => task.spawn_unit_on(tasks, c, bytes limits.unit_bytes, take launch, run),
+            None => task.try_spawn_unit(tasks, bytes limits.unit_bytes, take launch, run),
+            Some(c) => task.try_spawn_unit_on(tasks, c, bytes limits.unit_bytes, take launch, run),
         }
         match take child {
             Ok(take unit) => list.push(mut units, take unit),

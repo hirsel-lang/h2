@@ -1593,7 +1593,7 @@ fn losing_a_busy_unit_wakes_the_supervisor_and_reclaims_the_socket(
         handler: h2.conn.raw(clock_blocked),
     )
     let run: fn(take Launch[GroupSeed, Clock]) -> bool waits = run_unit
-    let mut running = result.unwrap(task.spawn_unit(tasks, bytes 8388608, take launch, run))
+    let mut running = task.spawn_unit(tasks, bytes 8388608, take launch, run)
     let member = result.unwrap(start_member(rx, list.new(), world.clock, 5000000000))
     let socket = result.unwrap(host.connect(world.net, addr, Never))
     let (take accepted, _) = result.unwrap(host.accept(mut listener, Never))
@@ -1647,13 +1647,7 @@ fn certificate_replacement_keeps_each_generation_consistent_across_units(
             std.https.Identity,
         ] = [std.https.Identity(names: ["alpha.test"], chain: [take der], key: take key)]
         for _ in 0u64 .. 2 {
-            let unit = result
-                .unwrap(task.spawn_unit(
-                tasks,
-                bytes 1048576,
-                conn.client(events),
-                read_certificate,
-            ))
+            let unit = task.spawn_unit(tasks, bytes 1048576, conn.client(events), read_certificate)
             let Ok(Install(take to)) = conn.receive(rx) else {
                 return Error("worker did not request the generation")
             }

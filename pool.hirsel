@@ -239,6 +239,13 @@ fn share_failures(to: Option[core.Client[HandlerFailure]]) -> Option[core.Client
     }
 }
 
+fn share_tls(server: Option[std.https.Server]) -> Option[std.https.Server] {
+    match server {
+        Some(s) => Some(std.https.share(s)),
+        None => None,
+    }
+}
+
 /// Serves connections side by side in the calling task: the sockets it is sent, each in a task
 /// of its own, with one budget they all borrow from. Give it a task or unit of limits.bytes.
 /// Every handler of every connection shares state. note makes the owner's message of an event
@@ -268,6 +275,7 @@ pub fn serve_pool[N: cross, S: shareable + send](
         take events,
         index,
         note,
+        share_tls,
         run_socket,
     )
 }
@@ -283,6 +291,7 @@ fn run_pool[N: cross, S: shareable + send](
     take events: core.Client[N],
     index: u64,
     note: fn(u64, take PoolEvent) -> N,
+    share_server: fn(Option[std.https.Server]) -> Option[std.https.Server],
     run: fn(take SocketJob[S]) waits,
 ) -> Result[(), Error] waits {
     let _ = funded_limits(o, Server, false)
@@ -372,10 +381,7 @@ fn run_pool[N: cross, S: shareable + send](
                 if let Error(_) = conn.send(events, note(index, Dequeued)) {
                     return Error(Closed)
                 }
-                let held = match server {
-                    Some(s) => Some(std.https.share(s)),
-                    None => None,
-                }
+                let held = share_server(server)
                 let (take stop, take rx): (Sender[Until], Receiver[Until]) = channel.new(1)
                 let pair: Result[
                     (core.Client[Option[Capacity]], core.Inbox[Option[Capacity]]),
