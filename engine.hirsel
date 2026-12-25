@@ -133,41 +133,76 @@ pub fn stream_code(r: StreamReason) -> h2.Code {
     }
 }
 
-/// Where a stream's message is, per direction: the head (a client's receive side also
-/// admits 1xx) is next, the body is, or the side has ended.
-type Phase: key = HeadNext | BodyNext | Ended
+type OpenPhase: key = HeadNext | BodyNext
 
-type Stream: key {
+type StreamDir: key =
+    Open(recv: OpenPhase, send: OpenPhase)
+    | HalfClosedLocal(recv: OpenPhase)
+    | HalfClosedRemote(send: OpenPhase)
+
+fn dir_state(d: StreamDir) -> StreamState noalloc {
+    match d {
+        Open(..) => Open,
+        HalfClosedLocal(..) => HalfClosedLocal,
+        HalfClosedRemote(..) => HalfClosedRemote,
+    }
+}
+
+fn dir_recv(d: StreamDir) -> Option[OpenPhase] noalloc {
+    match d {
+        Open(recv, ..) => Some(recv),
+        HalfClosedLocal(recv) => Some(recv),
+        HalfClosedRemote(..) => None,
+    }
+}
+
+fn dir_send(d: StreamDir) -> Option[OpenPhase] noalloc {
+    match d {
+        Open(send, ..) => Some(send),
+        HalfClosedRemote(send) => Some(send),
+        HalfClosedLocal(..) => None,
+    }
+}
+
+fn dir_recv_body(d: StreamDir) -> StreamDir noalloc {
+    match d {
+        Open(send, ..) => Open(recv: BodyNext, send),
+        HalfClosedLocal(..) => HalfClosedLocal(recv: BodyNext),
+        HalfClosedRemote(send) => HalfClosedRemote(send),
+    }
+}
+
+fn dir_send_body(d: StreamDir) -> StreamDir noalloc {
+    match d {
+        Open(recv, ..) => Open(recv, send: BodyNext),
+        HalfClosedRemote(..) => HalfClosedRemote(send: BodyNext),
+        HalfClosedLocal(recv) => HalfClosedLocal(recv),
+    }
+}
+
+type LiveStream: key {
     id: u32,
-    state: StreamState,
+    dir: StreamDir,
     send_window: i64,
     recv_window: i64,
-    recv_unacked: u64,
-    delivered: u64,
-    // DATA bytes sent that the peer's WINDOW_UPDATEs have not returned.
+    recv_unacked: u32,
+    delivered: u32,
     unreturned: u64,
-    // Overhead charged for small DATA the application has not read yet.
     small_owed: u32,
-    // The overhead of the uncharged small DATA frame, while nothing was sent after it.
     small_held: u32,
     small_free: bool,
-    // Overhead charged for frames smaller than their header, up to two frames' worth.
     small_kept: u32,
-    // Empty DATA frames without END_STREAM, counted up to two.
     empties: u8,
-    recv_phase: Phase,
-    send_phase: Phase,
     recv_length: Option[u64],
-    data_seen: bool,
     send_length: Option[u64],
     priority: http_wire.priority.Priority,
-    // RFC 9110 §6.4.1: the stream's response has no content (a HEAD request's), whatever
-    // content-length it declares.
     no_content: bool,
+    connect: bool,
     wake: bool,
-    gone: bool,
     scheduled: bool
 }
+
+type StreamSlot: key = Live(LiveStream) | Unprocessed(id: u32)
 
 /// One peer-initiated stream whose handler work has not yet been released.
 type WorkSlot: key {
@@ -211,21 +246,24 @@ fn occupy[T: plain](mut s: Slots[T], previous: u32, v: T) -> u32 {
     i
 }
 
-fn vacate[T: plain](mut s: Slots[T], head: u32, i: u64) -> u32 noalloc {
+fn unlink[T: plain](mut s: Slots[T], head: u32, i: u64) -> u32 noalloc {
     let target: u32 = int.narrow(i)
     let next = s.rows[i].next
-    let mut root = head
     if head == target {
-        root = next
-    } else {
-        let mut prev: u64 = int.widen(head)
-        while s.rows[prev].next != target {
-            prev = int.widen(s.rows[prev].next)
-        }
-        s.rows[prev].next = next
+        return next
     }
+    let mut prev: u64 = int.widen(head)
+    while s.rows[prev].next != target {
+        prev = int.widen(s.rows[prev].next)
+    }
+    s.rows[prev].next = next
+    head
+}
+
+fn vacate[T: plain](mut s: Slots[T], head: u32, i: u64) -> u32 noalloc {
+    let root = unlink(mut s, head, i)
     s.rows[i].next = s.free
-    s.free = target
+    s.free = int.narrow(i)
     root
 }
 
@@ -234,7 +272,7 @@ fn vacate[T: plain](mut s: Slots[T], head: u32, i: u64) -> u32 noalloc {
 /// use the same indices as wire slots and never allocate on activation.
 pub opaque type StreamPool: send {
     identity: Unique,
-    streams: Slots[Stream],
+    streams: Slots[StreamSlot],
     work: Slots[WorkSlot],
     nodes: absprio.Nodes
 }
@@ -244,7 +282,7 @@ pub fn pool_reservation(wire_slots: u64, handler_slots: u64) -> Option[u64] {
     if wire_slots >= int.widen(NO_SLOT) || handler_slots >= int.widen(NO_SLOT) {
         return None
     }
-    let streams = charge.seq(bytes[Row[Stream]], wire_slots)?
+    let streams = charge.seq(bytes[Row[StreamSlot]], wire_slots)?
     let handlers = charge.seq(bytes[Row[WorkSlot]], handler_slots)?
     int.checked_add(int.checked_add(streams, handlers)?, absprio.scheduler_charge(wire_slots))
 }
@@ -261,7 +299,7 @@ pub fn stream_pool(wire_slots: u64, handler_slots: u64) -> Result[StreamPool, Re
 }
 
 fn build_pool(wire_slots: u64, handler_slots: u64) -> Result[StreamPool, Capacity] {
-    let streams: Slots[Stream] = slots(wire_slots)?
+    let streams: Slots[StreamSlot] = slots(wire_slots)?
     let work: Slots[WorkSlot] = slots(handler_slots)?
     let nodes = absprio.nodes(wire_slots)?
     Ok(StreamPool(
@@ -330,12 +368,12 @@ pub opaque type Connection: send {
     advertised_table: u64,
     pool: Unique,
     stream_head: u32,
+    unprocessed_head: u32,
     scheduled_slot: u32,
     work_head: u32,
     work_count: u64,
     scheduler: absprio.Scheduler,
     pending_priorities: List[(u32, http_wire.priority.Priority)],
-    live: u64,
     peer_live: u64,
     local_live: u64,
     peer_last: u32,
@@ -372,7 +410,7 @@ pub opaque type Connection: send {
     late_frames: u64,
     /// DATA bytes sent on streams now closed that the peer may still return.
     late_returns: u64,
-    pending: u64,
+    wake_pending: u64,
     dead: Option[ConnError]
 }
 
@@ -586,12 +624,12 @@ fn build(role: h2.Role, l: h2.Limits, pool: Unique) -> Result[Connection, Capaci
         advertised_table: l.tuning.header_table_size,
         pool,
         stream_head: NO_SLOT,
+        unprocessed_head: NO_SLOT,
         scheduled_slot: NO_SLOT,
         work_head: NO_SLOT,
         work_count: 0,
         scheduler: absprio.scheduler(),
         pending_priorities: list.new(),
-        live: 0,
         peer_live: 0,
         local_live: 0,
         peer_last: 0,
@@ -625,7 +663,7 @@ fn build(role: h2.Role, l: h2.Limits, pool: Unique) -> Result[Connection, Capaci
         late_bytes: 0,
         late_frames: 0,
         late_returns: 0,
-        pending: 0,
+        wake_pending: 0,
         dead: None,
     ))
 }
@@ -712,16 +750,36 @@ fn check_pool(c: Connection, p: StreamPool) noalloc {
     assert(c.pool == p.identity)
 }
 
+fn live_at(p: StreamPool, i: u64) -> LiveStream noalloc {
+    let Live(s) = p.streams.rows[i].value else {
+        core.fail("h2.engine: expected live stream slot")
+    }
+    s
+}
+
+fn put_live(mut p: StreamPool, i: u64, s: LiveStream) noalloc {
+    p.streams.rows[i].value = Live(s)
+}
+
+fn unprocessed_id(p: StreamPool, i: u64) -> u32 noalloc {
+    let Unprocessed(id) = p.streams.rows[i].value else {
+        core.fail("h2.engine: expected unprocessed stream slot")
+    }
+    id
+}
+
 fn resolve_data_slot(c: Connection, p: StreamPool, id: u32, slot: u32) -> Option[u64] noalloc {
     check_pool(c, p)
     if slot == NO_SLOT {
         return None
     }
     let i: u64 = int.widen(slot)
-    if i < list.len(p.streams.rows)
-        && !p.streams.rows[i].value.gone
-        && p.streams.rows[i].value.id == id {
-        return Some(i)
+    if i < list.len(p.streams.rows) {
+        if let Live(s) = p.streams.rows[i].value {
+            if s.id == id {
+                return Some(i)
+            }
+        }
     }
     find(c, p, id)
 }
@@ -729,16 +787,18 @@ fn resolve_data_slot(c: Connection, p: StreamPool, id: u32, slot: u32) -> Option
 fn find(c: Connection, p: StreamPool, id: u32) -> Option[u64] noalloc {
     if c.scheduled_slot != NO_SLOT {
         let i: u64 = int.widen(c.scheduled_slot)
-        if i < list.len(p.streams.rows)
-            && p.streams.rows[i].value.id == id
-            && !p.streams.rows[i].value.gone {
-            return Some(i)
+        if i < list.len(p.streams.rows) {
+            if let Live(s) = p.streams.rows[i].value {
+                if s.id == id {
+                    return Some(i)
+                }
+            }
         }
     }
     let mut cursor = c.stream_head
     while cursor != NO_SLOT {
         let i: u64 = int.widen(cursor)
-        if p.streams.rows[i].value.id == id && !p.streams.rows[i].value.gone {
+        if live_at(p, i).id == id {
             return Some(i)
         }
         cursor = p.streams.rows[i].next
@@ -787,40 +847,41 @@ fn remember(mut c: Connection, id: u32) noalloc {
     c.memory_count += 1
 }
 
-/// Returns the wire and scheduler slot to the group.
-fn drop_slot(mut c: Connection, mut p: StreamPool, i: u64) noalloc {
-    let s = p.streams.rows[i].value
+fn retire_live(mut c: Connection, mut p: StreamPool, i: u64) -> u32 noalloc {
+    let s = live_at(p, i)
     if s.small_owed > 0 || s.small_kept > 0 {
         let owed: u64 = int.widen(s.small_owed)
         restore_data_budget(mut c, owed + int.widen(s.small_kept))
-        p.streams.rows[i].value.small_owed = 0
-        p.streams.rows[i].value.small_kept = 0
     }
     c.late_returns = int.saturating_add(c.late_returns, s.unreturned)
-    if s.wake && !s.gone {
-        c.pending -= 1
+    if s.wake {
+        c.wake_pending -= 1
     }
-    if !s.gone {
-        c.live -= 1
-        if peer_initiated(c, s.id) {
-            c.peer_live -= 1
-        } else {
-            c.local_live -= 1
-        }
+    if peer_initiated(c, s.id) {
+        c.peer_live -= 1
+    } else {
+        c.local_live -= 1
     }
     if s.scheduled {
         absprio.deactivate(mut c.scheduler, mut p.nodes, i)
     }
-    let dropped: u32 = int.narrow(i)
-    if c.scheduled_slot == dropped {
+    let retired: u32 = int.narrow(i)
+    if c.scheduled_slot == retired {
         c.scheduled_slot = NO_SLOT
     }
     if let RxData(stream, slot: current, left, pad, end_stream) = c.rx {
-        if current == dropped {
+        if current == retired {
             c.rx = RxData(stream, slot: NO_SLOT, left, pad, end_stream)
         }
     }
-    c.stream_head = vacate(mut p.streams, c.stream_head, i)
+    c.stream_head = unlink(mut p.streams, c.stream_head, i)
+    s.id
+}
+
+fn drop_slot(mut c: Connection, mut p: StreamPool, i: u64) noalloc {
+    let _ = retire_live(mut c, mut p, i)
+    p.streams.rows[i].next = p.streams.free
+    p.streams.free = int.narrow(i)
 }
 
 /// The window the peer has on a stream it has just opened.
@@ -835,9 +896,13 @@ fn insert(
     mut c: Connection,
     mut p: StreamPool,
     id: u32,
-    st: StreamState,
+    dir: StreamDir,
     local: bool,
     prio: http_wire.priority.Priority,
+    recv_length: Option[u64],
+    send_length: Option[u64],
+    no_content: bool,
+    connect: bool,
 ) -> u64 {
     let recv = peer_window(c)
     let send: i64 = int.widen(c.peer.initial_window_size)
@@ -845,9 +910,9 @@ fn insert(
         .stream_head = occupy(
         mut p.streams,
         c.stream_head,
-        Stream(
+        Live(LiveStream(
             id,
-            state: st,
+            dir,
             send_window: send,
             recv_window: recv,
             recv_unacked: 0,
@@ -858,19 +923,15 @@ fn insert(
             small_free: true,
             small_kept: 0,
             empties: 0,
-            recv_phase: HeadNext,
-            send_phase: HeadNext,
-            recv_length: None,
-            data_seen: false,
-            send_length: None,
+            recv_length,
+            send_length,
             priority: prio,
-            no_content: false,
+            no_content,
+            connect,
             wake: false,
-            gone: false,
             scheduled: false,
-        ),
+        )),
     )
-    c.live += 1
     if local {
         c.local_live += 1
     } else {
@@ -1066,8 +1127,9 @@ fn stream_error_at(
     frame.write_rst_stream(id, h2.code_wire(code), mut out)
     let mut window = peer_window(c)
     if let Some(i) = slot {
-        assert(p.streams.rows[i].value.id == id && !p.streams.rows[i].value.gone)
-        window = p.streams.rows[i].value.recv_window
+        let s = live_at(p, i)
+        assert(s.id == id)
+        window = s.recv_window
         drop_slot(mut c, mut p, i)
     }
     // After END_STREAM nothing more is on its way.
@@ -1111,8 +1173,8 @@ fn recv_target(c: Connection) -> u64 {
     }
 }
 
-fn stream_credit_due(c: Connection, gone: bool, recv_phase: Phase, recv_unacked: u64) -> bool {
-    !gone && recv_phase != Ended && recv_unacked > 0 && recv_unacked >= recv_target(c) / 2
+fn stream_credit_due(c: Connection, dir: StreamDir, recv_unacked: u64) -> bool {
+    dir_recv(dir) != None && recv_unacked > 0 && recv_unacked >= recv_target(c) / 2
 }
 
 /// Bytes held unread by some streams never come back on their own, so waiting for a fixed
@@ -1150,17 +1212,20 @@ fn credit_stream(
     reaction: bool,
     mut out: Bytes,
 ) -> Result[(), ConnError] {
-    p.streams.rows[i].value.recv_unacked += n
-    let s = p.streams.rows[i].value
-    let owed = s.recv_unacked
-    if owed > 0 && owed >= recv_target(c) / 2 && s.recv_phase != Ended {
+    let mut s = live_at(p, i)
+    let owed: u64 = int.widen(s.recv_unacked) + n
+    if owed > 0 && owed >= recv_target(c) / 2 && dir_recv(s.dir) != None {
         frame.write_window_update(s.id, int.narrow(owed), mut out)
         let k: i64 = int.narrow(owed)
-        p.streams.rows[i].value.recv_window += k
-        p.streams.rows[i].value.recv_unacked = 0
+        s.recv_window += k
+        s.recv_unacked = 0
+        put_live(mut p, i, s)
         if reaction {
             react(mut c, mut out)?
         }
+    } else {
+        s.recv_unacked = int.narrow(owed)
+        put_live(mut p, i, s)
     }
     Ok(())
 }
@@ -1203,7 +1268,7 @@ fn receive_core(
     if let Some(e) = c.dead {
         return Error(e)
     }
-    if c.pending > 0 {
+    if c.unprocessed_head != NO_SLOT || c.wake_pending > 0 {
         return Ok(next_pending(mut c, mut p))
     }
     let end = list.len(input)
@@ -1759,8 +1824,11 @@ fn finish_priority_update(
     c.prio_overflow = false
     nuisance(mut c, mut out)?
     if let Some(i) = find(c, p, target) {
-        p.streams.rows[i].value.priority = prio
-        if p.streams.rows[i].value.scheduled {
+        let mut s = live_at(p, i)
+        s.priority = prio
+        let scheduled = s.scheduled
+        put_live(mut p, i, s)
+        if scheduled {
             absprio.set_priority(mut c.scheduler, mut p.nodes, i, prio)
         }
         return Ok(PriorityUpdate(stream: target, priority: prio))
@@ -1780,9 +1848,11 @@ fn charge_empty_data(
     i: u64,
     mut out: Bytes,
 ) -> Result[(), ConnError] {
-    let seen = p.streams.rows[i].value.empties
+    let mut s = live_at(p, i)
+    let seen = s.empties
     if seen < 2 {
-        p.streams.rows[i].value.empties = seen + 1
+        s.empties = seen + 1
+        put_live(mut p, i, s)
     }
     let n: u64 = if seen == 0 {
         0
@@ -1822,9 +1892,11 @@ fn charge_data_frame(
         }
         return charge_empty_data(mut c, mut p, i, mut out)
     }
+    let mut s = live_at(p, i)
     if c.role == Client {
-        if p.streams.rows[i].value.empties > 0 {
-            p.streams.rows[i].value.empties = 0
+        if s.empties > 0 {
+            s.empties = 0
+            put_live(mut p, i, s)
         }
         return Ok(())
     }
@@ -1838,26 +1910,29 @@ fn charge_data_frame(
         return Ok(())
     }
     let cost = threshold - data
-    if replace(mut p.streams.rows[i].value.small_free, false) {
-        p.streams.rows[i].value.small_held = int.narrow(cost)
+    if s.small_free {
+        s.small_free = false
+        s.small_held = int.narrow(cost)
+        put_live(mut p, i, s)
         return Ok(())
     }
-    let held: u64 = int.widen(replace(mut p.streams.rows[i].value.small_held, 0))
+    let held: u64 = int.widen(s.small_held)
+    s.small_held = 0
     if held + cost > c.data_budget {
+        put_live(mut p, i, s)
         return Error(conn_error(mut c, DataFrameFlood, mut out))
     }
     c.data_budget -= held + cost
     for part in [held, cost] {
         if part + frame.HEADER_LEN <= threshold {
-            let owed: u64 = int.widen(p.streams.rows[i].value.small_owed)
-            p.streams.rows[i]
-                .value
-                .small_owed = int.narrow(order.min(owed + part, c.data_budget_max))
+            let owed: u64 = int.widen(s.small_owed)
+            s.small_owed = int.narrow(order.min(owed + part, c.data_budget_max))
         } else {
-            let kept: u64 = int.widen(p.streams.rows[i].value.small_kept)
-            p.streams.rows[i].value.small_kept = int.narrow(order.min(kept + part, 2 * threshold))
+            let kept: u64 = int.widen(s.small_kept)
+            s.small_kept = int.narrow(order.min(kept + part, 2 * threshold))
         }
     }
+    put_live(mut p, i, s)
     Ok(())
 }
 
@@ -1867,10 +1942,13 @@ fn restore_data_budget(mut c: Connection, n: u64) noalloc {
 
 /// We sent on slot i, so the peer's next small DATA frame there may be its answer.
 fn expect_answer(mut c: Connection, mut p: StreamPool, i: u64) noalloc {
-    let kept: u64 = int.widen(replace(mut p.streams.rows[i].value.small_kept, 0))
+    let mut s = live_at(p, i)
+    let kept: u64 = int.widen(s.small_kept)
+    s.small_kept = 0
     restore_data_budget(mut c, kept)
-    p.streams.rows[i].value.small_free = true
-    p.streams.rows[i].value.small_held = 0
+    s.small_free = true
+    s.small_held = 0
+    put_live(mut p, i, s)
 }
 
 /// Already on its way to a stream we reset may be DATA up to its window, a head, trailers and one
@@ -1942,19 +2020,20 @@ fn data_header(
         late(mut c, length, mut out)?
         return Ok(Some(Ignored))
     }
-    let s = p.streams.rows[i].value
-    if s.state == HalfClosedRemote {
+    let mut s = live_at(p, i)
+    let Some(recv_phase) = dir_recv(s.dir) else {
         credit_conn(mut c, length, mut out)?
         skip(mut c, data + pad_after)
         return Ok(Some(stream_error_at(mut c, mut p, id, Some(i), HalfClosed, mut out)?))
     }
-    p.streams.rows[i].value.recv_window -= charge
-    if p.streams.rows[i].value.recv_window < 0 {
+    s.recv_window -= charge
+    put_live(mut p, i, s)
+    if s.recv_window < 0 {
         credit_conn(mut c, length, mut out)?
         skip(mut c, data + pad_after)
         return Ok(Some(stream_error_at(mut c, mut p, id, Some(i), ReceiveWindow, mut out)?))
     }
-    if s.recv_phase != BodyNext {
+    if recv_phase != BodyNext {
         credit_conn(mut c, length, mut out)?
         skip(mut c, data + pad_after)
         return Ok(Some(
@@ -1976,9 +2055,9 @@ fn data_header(
                 )?,
             ))
         }
-        p.streams.rows[i].value.recv_length = Some(left - data)
+        s.recv_length = Some(left - data)
+        put_live(mut p, i, s)
     }
-    p.streams.rows[i].value.data_seen = p.streams.rows[i].value.data_seen || data > 0
     if padding > 0 {
         credit_conn(mut c, padding, mut out)?
         credit_stream(mut c, mut p, i, padding, true, mut out)?
@@ -2028,7 +2107,10 @@ fn data_chunk(
             PeerKept => {},
         }
     }
-    p.streams.rows[i].value.delivered += n
+    let mut s = live_at(p, i)
+    let delivered: u64 = int.widen(s.delivered) + n
+    s.delivered = int.narrow(delivered)
+    put_live(mut p, i, s)
     c.conn_delivered += n
     Ok(Data(stream: id, lo, hi, end_stream))
 }
@@ -2043,10 +2125,10 @@ fn peer_ended_slot(
     mut out: Bytes,
 ) -> Result[PeerEnd, ConnError] {
     check_pool(c, p)
-    assert(p.streams.rows[i].value.id == id && !p.streams.rows[i].value.gone)
-    if let Some(left) = p.streams.rows[i].value.recv_length {
-        let checked = c.role == Server || p.streams.rows[i].value.data_seen
-        if checked && left != 0 {
+    let mut s = live_at(p, i)
+    assert(s.id == id)
+    if let Some(left) = s.recv_length {
+        if left != 0 {
             let err = stream_error_at(
                 mut c,
                 mut p,
@@ -2058,15 +2140,19 @@ fn peer_ended_slot(
             return Ok(PeerError(ev: err))
         }
     }
-    p.streams.rows[i].value.recv_phase = Ended
-    if p.streams.rows[i].value.state == HalfClosedLocal {
-        p.streams.rows[i].value.state = Closed
-        drop_slot(mut c, mut p, i)
-        remember(mut c, id)
-        return Ok(PeerClosed)
+    match s.dir {
+        HalfClosedLocal(..) => {
+            drop_slot(mut c, mut p, i)
+            remember(mut c, id)
+            Ok(PeerClosed)
+        },
+        Open(send, ..) => {
+            s.dir = HalfClosedRemote(send)
+            put_live(mut p, i, s)
+            Ok(PeerKept)
+        },
+        HalfClosedRemote(..) => core.fail("h2.engine: peer_ended_slot on half-closed-remote"),
     }
-    p.streams.rows[i].value.state = HalfClosedRemote
-    Ok(PeerKept)
 }
 
 /// A header block fragment of fragment bytes and pad bytes of padding follows.
@@ -2133,8 +2219,8 @@ fn finish_block(
             mut out,
         )
     }
-    let s = p.streams.rows[i].value
-    if s.state == HalfClosedRemote {
+    let mut s = live_at(p, i)
+    let Some(recv_phase) = dir_recv(s.dir) else {
         return stream_error_at(mut c, mut p, id, Some(i), HalfClosed, mut out)
     }
     if self_dependent {
@@ -2143,7 +2229,7 @@ fn finish_block(
     if let Over(_) = fit {
         return stream_error_at(mut c, mut p, id, Some(i), HeaderListTooLarge, mut out)
     }
-    if s.recv_phase == BodyNext {
+    if recv_phase == BodyNext {
         if !end_stream {
             return stream_error_at(
                 mut c,
@@ -2173,14 +2259,17 @@ fn finish_block(
         }
         return Ok(Informational(stream: id))
     }
-    p.streams.rows[i].value.recv_phase = BodyNext
-    // RFC 9113 §8.1.1: a response defined to have no content (to HEAD, or 304) may declare
-    // a nonzero content-length; it carries no DATA bytes.
-    p.streams.rows[i].value.recv_length = if s.no_content || shape.status == 304 {
+    s.dir = dir_recv_body(s.dir)
+    let no_content = s.no_content || shape.status == 204 || shape.status == 304
+    let connect_ok = s.connect && shape.status >= 200 && shape.status < 300
+    s.recv_length = if no_content {
         Some(0)
+    } else if connect_ok {
+        None
     } else {
         shape.content_length
     }
+    put_live(mut p, i, s)
     if end_stream {
         if let PeerError(ev: err) = peer_ended_slot(mut c, mut p, i, id, mut out)? {
             return Ok(err)
@@ -2251,21 +2340,43 @@ fn block_without_record(
         Ok(x) => x,
         Error(f) => return stream_error_at(mut c, mut p, id, None, Malformed(f), mut out),
     }
+    if end_stream {
+        if let Some(n) = shape.content_length {
+            if n != 0 {
+                return stream_error_at(
+                    mut c,
+                    mut p,
+                    id,
+                    None,
+                    Malformed(ContentLengthMismatch),
+                    mut out,
+                )
+            }
+        }
+    }
     let prio = match pending_prio {
         Some(priority) => priority,
         None => priority_from_fields(shape, decoded),
     }
-    let i = insert(mut c, mut p, id, Open, false, prio)
+    let dir: StreamDir = if end_stream {
+        HalfClosedRemote(send: HeadNext)
+    } else {
+        Open(recv: BodyNext, send: HeadNext)
+    }
+    let _ = insert(
+        mut c,
+        mut p,
+        id,
+        dir,
+        false,
+        prio,
+        shape.content_length,
+        None,
+        shape.head,
+        shape.connect,
+    )
     c.work_head = occupy(mut p.work, c.work_head, WorkSlot(id, reset: false))
     c.work_count += 1
-    p.streams.rows[i].value.recv_phase = BodyNext
-    p.streams.rows[i].value.recv_length = shape.content_length
-    p.streams.rows[i].value.no_content = shape.head
-    if end_stream {
-        if let PeerError(ev: err) = peer_ended_slot(mut c, mut p, i, id, mut out)? {
-            return Ok(err)
-        }
-    }
     Ok(Head(stream: id, end_stream))
 }
 
@@ -2283,7 +2394,6 @@ fn on_rst(
         return Ok(Ignored)
     }
     let peer_owned = peer_initiated(c, id)
-    p.streams.rows[i].value.state = Closed
     drop_slot(mut c, mut p, i)
     remember(mut c, id)
     if peer_owned {
@@ -2335,13 +2445,14 @@ fn on_window_update(
     if inc == 0 {
         return Ok(Some(stream_error(mut c, mut p, id, ZeroIncrement, mut out)?))
     }
-    let before = p.streams.rows[i].value.send_window
+    let mut s = live_at(p, i)
+    let before = s.send_window
     if before + inc > WINDOW_MAX {
         return Ok(Some(stream_error(mut c, mut p, id, WindowOverflow, mut out)?))
     }
-    p.streams.rows[i].value.send_window = before + inc
-    let owed = p.streams.rows[i].value.unreturned
-    p.streams.rows[i].value.unreturned = int.saturating_sub(owed, int.widen(increment))
+    s.send_window = before + inc
+    s.unreturned = int.saturating_sub(s.unreturned, int.widen(increment))
+    put_live(mut p, i, s)
     if before <= 0 && before + inc > 0 {
         return Ok(Some(Writable(stream: id)))
     }
@@ -2397,18 +2508,17 @@ fn settings_done(mut c: Connection, mut p: StreamPool, mut out: Bytes) -> Result
         while cursor != NO_SLOT {
             let i: u64 = int.widen(cursor)
             cursor = p.streams.rows[i].next
-            if p.streams.rows[i].value.gone {
-                continue
-            }
-            let before = p.streams.rows[i].value.send_window
+            let mut s = live_at(p, i)
+            let before = s.send_window
             if before + delta > WINDOW_MAX {
                 return Error(conn_error(mut c, WindowOverflow, mut out))
             }
-            p.streams.rows[i].value.send_window = before + delta
-            if before <= 0 && before + delta > 0 && !p.streams.rows[i].value.wake {
-                p.streams.rows[i].value.wake = true
-                c.pending += 1
+            s.send_window = before + delta
+            if before <= 0 && before + delta > 0 && !s.wake {
+                s.wake = true
+                c.wake_pending += 1
             }
+            put_live(mut p, i, s)
         }
     }
     c.settings_initial = c.peer.initial_window_size
@@ -2433,7 +2543,9 @@ fn settings_acked(mut c: Connection, mut p: StreamPool) {
     while cursor != NO_SLOT {
         let i: u64 = int.widen(cursor)
         cursor = p.streams.rows[i].next
-        p.streams.rows[i].value.recv_window += delta
+        let mut s = live_at(p, i)
+        s.recv_window += delta
+        put_live(mut p, i, s)
     }
 }
 
@@ -2446,26 +2558,14 @@ fn goaway_done(mut c: Connection, mut p: StreamPool) -> Event {
     let mut cursor = c.stream_head
     while cursor != NO_SLOT {
         let i: u64 = int.widen(cursor)
-        cursor = p.streams.rows[i].next
-        let s = p.streams.rows[i].value
-        if !s.gone && !peer_initiated(c, s.id) && s.id > last {
-            p.streams.rows[i].value.gone = true
-            p.streams.rows[i].value.state = Closed
-            let gone_slot: u32 = int.narrow(i)
-            if c.scheduled_slot == gone_slot {
-                c.scheduled_slot = NO_SLOT
-            }
-            if let RxData(stream, slot: current, left, pad, end_stream) = c.rx {
-                if current == gone_slot {
-                    c.rx = RxData(stream, slot: NO_SLOT, left, pad, end_stream)
-                }
-            }
-            c.live -= 1
-            c.local_live -= 1
-            if !s.wake {
-                c.pending += 1
-            }
+        let next = p.streams.rows[i].next
+        let s = live_at(p, i)
+        if !peer_initiated(c, s.id) && s.id > last {
+            let id = retire_live(mut c, mut p, i)
+            p.streams.rows[i] = Row(next: c.unprocessed_head, value: Unprocessed(id))
+            c.unprocessed_head = cursor
         }
+        cursor = next
     }
     GoAway(last_stream: last, code: h2.code_of(c.goaway_code))
 }
@@ -2473,34 +2573,65 @@ fn goaway_done(mut c: Connection, mut p: StreamPool) -> Event {
 /// The lowest flagged stream's event: Unprocessed for a stream above a GOAWAY's
 /// last_stream, else Writable.
 fn next_pending(mut c: Connection, mut p: StreamPool) -> Event {
-    let mut best: Option[u64] = None
-    let mut cursor = c.stream_head
+    let mut best_unp: Option[(u64, u32)] = None
+    let mut cursor = c.unprocessed_head
     while cursor != NO_SLOT {
         let i: u64 = int.widen(cursor)
         cursor = p.streams.rows[i].next
-        let s = p.streams.rows[i].value
-        if s.gone || s.wake {
-            let lower = match best {
-                None => true,
-                Some(j) => s.id < p.streams.rows[j].value.id,
-            }
-            if lower {
-                best = Some(i)
+        let id = unprocessed_id(p, i)
+        let lower = match best_unp {
+            None => true,
+            Some((_, best_id)) => id < best_id,
+        }
+        if lower {
+            best_unp = Some((i, id))
+        }
+    }
+    let mut best_wake: Option[(u64, u32)] = None
+    if c.wake_pending > 0 {
+        let mut live_cursor = c.stream_head
+        while live_cursor != NO_SLOT {
+            let i: u64 = int.widen(live_cursor)
+            live_cursor = p.streams.rows[i].next
+            let s = live_at(p, i)
+            if s.wake {
+                let lower = match best_wake {
+                    None => true,
+                    Some((_, best_id)) => s.id < best_id,
+                }
+                if lower {
+                    best_wake = Some((i, s.id))
+                }
             }
         }
     }
-    let Some(i) = best else {
-        c.pending = 0
-        return Ignored
+    match (best_unp, best_wake) {
+        (Some((ui, uid)), Some((wi, wid))) => if uid < wid {
+            c.unprocessed_head = vacate(mut p.streams, c.unprocessed_head, ui)
+            Unprocessed(stream: uid)
+        } else {
+            let mut s = live_at(p, wi)
+            s.wake = false
+            put_live(mut p, wi, s)
+            c.wake_pending -= 1
+            Writable(stream: wid)
+        },
+        (Some((ui, uid)), None) => {
+            c.unprocessed_head = vacate(mut p.streams, c.unprocessed_head, ui)
+            Unprocessed(stream: uid)
+        },
+        (None, Some((wi, wid))) => {
+            let mut s = live_at(p, wi)
+            s.wake = false
+            put_live(mut p, wi, s)
+            c.wake_pending -= 1
+            Writable(stream: wid)
+        },
+        (None, None) => {
+            c.wake_pending = 0
+            Ignored
+        },
     }
-    c.pending -= 1
-    let s = p.streams.rows[i].value
-    if s.gone {
-        drop_slot(mut c, mut p, i)
-        return Unprocessed(stream: s.id)
-    }
-    p.streams.rows[i].value.wake = false
-    Writable(stream: s.id)
 }
 
 pub fn debug(c: Connection) -> View[Bytes] in c {
@@ -2548,14 +2679,18 @@ fn write_fields_with(
 }
 
 fn local_ended(mut c: Connection, mut p: StreamPool, i: u64) noalloc {
-    p.streams.rows[i].value.send_phase = Ended
-    if p.streams.rows[i].value.state == HalfClosedRemote {
-        let id = p.streams.rows[i].value.id
-        p.streams.rows[i].value.state = Closed
-        drop_slot(mut c, mut p, i)
-        remember(mut c, id)
-    } else {
-        p.streams.rows[i].value.state = HalfClosedLocal
+    let mut s = live_at(p, i)
+    match s.dir {
+        HalfClosedRemote(..) => {
+            let id = s.id
+            drop_slot(mut c, mut p, i)
+            remember(mut c, id)
+        },
+        Open(recv, ..) => {
+            s.dir = HalfClosedLocal(recv)
+            put_live(mut p, i, s)
+        },
+        HalfClosedLocal(..) => core.fail("h2.engine: local_ended on half-closed-local"),
     }
 }
 
@@ -2616,13 +2751,23 @@ fn open_core(
     c.local_next += 2
     write_fields_with(mut c, id, f, end_stream, mut send_block, mut out)
     let prio = priority_from_fields(shape, f)
-    let i = insert(mut c, mut p, id, Open, true, prio)
-    p.streams.rows[i].value.send_phase = BodyNext
-    p.streams.rows[i].value.send_length = shape.content_length
-    p.streams.rows[i].value.no_content = shape.head
-    if end_stream {
-        local_ended(mut c, mut p, i)
+    let dir: StreamDir = if end_stream {
+        HalfClosedLocal(recv: HeadNext)
+    } else {
+        Open(recv: HeadNext, send: BodyNext)
     }
+    let _ = insert(
+        mut c,
+        mut p,
+        id,
+        dir,
+        true,
+        prio,
+        None,
+        shape.content_length,
+        shape.head,
+        shape.connect,
+    )
     Ok(id)
 }
 
@@ -2654,11 +2799,11 @@ fn send_headers_core(
     let Some(i) = find(c, p, stream) else {
         return Error(NotOpen(state(c, p, stream)))
     }
-    let s = p.streams.rows[i].value
-    if s.state != Open && s.state != HalfClosedRemote {
-        return Error(NotOpen(s.state))
+    let mut s = live_at(p, i)
+    let Some(send_phase) = dir_send(s.dir) else {
+        return Error(NotOpen(dir_state(s.dir)))
     }
-    if s.send_phase == BodyNext {
+    if send_phase == BodyNext {
         if !end_stream {
             return Error(Phase)
         }
@@ -2683,10 +2828,9 @@ fn send_headers_core(
         write_fields_with(mut c, stream, f, false, mut send_block, mut out)
         return Ok(())
     }
-    // RFC 9113 §8.1.1: a response defined to have no content (to HEAD, or 304) may declare
-    // a nonzero content-length and carries no DATA bytes.
-    let no_content = s.no_content || shape.status == 304
-    if end_stream && !no_content {
+    let no_content = s.no_content || shape.status == 204 || shape.status == 304
+    let connect_ok = s.connect && shape.status >= 200 && shape.status < 300
+    if end_stream && !no_content && !connect_ok {
         if let Some(n) = shape.content_length {
             if n != 0 {
                 return Error(Message(ContentLengthMismatch))
@@ -2694,12 +2838,15 @@ fn send_headers_core(
         }
     }
     write_fields_with(mut c, stream, f, end_stream, mut send_block, mut out)
-    p.streams.rows[i].value.send_phase = BodyNext
-    p.streams.rows[i].value.send_length = if no_content {
+    s.dir = dir_send_body(s.dir)
+    s.send_length = if no_content {
         Some(0)
+    } else if connect_ok {
+        None
     } else {
         shape.content_length
     }
+    put_live(mut p, i, s)
     if end_stream {
         local_ended(mut c, mut p, i)
     }
@@ -2763,7 +2910,7 @@ fn send_terminal_headers_core(
     let Some(i) = find(c, p, stream) else {
         return Error(NotOpen(state(c, p, stream)))
     }
-    if p.streams.rows[i].value.send_phase == HeadNext {
+    if dir_send(live_at(p, i).dir) == Some(HeadNext) {
         send_headers_core(mut c, mut p, stream, trailers_only, true, mut send_block, mut out)
     } else {
         send_headers_core(mut c, mut p, stream, trailers, true, mut send_block, mut out)
@@ -2788,11 +2935,11 @@ pub fn send_data(
     let Some(i) = find(c, p, stream) else {
         return Error(NotOpen(state(c, p, stream)))
     }
-    let s = p.streams.rows[i].value
-    if s.state != Open && s.state != HalfClosedRemote {
-        return Error(NotOpen(s.state))
+    let s = live_at(p, i)
+    let Some(send_phase) = dir_send(s.dir) else {
+        return Error(NotOpen(dir_state(s.dir)))
     }
-    if s.send_phase != BodyNext {
+    if send_phase != BodyNext {
         return Error(Phase)
     }
     let want = hi - lo
@@ -2850,7 +2997,8 @@ fn place_data(
     if list.capacity(out) - list.len(out) < frame.framed(n, max) {
         return false
     }
-    let stream = p.streams.rows[i].value.id
+    let mut s = live_at(p, i)
+    let stream = s.id
     let mut at: u64 = 0
     loop {
         let end = at + order.min(n - at, max)
@@ -2863,12 +3011,14 @@ fn place_data(
     let k: i64 = int.narrow(n)
     c.conn_send -= k
     c.data_since_ping = c.data_since_ping || n > 0
-    p.streams.rows[i].value.send_window -= k
-    p.streams.rows[i].value.unreturned += n
-    if let Some(left) = p.streams.rows[i].value.send_length {
-        p.streams.rows[i].value.send_length = Some(left - n)
+    s.send_window -= k
+    s.unreturned += n
+    if let Some(left) = s.send_length {
+        s.send_length = Some(left - n)
     }
-    if n > 0 && !p.streams.rows[i].value.small_free {
+    let need_answer = n > 0 && !s.small_free
+    put_live(mut p, i, s)
+    if need_answer {
         expect_answer(mut c, mut p, i)
     }
     if ends {
@@ -2887,28 +3037,26 @@ pub fn consumed(mut c: Connection, mut p: StreamPool, stream: u32, n: u64) {
     assert(n <= c.conn_delivered)
     let mut stream_due = false
     if let Some(i) = find(c, p, stream) {
-        let unread = p.streams.rows[i].value.delivered
+        let mut s = live_at(p, i)
+        let unread: u64 = int.widen(s.delivered)
         assert(n <= unread)
-        let owed: u64 = int.widen(p.streams.rows[i].value.small_owed)
+        let owed: u64 = int.widen(s.small_owed)
         if owed > 0 && n > 0 {
             let back = if n == unread {
                 owed
             } else {
                 owed * n / unread
             }
-            p.streams.rows[i].value.small_owed = int.narrow(owed - back)
+            s.small_owed = int.narrow(owed - back)
             restore_data_budget(mut c, back)
         }
-        p.streams.rows[i].value.delivered -= n
-        let unacked = p.streams.rows[i].value.recv_unacked + n
-        p.streams.rows[i].value.recv_unacked = unacked
+        s.delivered = int.narrow(unread - n)
+        let unacked: u64 = int.widen(s.recv_unacked) + n
+        s.recv_unacked = int.narrow(unacked)
+        let dir = s.dir
+        put_live(mut p, i, s)
         if !c.credit_pending {
-            stream_due = stream_credit_due(
-                c,
-                p.streams.rows[i].value.gone,
-                p.streams.rows[i].value.recv_phase,
-                unacked,
-            )
+            stream_due = stream_credit_due(c, dir, unacked)
         }
     }
     c.conn_delivered -= n
@@ -2932,12 +3080,8 @@ pub fn write_credit(mut c: Connection, mut p: StreamPool, budget: u64, mut out: 
     while cursor != NO_SLOT {
         let i: u64 = int.widen(cursor)
         cursor = p.streams.rows[i].next
-        if stream_credit_due(
-            c,
-            p.streams.rows[i].value.gone,
-            p.streams.rows[i].value.recv_phase,
-            p.streams.rows[i].value.recv_unacked,
-        ) {
+        let s = live_at(p, i)
+        if stream_credit_due(c, s.dir, int.widen(s.recv_unacked)) {
             if frames_left == 0 {
                 return true
             }
@@ -2969,8 +3113,7 @@ pub fn reset(
         return Error(NotOpen(state(c, p, stream)))
     }
     frame.write_rst_stream(stream, h2.code_wire(code), mut out)
-    expect_late(mut c, p.streams.rows[i].value.recv_window)
-    p.streams.rows[i].value.state = Closed
+    expect_late(mut c, live_at(p, i).recv_window)
     drop_slot(mut c, mut p, i)
     remember_reset(mut c, stream)
     Ok(())
@@ -3054,7 +3197,7 @@ pub fn stream_priority(
 ) -> http_wire.priority.Priority noalloc {
     check_pool(c, p)
     if let Some(i) = find(c, p, stream) {
-        return p.streams.rows[i].value.priority
+        return live_at(p, i).priority
     }
     http_wire.priority.default()
 }
@@ -3070,8 +3213,11 @@ pub fn set_priority(
     check_pool(c, p)
     let prio = http_wire.priority.priority(requested.urgency, requested.incremental)
     if let Some(i) = find(c, p, stream) {
-        p.streams.rows[i].value.priority = prio
-        if p.streams.rows[i].value.scheduled {
+        let mut s = live_at(p, i)
+        s.priority = prio
+        let scheduled = s.scheduled
+        put_live(mut p, i, s)
+        if scheduled {
             absprio.set_priority(mut c.scheduler, mut p.nodes, i, prio)
         }
     }
@@ -3095,8 +3241,11 @@ pub fn send_priority_update(
     }
     let prio = http_wire.priority.priority(requested.urgency, requested.incremental)
     if let Some(i) = find(c, p, stream) {
-        p.streams.rows[i].value.priority = prio
-        if p.streams.rows[i].value.scheduled {
+        let mut s = live_at(p, i)
+        s.priority = prio
+        let scheduled = s.scheduled
+        put_live(mut p, i, s)
+        if scheduled {
             absprio.set_priority(mut c.scheduler, mut p.nodes, i, prio)
         }
     }
@@ -3111,10 +3260,11 @@ pub fn send_priority_update(
 pub fn schedule_stream(mut c: Connection, mut p: StreamPool, stream: u32) noalloc {
     check_pool(c, p)
     if let Some(i) = find(c, p, stream) {
-        let s = p.streams.rows[i].value
+        let mut s = live_at(p, i)
         if !s.scheduled {
             absprio.activate(mut c.scheduler, mut p.nodes, i, stream, s.priority)
-            p.streams.rows[i].value.scheduled = true
+            s.scheduled = true
+            put_live(mut p, i, s)
         }
     }
 }
@@ -3123,9 +3273,11 @@ pub fn schedule_stream(mut c: Connection, mut p: StreamPool, stream: u32) noallo
 pub fn unschedule_stream(mut c: Connection, mut p: StreamPool, stream: u32) noalloc {
     check_pool(c, p)
     if let Some(i) = find(c, p, stream) {
-        if p.streams.rows[i].value.scheduled {
+        let mut s = live_at(p, i)
+        if s.scheduled {
             absprio.deactivate(mut c.scheduler, mut p.nodes, i)
-            p.streams.rows[i].value.scheduled = false
+            s.scheduled = false
+            put_live(mut p, i, s)
         }
     }
 }
@@ -3143,8 +3295,12 @@ pub fn next_scheduled(mut c: Connection, mut p: StreamPool) -> Option[u32] noall
     match absprio.next_slot(mut c.scheduler, mut p.nodes) {
         Some((slot, id)) => {
             let i: u64 = int.widen(slot)
-            if i < list.len(p.streams.rows) && !p.streams.rows[i].value.gone {
-                c.scheduled_slot = slot
+            if i < list.len(p.streams.rows) {
+                if let Live(_) = p.streams.rows[i].value {
+                    c.scheduled_slot = slot
+                } else {
+                    c.scheduled_slot = NO_SLOT
+                }
             } else {
                 c.scheduled_slot = NO_SLOT
             }
@@ -3164,11 +3320,19 @@ pub fn discard_streams(mut c: Connection, mut p: StreamPool) {
     while c.stream_head != NO_SLOT {
         drop_slot(mut c, mut p, int.widen(c.stream_head))
     }
+    while c.unprocessed_head != NO_SLOT {
+        c
+            .unprocessed_head = vacate(
+            mut p.streams,
+            c.unprocessed_head,
+            int.widen(c.unprocessed_head),
+        )
+    }
     c.scheduled_slot = NO_SLOT
     if let RxData(stream, slot: _, left, pad, end_stream) = c.rx {
         c.rx = RxData(stream, slot: NO_SLOT, left, pad, end_stream)
     }
-    c.pending = 0
+    c.wake_pending = 0
     while c.work_head != NO_SLOT {
         let i: u64 = int.widen(c.work_head)
         let _ = release_stream(mut c, mut p, p.work.rows[i].value.id)
@@ -3227,7 +3391,7 @@ pkg fn at_rest(c: Connection, s: Scratch) -> bool noalloc {
 pub fn state(c: Connection, p: StreamPool, stream: u32) -> StreamState noalloc {
     check_pool(c, p)
     if let Some(i) = find(c, p, stream) {
-        return p.streams.rows[i].value.state
+        return dir_state(live_at(p, i).dir)
     }
     if stream == 0 {
         return Closed
@@ -3245,7 +3409,7 @@ pub fn send_room(c: Connection, p: StreamPool, stream: u32) -> u64 noalloc {
     let Some(i) = find(c, p, stream) else {
         return 0
     }
-    let w = p.streams.rows[i].value.send_window
+    let w = live_at(p, i).send_window
     let m = if w < c.conn_send {
         w
     } else {
@@ -3259,7 +3423,7 @@ pub fn send_room(c: Connection, p: StreamPool, stream: u32) -> u64 noalloc {
 }
 
 pub fn live_streams(c: Connection) -> u64 {
-    c.live
+    c.peer_live + c.local_live
 }
 
 /// Bounded read-only observation of whether an incomplete frame header or header block is
@@ -3302,5 +3466,9 @@ pub fn quiescent(c: Connection) -> bool noalloc {
         (None, None) => false,
         _ => true,
     }
-    going && c.live == 0 && c.work_count == 0
+    going
+        && c.peer_live == 0
+        && c.local_live == 0
+        && c.work_count == 0
+        && c.unprocessed_head == NO_SLOT
 }

@@ -4470,16 +4470,20 @@ pub fn engine_inbound_data_slot_recycling_and_shared_pool_isolation() -> Result[
     }
     engine.consumed(mut cl.c, mut cl.pool, s3, 5)
 
-    // s5: ResponseHead(content-length: 10) + 0-byte padded DATA(END_STREAM): client data_seen==false,
-    // so RFC 9113 allows it (not checked unless data_seen) and closes HalfClosedLocal -> Closed.
     list.clear(mut blk)
     hpack.encode(mut c_enc, text_fields(b":status: 200\ncontent-length: 10\n"), mut blk)
     push_frame(mut cl, frame.HEADERS, frame.END_HEADERS, s5, blk)
+    let ev5_from = list.len(cl.events)
+    let out5_from = list.len(cl.out)
     let w5 = build_data_wire(s5, b"", 5, true)
     push(mut cl, list.slice(w5, 0, 10))
     push(mut cl, list.slice(w5, 10, list.len(w5)))
-    if engine.state(cl.c, cl.pool, s5) != Closed {
-        return fail("client peer_ended_slot", "s5 0-byte padded DATA END_STREAM did not close")
+    if list.len(cl.events) != ev5_from + 1
+        || cl.events[ev5_from]
+            != StreamError(stream: s5, code: Protocol, why: Malformed(ContentLengthMismatch))
+        || rst_code_in(cl.out, out5_from, s5) != Some(h2.code_wire(Protocol))
+        || engine.state(cl.c, cl.pool, s5) != Closed {
+        return fail("client peer_ended_slot", "s5 0-byte padded DATA underflow was not rejected")
     }
 
     // s7: ResponseHead(content-length: 10) + multi-chunk 4-byte DATA(END_STREAM): data_seen==true,
@@ -4585,5 +4589,1126 @@ pub fn engine_inbound_data_slot_recycling_and_shared_pool_isolation() -> Result[
     }
     engine.consumed(mut cl_c, mut cl_pool, cid3, list.len(payload_b))
     engine.discard_streams(mut cl_c, mut cl_pool)
+    Ok(())
+}
+
+fn law_rng_next(mut state: u64) -> u64 {
+    let mut x = state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    state = x
+    int.wrapping_mul(x, 0x2545f4914f6cdd1du64)
+}
+
+fn law_rng_below(mut state: u64, bound: u64) -> u64 {
+    law_rng_next(mut state) % bound
+}
+
+fn law_uint_bytes(n: u64) -> Bytes {
+    let mut s = string.from("")
+    std.string.push_uint(mut s, n, 10, 0, '0')
+    clone(string.as_bytes(s))
+}
+
+fn law_fields(pairs: List[(Bytes, Bytes)]) -> hpack.Fields {
+    let mut f = result.unwrap(hpack.fields(4096, 32))
+    for (k, v) in pairs {
+        hpack.push(mut f, k, v, false)
+    }
+    take f
+}
+
+/// Class-level N-03.1 property law: peer GOAWAY across 1..=32 active writing streams with
+/// mixed scheduled/unscheduled/half-closed/reset/woken states, interleaved SETTINGS ACKs,
+/// chunked PART_STREAMS=4 drain turns, and pump()-equivalent loops never leaves retired
+/// streams in absprio, never spins next_scheduled, keeps quiescent() false until every
+/// Unprocessed event is drained, never mutates Unprocessed slots on settings_acked, and
+/// returns every StreamPool slot without growing pool_reservation.
+@test
+pub fn engine_goaway_retires_scheduler_and_quiescence_invariants() -> Result[(), String] {
+    // 0. pool_reservation(100, 100) must not grow beyond baseline (15208 bytes).
+    let Some(res100) = engine.pool_reservation(100, 100) else {
+        return fail("goaway n03.1", "pool_reservation(100, 100) returned None")
+    }
+    if res100 > 15208 {
+        return fail("goaway n03.1", "pool_reservation(100, 100) grew to \(res100) > 15208")
+    }
+
+    // 1. Direct repro of the PART_STREAMS=4 conn.pump() hang + deferred SETTINGS ACK +
+    //    premature quiescent() on GOAWAY(last_stream=0) with 8 active scheduled streams.
+    let mut l0 = h2.limits()
+    l0.tuning.initial_window_size = 131072
+    let mut pool0 = result.unwrap(engine.stream_pool(8, 0))
+    let mut sc0 = result.unwrap(engine.scratch(l0))
+    let mut out0: Bytes = list.new()
+    let mut c0 = result.unwrap(engine.new(Client, l0, pool0))
+    engine.start(mut c0, mut out0)
+    let mut srv_set: Bytes = list.new()
+    frame.write_settings(list.new(), mut srv_set)
+    let mut at0: u64 = 0
+    if engine.receive(mut c0, mut pool0, srv_set, mut at0, mut sc0, mut out0) != Ok(PeerSettings) {
+        return fail("goaway repro", "missing initial PeerSettings")
+    }
+    let req = request()
+    for k in 0u64 .. 8 {
+        let id = result.unwrap(engine.open(mut c0, mut pool0, req, false, mut sc0, mut out0))
+        engine.set_priority(
+            mut c0,
+            mut pool0,
+            id,
+            http_wire.priority.priority(int.narrow(k % 8), k % 2 == 0),
+        )
+        engine.schedule_stream(mut c0, mut pool0, id)
+    }
+    // Prime c0.scheduled_slot before GOAWAY.
+    if engine.next_scheduled(mut c0, mut pool0) == None {
+        return fail("goaway repro", "expected scheduled stream before GOAWAY")
+    }
+    // Peer sends GOAWAY(last=0) followed by SETTINGS(ACK) in one wire buffer.
+    let mut wire0: Bytes = list.new()
+    frame.write_goaway(0, h2.code_wire(NoError), b"drain", mut wire0)
+    frame.write_settings_ack(mut wire0)
+    at0 = 0
+    // Drain only PART_STREAMS=4 events (GoAway + first 3 Unprocessed), leaving 5 undrained.
+    let mut drained0: List[engine.Event] = list.new()
+    for _ in 0u64 .. 4 {
+        let ev = result.unwrap(engine.receive(mut c0, mut pool0, wire0, mut at0, mut sc0, mut out0))
+        list.push(mut drained0, ev)
+    }
+    if drained0
+        != [
+            GoAway(last_stream: 0, code: NoError),
+            Unprocessed(stream: 1),
+            Unprocessed(stream: 3),
+            Unprocessed(stream: 5),
+        ] {
+        return fail("goaway repro", "initial 4-event drain diverged")
+    }
+    if engine.quiescent(c0) {
+        return fail("goaway repro", "quiescent returned true with 5 Unprocessed events undrained")
+    }
+    if engine.peek_scheduled(c0, pool0) != None {
+        return fail("goaway repro", "absprio retained retired stream after GOAWAY(0)")
+    }
+    let mut spins0: u64 = 0
+    while let Some(id) = engine.next_scheduled(mut c0, mut pool0) {
+        spins0 += 1
+        if spins0 > 16 {
+            return fail("goaway repro", "pump loop spun infinitely on retired stream \(id)")
+        }
+        engine.unschedule_stream(mut c0, mut pool0, id)
+    }
+    if spins0 != 0 {
+        return fail("goaway repro", "next_scheduled yielded retired stream after GOAWAY(0)")
+    }
+    // Drain remaining 5 Unprocessed events one by one; quiescent stays false until the last.
+    for k in 3u64 .. 8 {
+        if engine.quiescent(c0) {
+            return fail("goaway repro", "quiescent turned true before Unprocessed(\(2 * k + 1))")
+        }
+        let ev = result.unwrap(engine.receive(mut c0, mut pool0, wire0, mut at0, mut sc0, mut out0))
+        let want_id: u32 = int.narrow(2 * k + 1)
+        if ev != Unprocessed(stream: want_id) {
+            return fail("goaway repro", "expected Unprocessed(\(want_id))")
+        }
+    }
+    if !engine.quiescent(c0) {
+        return fail("goaway repro", "quiescent stayed false after draining every Unprocessed")
+    }
+    if engine.receive(mut c0, mut pool0, wire0, mut at0, mut sc0, mut out0) != Ok(SettingsAcked) {
+        return fail("goaway repro", "trailing SETTINGS ACK did not arrive cleanly")
+    }
+    if engine.receive(mut c0, mut pool0, wire0, mut at0, mut sc0, mut out0) != Ok(NeedMore) {
+        return fail("goaway repro", "expected NeedMore after wire drain")
+    }
+    if engine.live_streams(c0) != 0 || engine.live_work(c0) != 0 {
+        return fail("goaway repro", "live counters non-zero after full drain")
+    }
+    // Verify all 8 wire slots returned cleanly to pool0.
+    let mut c0_reuse = result.unwrap(engine.new(Client, l0, pool0))
+    engine.start(mut c0_reuse, mut out0)
+    for _ in 0u64 .. 8 {
+        let _ = result.unwrap(engine.open(mut c0_reuse, mut pool0, req, true, mut sc0, mut out0))
+    }
+    engine.discard_streams(mut c0_reuse, mut pool0)
+
+    // 2. Deterministic-PRNG class-level matrix across 1..=32 streams, mixed states,
+    //    interleaved SETTINGS ACKs & window wakes, dual decreasing GOAWAYs, and
+    //    PART_STREAMS=4 pump()-equivalent loops.
+    let mut rng: u64 = 0x9e3779b97f4a7c15u64
+    let sizes: Inline[u64, 8] = [1, 4, 5, 6, 8, 12, 20, 32]
+    for trial in 0u64 .. 48 {
+        let n_streams: u64 = if trial < 8 {
+            sizes[trial]
+        } else {
+            1 + law_rng_below(mut rng, 32)
+        }
+        let mut l = h2.limits()
+        l.max_concurrent_streams = 32
+        l.tuning.local_streams_max = 32
+        l.tuning.initial_window_size = if trial % 2 == 0 {
+            131072
+        } else {
+            32768
+        }
+        l.tuning.encoder_table_max = 0
+        let mut pool = result.unwrap(engine.stream_pool(n_streams, 0))
+        let mut sc = result.unwrap(engine.scratch(l))
+        let mut out: Bytes = list.new()
+        let mut c = result.unwrap(engine.new(Client, l, pool))
+        engine.start(mut c, mut out)
+
+        let zero_init = trial % 3 == 0
+        let defer_ack = trial % 2 == 0
+        let mut init_wire: Bytes = list.new()
+        let peer_iws: u32 = if zero_init {
+            0
+        } else {
+            65535
+        }
+        frame.write_settings(
+            settings_of(frame.SETTINGS_INITIAL_WINDOW_SIZE, peer_iws),
+            mut init_wire,
+        )
+        if !defer_ack {
+            frame.write_settings_ack(mut init_wire)
+        }
+        let mut at: u64 = 0
+        loop {
+            match engine.receive(mut c, mut pool, init_wire, mut at, mut sc, mut out) {
+                Ok(NeedMore) => break,
+                Ok(_) => {},
+                Error(_) => return fail("goaway trial \(trial)", "handshake failed"),
+            }
+        }
+
+        let mut live: List[bool] = list.new()
+        let mut sched: List[bool] = list.new()
+        let mut woken: List[bool] = list.new()
+        let mut ids: List[u32] = list.new()
+        for k in 0u64 .. n_streams {
+            let half_local = law_rng_below(mut rng, 3) == 0
+            let id = result.unwrap(engine.open(mut c, mut pool, req, half_local, mut sc, mut out))
+            let urg: u8 = int.narrow(law_rng_below(mut rng, 8))
+            let inc = law_rng_below(mut rng, 2) == 0
+            engine.set_priority(mut c, mut pool, id, http_wire.priority.priority(urg, inc))
+            let do_sched = law_rng_below(mut rng, 5) != 0
+            if do_sched {
+                engine.schedule_stream(mut c, mut pool, id)
+            }
+            if !half_local && !zero_init && law_rng_below(mut rng, 3) == 0 {
+                let _ = result
+                    .unwrap(engine.send_data(
+                    mut c,
+                    mut pool,
+                    id,
+                    b"abcd",
+                    0,
+                    4,
+                    false,
+                    64,
+                    mut out,
+                ))
+            }
+            list.push(mut ids, id)
+            list.push(mut live, true)
+            list.push(mut sched, do_sched)
+            list.push(mut woken, false)
+        }
+
+        // Reset a random subset (local reset or peer RST_STREAM) before GOAWAY.
+        for k in 0u64 .. n_streams {
+            if law_rng_below(mut rng, 7) == 0 {
+                if law_rng_below(mut rng, 2) == 0 {
+                    result.unwrap(engine.reset(mut c, mut pool, ids[k], Cancel, mut out))
+                } else {
+                    let mut rst: Bytes = list.new()
+                    frame.write_rst_stream(ids[k], h2.code_wire(Cancel), mut rst)
+                    let mut rat: u64 = 0
+                    if engine.receive(mut c, mut pool, rst, mut rat, mut sc, mut out)
+                        != Ok(PeerReset(stream: ids[k], code: Cancel)) {
+                        return fail("goaway trial \(trial)", "peer reset failed")
+                    }
+                }
+                live[k] = false
+                sched[k] = false
+            }
+        }
+
+        // Prime scheduled_slot hint.
+        let _ = engine.next_scheduled(mut c, mut pool)
+
+        // Optionally trigger SETTINGS window increase right before GOAWAY so wake_pending > 0
+        // coexists with unprocessed_head.
+        let mut wire: Bytes = list.new()
+        let mut expected_wakes: List[u32] = list.new()
+        if zero_init {
+            frame.write_settings(settings_of(frame.SETTINGS_INITIAL_WINDOW_SIZE, 16384), mut wire)
+            let mut sat: u64 = 0
+            if engine.receive(mut c, mut pool, wire, mut sat, mut sc, mut out) != Ok(PeerSettings) {
+                return fail("goaway trial \(trial)", "window wake SETTINGS failed")
+            }
+            // Leave wake_pending undrained into GOAWAY!
+            for k in 0u64 .. n_streams {
+                if live[k] {
+                    woken[k] = true
+                }
+            }
+            list.clear(mut wire)
+        }
+
+        // Choose 1 or 2 decreasing GOAWAY thresholds (including 0).
+        let cut1_idx = if trial % 4 == 0 {
+            0u64
+        } else {
+            law_rng_below(mut rng, n_streams + 1)
+        }
+        let last1: u32 = if cut1_idx == 0 {
+            0
+        } else {
+            ids[cut1_idx - 1]
+        }
+        let two_goaways = trial % 3 == 1 && cut1_idx > 0
+        let last2: u32 = if two_goaways {
+            let cut2_idx = law_rng_below(mut rng, cut1_idx)
+            if cut2_idx == 0 {
+                0
+            } else {
+                ids[cut2_idx - 1]
+            }
+        } else {
+            last1
+        }
+
+        // Build wire: GOAWAY(last1), optional deferred SETTINGS(ACK), optional GOAWAY(last2).
+        frame.write_goaway(last1, h2.code_wire(NoError), b"g1", mut wire)
+        if defer_ack {
+            frame.write_settings_ack(mut wire)
+        }
+        if two_goaways {
+            frame.write_goaway(last2, h2.code_wire(NoError), b"g2", mut wire)
+        }
+
+        let mut expected_unp: List[u32] = list.new()
+        let mut got_unp: List[u32] = list.new()
+        let mut got_wakes: List[u32] = list.new()
+        let mut active_last: u32 = 0x7fffffff
+        let mut saw_goaway = false
+        at = 0
+        let mut total_steps: u64 = 0
+        loop {
+            // Drain at most PART_STREAMS=4 events per turn, then run pump() check!
+            let mut turn_done = false
+            for _ in 0u64 .. 4 {
+                total_steps += 1
+                if total_steps > 512 {
+                    return fail("goaway trial \(trial)", "receive loop did not converge")
+                }
+                match engine.receive(mut c, mut pool, wire, mut at, mut sc, mut out) {
+                    Ok(NeedMore) => {
+                        turn_done = true
+                        break
+                    },
+                    Ok(GoAway(last_stream, ..)) => {
+                        saw_goaway = true
+                        active_last = last_stream
+                        for k in 0u64 .. n_streams {
+                            if live[k] && ids[k] > last_stream {
+                                live[k] = false
+                                sched[k] = false
+                                woken[k] = false
+                                list.push(mut expected_unp, ids[k])
+                            }
+                        }
+                    },
+                    Ok(Unprocessed(stream)) => {
+                        if list.len(got_unp) > 0 && stream <= got_unp[list.len(got_unp) - 1] {
+                            // Strictly ascending within each GOAWAY wave; a second lower GOAWAY
+                            // only starts after all earlier Unprocessed drained.
+                            if !two_goaways {
+                                return fail(
+                                    "goaway trial \(trial)", "Unprocessed stream \(stream) out of ascending order",
+                                )
+                            }
+                        }
+                        list.push(mut got_unp, stream)
+                    },
+                    Ok(Writable(stream)) => {
+                        if stream > active_last {
+                            return fail(
+                                "goaway trial \(trial)", "retired stream \(stream) emitted Writable after GOAWAY(\(active_last))",
+                            )
+                        }
+                        list.push(mut got_wakes, stream)
+                    },
+                    Ok(_) => {},
+                    Error(_) => return fail("goaway trial \(trial)", "unexpected conn error"),
+                }
+                engine.drained(mut c)
+            }
+
+            // Interleaved write_credit while Unprocessed tombstones may sit undrained.
+            let _ = engine.write_credit(mut c, mut pool, 4096, mut out)
+
+            // Pump-equivalent loop: MUST NOT yield any retired stream and MUST terminate!
+            let mut popped: List[u32] = list.new()
+            let mut spins: u64 = 0
+            while let Some(sid) = engine.next_scheduled(mut c, mut pool) {
+                spins += 1
+                if spins > n_streams + 4 {
+                    return fail("goaway trial \(trial)", "pump loop spun on stream \(sid)")
+                }
+                if saw_goaway && sid > active_last {
+                    return fail(
+                        "goaway trial \(trial)", "next_scheduled returned retired stream \(sid) > \(active_last)",
+                    )
+                }
+                if engine.state(c, pool, sid) == Closed {
+                    return fail(
+                        "goaway trial \(trial)", "next_scheduled returned closed stream \(sid)",
+                    )
+                }
+                engine.unschedule_stream(mut c, mut pool, sid)
+                list.push(mut popped, sid)
+            }
+            for sid in popped {
+                engine.schedule_stream(mut c, mut pool, sid)
+            }
+
+            // Quiescence invariant: while any Unprocessed remains undrained or any stream is live,
+            // quiescent() MUST be false.
+            let mut any_live = false
+            for k in 0u64 .. n_streams {
+                if live[k] {
+                    any_live = true
+                }
+            }
+            if (any_live || list.len(got_unp) < list.len(expected_unp)) && engine.quiescent(c) {
+                return fail(
+                    "goaway trial \(trial)", "premature quiescent while live=\(any_live) unp=\(list.len(got_unp))/\(list.len(expected_unp))",
+                )
+            }
+
+            if turn_done {
+                break
+            }
+        }
+
+        if list.len(got_unp) != list.len(expected_unp) {
+            return fail(
+                "goaway trial \(trial)", "Unprocessed count \(list.len(got_unp)) != expected \(list.len(expected_unp))",
+            )
+        }
+        // Check that every expected wake was either delivered or superseded by GOAWAY.
+        for k in 0u64 .. n_streams {
+            if woken[k] {
+                list.push(mut expected_wakes, ids[k])
+            }
+        }
+        if list.len(got_wakes) < list.len(expected_wakes) {
+            return fail("goaway trial \(trial)", "surviving woken streams lost Writable events")
+        }
+
+        // Close every surviving stream; verify quiescent becomes true and scheduler empties.
+        for k in 0u64 .. n_streams {
+            if live[k] {
+                result.unwrap(engine.reset(mut c, mut pool, ids[k], Cancel, mut out))
+                live[k] = false
+            }
+        }
+        if !engine.quiescent(c)
+            || engine.live_streams(c) != 0
+            || engine.live_work(c) != 0
+            || engine.peek_scheduled(c, pool) != None
+            || engine.next_scheduled(mut c, mut pool) != None {
+            return fail(
+                "goaway trial \(trial)",
+                "post-close quiescent/live/scheduler invariant failed",
+            )
+        }
+
+        // Verify ALL n_streams slots are returned to pool by opening n_streams on a fresh client.
+        let mut c2 = result.unwrap(engine.new(Client, l, pool))
+        engine.start(mut c2, mut out)
+        for _ in 0u64 .. n_streams {
+            let _ = result.unwrap(engine.open(mut c2, mut pool, req, true, mut sc, mut out))
+        }
+        // Also verify discard_streams mid-Unprocessed vacates every Unprocessed slot.
+        let mut go_all: Bytes = list.new()
+        frame.write_settings(list.new(), mut go_all)
+        frame.write_goaway(0, h2.code_wire(NoError), b"", mut go_all)
+        let mut at2: u64 = 0
+        let _ = result.unwrap(engine.receive(mut c2, mut pool, go_all, mut at2, mut sc, mut out))
+        let _ = result.unwrap(engine.receive(mut c2, mut pool, go_all, mut at2, mut sc, mut out))
+        engine.discard_streams(mut c2, mut pool)
+        let mut c3 = result.unwrap(engine.new(Client, l, pool))
+        engine.start(mut c3, mut out)
+        for _ in 0u64 .. n_streams {
+            let _ = result.unwrap(engine.open(mut c3, mut pool, req, true, mut sc, mut out))
+        }
+        engine.discard_streams(mut c3, mut pool)
+    }
+    Ok(())
+}
+
+/// Class-level Bug #2 property law: malformed HEADERS(END_STREAM) with non-zero content-length
+/// across 1..50+ streams, mixed methods, tiny exact-capacity WorkSlot pools, and interleaved
+/// valid streams never leaks WorkSlots or pending_resets, never triggers false RapidReset at 21
+/// requests, and never blocks graceful shutdown quiescent().
+@test
+pub fn engine_malformed_end_stream_content_length_zero_leak_and_isolation() -> Result[(), String] {
+    // 1. Default limits: 32 malformed HEADERS(END_STREAM, CL>0) must stay alive past
+    //    DEFAULT_PENDING_RESET_MAX (20) without leaking live_work or tripping RapidReset,
+    //    allow a valid stream on #65, and trip MalformedStreams (not RapidReset) on #33.
+    let mut p_def = server(h2.limits(), 65535)
+    let methods: Inline[String, 6] = ["POST", "PUT", "PATCH", "DELETE", "GET", "HEAD"]
+    for k in 0u64 .. 32 {
+        let id: u32 = int.narrow(2 * k + 1)
+        let m = methods[k % 6]
+        let ev_from = list.len(p_def.events)
+        let out_from = list.len(p_def.out)
+        remote_headers(mut p_def, id, with(common(m), "content-length: 5\n"), true)
+        engine.drained(mut p_def.c)
+        if p_def.err != None {
+            return fail(
+                "default rapid-reset isolation", "malformed END_STREAM+CL killed connection at stream \(k + 1) (expected alive through 32)",
+            )
+        }
+        if list.len(p_def.events) != ev_from + 1
+            || p_def.events[ev_from]
+                != StreamError(stream: id, code: Protocol, why: Malformed(ContentLengthMismatch))
+            || rst_code_in(p_def.out, out_from, id) != Some(h2.code_wire(Protocol)) {
+            return fail(
+                "default rapid-reset isolation", "stream \(id) did not emit ContentLengthMismatch",
+            )
+        }
+        if engine.live_work(p_def.c) != 0 || engine.live_streams(p_def.c) != 0 {
+            return fail(
+                "default rapid-reset isolation", "WorkSlot or wire slot leaked on stream \(id)",
+            )
+        }
+    }
+    // Valid stream after 32 malformed requests still succeeds cleanly.
+    let ev_ok = list.len(p_def.events)
+    remote_headers(mut p_def, 65, common("GET"), true)
+    if list.len(p_def.events) != ev_ok + 1
+        || p_def.events[ev_ok] != Head(stream: 65, end_stream: true) {
+        return fail("default rapid-reset isolation", "valid stream 65 failed after 32 malformed")
+    }
+    result
+        .unwrap(engine.send_headers(
+        mut p_def.c,
+        mut p_def.pool,
+        65,
+        text_fields(b":status: 200\n"),
+        true,
+        mut p_def.scratch,
+        mut p_def.out,
+    ))
+    if !engine.release_stream(mut p_def.c, mut p_def.pool, 65) || engine.live_work(p_def.c) != 0 {
+        return fail("default rapid-reset isolation", "valid stream 65 work release failed")
+    }
+    // 33rd malformed request hits MalformedStreams, NOT RapidReset.
+    remote_headers(mut p_def, 67, with(common("POST"), "content-length: 5\n"), true)
+    match p_def.err {
+        Some(e) if e.code == EnhanceYourCalm && e.why == MalformedStreams => {},
+        _ => return fail(
+            "default rapid-reset isolation",
+            "33rd malformed did not report MalformedStreams",
+        ),
+    }
+
+    // 2. Exact 2-slot StreamPool + 60 interleaved randomized malformed & valid streams
+    //    (with pending_reset_max=20 kept at default, max_malformed_streams raised to 100)
+    //    proving zero WorkSlot leak, zero pending_resets leak past 50 requests, and clean quiescent().
+    let mut l = h2.limits()
+    l.max_concurrent_streams = 2
+    l.tuning.local_streams_max = 0
+    l.tuning.max_malformed_streams = 100
+    l.tuning.local_error_reset_max = 200
+    l.tuning.nuisance_max = 1000
+    l.tuning.reaction_max = 1000
+    let mut pool = result.unwrap(engine.stream_pool(2, 2))
+    let mut scratch = result.unwrap(engine.scratch(l))
+    let mut out: Bytes = list.new()
+    let mut c = result.unwrap(engine.new(Server, l, pool))
+    engine.start(mut c, mut out)
+    let mut enc = hpack.encoder(0)
+    let mut init: Bytes = clone(string.as_bytes(frame.PREFACE))
+    frame.write_settings(list.new(), mut init)
+    frame.write_settings_ack(mut init)
+    let mut at: u64 = 0
+    loop {
+        match engine.receive(mut c, mut pool, init, mut at, mut scratch, mut out) {
+            Ok(NeedMore) => break,
+            Ok(_) => {},
+            Error(_) => return fail("zero-leak pool", "handshake failed"),
+        }
+    }
+
+    let mut rng: u64 = 0x517cc1b727220a95u64
+    let mut next_id: u32 = 1
+    let mut bad_count: u64 = 0
+    let mut held_id: Option[u32] = None
+    let ok_resp = text_fields(b":status: 200\n")
+    let cl_vals: Inline[u64, 4] = [1, 5, 100, 999999]
+    let m_bytes: Inline[Bytes, 6] = [b"POST", b"PUT", b"PATCH", b"DELETE", b"GET", b"HEAD"]
+    for step in 0u64 .. 70 {
+        let expect_work: u64 = if option.is_some(held_id) {
+            1
+        } else {
+            0
+        }
+        let kind = if bad_count < 45 && step % 3 != 2 {
+            0u64
+        } else {
+            1 + law_rng_below(mut rng, 2)
+        }
+        let id = next_id
+        next_id += 2
+        let mut blk: Bytes = list.new()
+        let mut wire: Bytes = list.new()
+        if kind == 0 {
+            // Malformed HEADERS(END_STREAM) with non-zero content-length.
+            bad_count += 1
+            let cl = cl_vals[law_rng_below(mut rng, 4)]
+            let f = law_fields([
+                (b":method", clone(m_bytes[law_rng_below(mut rng, 6)])),
+                (b":scheme", b"https"),
+                (b":path", b"/submit"),
+                (b":authority", b"api.test"),
+                (b"content-length", law_uint_bytes(cl)),
+            ])
+            hpack.encode(mut enc, f, mut blk)
+            raw(mut wire, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, id, blk)
+            let mut wat: u64 = 0
+            let ev = result
+                .unwrap(engine.receive(mut c, mut pool, wire, mut wat, mut scratch, mut out))
+            if ev
+                != StreamError(stream: id, code: Protocol, why: Malformed(ContentLengthMismatch)) {
+                return fail("zero-leak pool step \(step)", "malformed request not rejected")
+            }
+            if engine.live_work(c) != expect_work || engine.live_streams(c) != expect_work {
+                return fail(
+                    "zero-leak pool step \(step)",
+                    "malformed END_STREAM+CL leaked work/stream slot",
+                )
+            }
+            // release_stream on rejected id must return false (never occupied).
+            if engine.release_stream(mut c, mut pool, id) {
+                return fail("zero-leak pool step \(step)", "rejected stream held a WorkSlot")
+            }
+        } else if kind == 1 && held_id == None {
+            // Hold a valid open stream across subsequent malformed requests (occupying 1 of 2 slots).
+            let f = law_fields([
+                (b":method", b"POST"),
+                (b":scheme", b"https"),
+                (b":path", b"/hold"),
+                (b":authority", b"api.test"),
+                (b"content-length", b"4"),
+            ])
+            hpack.encode(mut enc, f, mut blk)
+            raw(mut wire, frame.HEADERS, frame.END_HEADERS, id, blk)
+            let mut wat: u64 = 0
+            if engine.receive(mut c, mut pool, wire, mut wat, mut scratch, mut out)
+                != Ok(Head(stream: id, end_stream: false)) {
+                return fail("zero-leak pool step \(step)", "failed to open held valid stream")
+            }
+            held_id = Some(id)
+            if engine.live_work(c) != 1 || engine.live_streams(c) != 1 {
+                return fail("zero-leak pool step \(step)", "held valid stream counts wrong")
+            }
+        } else {
+            // Valid END_STREAM request (CL=0 or omitted), immediately answered and released.
+            let mut pairs: List[
+                (Bytes, Bytes),
+            ] = [
+                (b":method", b"POST"),
+                (b":scheme", b"https"),
+                (b":path", b"/ok"),
+                (b":authority", b"api.test"),
+            ]
+            if law_rng_below(mut rng, 2) == 0 {
+                list.push(mut pairs, (b"content-length", b"0"))
+            }
+            hpack.encode(mut enc, law_fields(pairs), mut blk)
+            raw(mut wire, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, id, blk)
+            let mut wat: u64 = 0
+            if engine.receive(mut c, mut pool, wire, mut wat, mut scratch, mut out)
+                != Ok(Head(stream: id, end_stream: true)) {
+                return fail("zero-leak pool step \(step)", "valid END_STREAM request failed")
+            }
+            result
+                .unwrap(engine.send_headers(
+                mut c,
+                mut pool,
+                id,
+                ok_resp,
+                true,
+                mut scratch,
+                mut out,
+            ))
+            if !engine.release_stream(mut c, mut pool, id) {
+                return fail("zero-leak pool step \(step)", "valid stream release_stream failed")
+            }
+            if engine.live_work(c) != expect_work || engine.live_streams(c) != expect_work {
+                return fail("zero-leak pool step \(step)", "valid stream did not restore counts")
+            }
+        }
+        engine.drained(mut c)
+    }
+    if bad_count < 45 {
+        return fail("zero-leak pool", "expected >= 45 malformed requests, got \(bad_count)")
+    }
+    if let Some(hid) = held_id {
+        let mut dwire: Bytes = list.new()
+        raw(mut dwire, frame.DATA, frame.END_STREAM, hid, b"body")
+        let mut dat: u64 = 0
+        if engine.receive(mut c, mut pool, dwire, mut dat, mut scratch, mut out)
+            != Ok(Data(stream: hid, lo: 9, hi: 13, end_stream: true)) {
+            return fail("zero-leak pool", "held stream DATA failed")
+        }
+        engine.consumed(mut c, mut pool, hid, 4)
+        result
+            .unwrap(engine.send_headers(mut c, mut pool, hid, ok_resp, true, mut scratch, mut out))
+        if !engine.release_stream(mut c, mut pool, hid) {
+            return fail("zero-leak pool", "held stream release failed")
+        }
+    }
+    engine.goaway(mut c, NoError, b"", mut out)
+    if engine.live_work(c) != 0 || engine.live_streams(c) != 0 || !engine.quiescent(c) {
+        return fail("zero-leak pool", "server failed to reach quiescent after malformed burst")
+    }
+    Ok(())
+}
+
+/// Class-level Bug #3 property law: Client and Server Content-Length truncation & bodyless-status
+/// matrix across 200/201/404/500 vs 204/304/HEAD/1xx/CONNECT-2xx, every termination form
+/// (HEADERS+END_STREAM, empty/padded DATA+END_STREAM, Trailers+END_STREAM, partial/exact/excess
+/// DATA), and CL in {None, 0, 1, 5, 100} plus randomized wire chunking.
+@test
+pub fn engine_content_length_truncation_and_bodyless_matrix() -> Result[(), String] {
+    let mut rng: u64 = 0xd1b54a32d192ed03u64
+    let statuses: Inline[Bytes, 6] = [b"200", b"201", b"404", b"500", b"204", b"304"]
+    let cls: Inline[Option[u64], 5] = [None, Some(0), Some(1), Some(5), Some(100)]
+    let make_body = fn(n: u64) -> Bytes {
+        let mut b: Bytes = list.new()
+        for k in 0u64 .. n {
+            list.push(mut b, b'a' + int.narrow(k % 26))
+        }
+        take b
+    }
+
+    // 1. Client receive matrix: (GET vs HEAD) × 6 statuses × 5 CL values × termination shapes.
+    for is_head in [false, true] {
+        for si in 0u64 .. 6 {
+            let st = statuses[si]
+            let bodyless = is_head || si == 4 || si == 5
+            for ci in 0u64 .. 5 {
+                let cl = cls[ci]
+                // Mode 0: HEADERS(END_STREAM)
+                // Mode 1: HEADERS + DATA("", END_STREAM)
+                // Mode 2: HEADERS + padded DATA("", pad=5, END_STREAM)
+                // Mode 3: HEADERS + Trailers(END_STREAM)
+                // Mode 4: HEADERS + partial DATA(1 byte) + END_STREAM
+                // Mode 5: HEADERS + exact DATA (when CL <= 5) + END_STREAM
+                // Mode 6: HEADERS + excess DATA (1 byte if bodyless/CL=0, else CL+1 when CL<=5)
+                for mode in 0u64 .. 7 {
+                    let body_len: u64 = match mode {
+                        0 | 1 | 2 | 3 => 0,
+                        4 => 1,
+                        5 => match cl {
+                            Some(n) if n <= 5 => n,
+                            _ => 0,
+                        },
+                        _ => if bodyless {
+                            1
+                        } else {
+                            match cl {
+                                Some(n) if n <= 5 => n + 1,
+                                _ => 1,
+                            }
+                        },
+                    }
+                    let want_ok = if bodyless {
+                        body_len == 0
+                    } else {
+                        match cl {
+                            None => true,
+                            Some(n) => body_len == n,
+                        }
+                    }
+
+                    let mut l = h2.limits()
+                    l.tuning.encoder_table_max = 0
+                    let mut p = client(l)
+                    let req_m = if is_head {
+                        "HEAD"
+                    } else {
+                        "GET"
+                    }
+                    let id = result
+                        .unwrap(engine.open(
+                        mut p.c,
+                        mut p.pool,
+                        text_fields(string.as_bytes(common(req_m))),
+                        true,
+                        mut p.scratch,
+                        mut p.out,
+                    ))
+                    list.clear(mut p.events)
+                    let out_from = list.len(p.out)
+                    let mut pairs: List[(Bytes, Bytes)] = [(b":status", clone(st))]
+                    if let Some(n) = cl {
+                        list.push(mut pairs, (b"content-length", law_uint_bytes(n)))
+                    }
+                    let mut blk: Bytes = list.new()
+                    hpack.encode(mut p.enc, law_fields(pairs), mut blk)
+                    let mut wire: Bytes = list.new()
+                    // Occasionally prepend 100 Continue / 103 Early Hints before the final head.
+                    if (si + ci + mode) % 7 == 0 {
+                        let mut info_blk: Bytes = list.new()
+                        hpack.encode(mut p.enc, law_fields([(b":status", b"103")]), mut info_blk)
+                        raw(mut wire, frame.HEADERS, frame.END_HEADERS, id, info_blk)
+                    }
+                    if mode == 0 {
+                        raw(mut wire, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, id, blk)
+                    } else {
+                        raw(mut wire, frame.HEADERS, frame.END_HEADERS, id, blk)
+                        if mode == 1 {
+                            raw(mut wire, frame.DATA, frame.END_STREAM, id, b"")
+                        } else if mode == 2 {
+                            list.append(mut wire, build_data_wire(id, b"", 5, true))
+                        } else if mode == 3 {
+                            let mut tblk: Bytes = list.new()
+                            hpack.encode(mut p.enc, law_fields([(b"x-tail", b"1")]), mut tblk)
+                            raw(
+                                mut wire,
+                                frame.HEADERS,
+                                frame.END_HEADERS | frame.END_STREAM,
+                                id,
+                                tblk,
+                            )
+                        } else {
+                            let body = make_body(body_len)
+                            let pad = law_rng_below(mut rng, 4)
+                            list.append(mut wire, build_data_wire(id, body, pad, true))
+                        }
+                    }
+
+                    // Feed in randomized 1-cut chunk splits to exercise RxData & multi-chunk paths.
+                    let cut = if list.len(wire) > 1 {
+                        1 + law_rng_below(mut rng, list.len(wire) - 1)
+                    } else {
+                        0
+                    }
+                    push(mut p, list.slice(wire, 0, cut))
+                    push(mut p, list.slice(wire, cut, list.len(wire)))
+                    if p.err != None {
+                        return fail(
+                            "client cl matrix", "unexpected conn error head=\(is_head) st=\(si) ci=\(ci) mode=\(mode)",
+                        )
+                    }
+                    let mut saw_mismatch = false
+                    for ev in p.events {
+                        if ev
+                            == StreamError(
+                                stream: id,
+                                code: Protocol,
+                                why: Malformed(ContentLengthMismatch),
+                            ) {
+                            saw_mismatch = true
+                        }
+                    }
+                    let rst = rst_code_in(p.out, out_from, id)
+                    if want_ok {
+                        if saw_mismatch || rst != None || engine.state(p.c, p.pool, id) != Closed {
+                            return fail(
+                                "client cl matrix", "valid response rejected head=\(is_head) st=\(si) ci=\(ci) mode=\(mode)",
+                            )
+                        }
+                    } else {
+                        if !saw_mismatch
+                            || rst != Some(h2.code_wire(Protocol))
+                            || engine.state(p.c, p.pool, id) != Closed {
+                            return fail(
+                                "client cl matrix", "mismatched response accepted head=\(is_head) st=\(si) ci=\(ci) mode=\(mode)",
+                            )
+                        }
+                    }
+                    if engine.live_streams(p.c) != 0 {
+                        return fail("client cl matrix", "stream remained live after completion")
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. CONNECT 2xx tunnel ignores Content-Length (RFC 9110 §9.3.6), while CONNECT 403 enforces it.
+    for (st_b, is_2xx) in [(b"200", true), (b"403", false)] {
+        let mut pc = client(h2.limits())
+        let c_req = law_fields([(b":method", b"CONNECT"), (b":authority", b"tunnel.test:443")])
+        let id = result
+            .unwrap(engine.open(mut pc.c, mut pc.pool, c_req, false, mut pc.scratch, mut pc.out))
+        list.clear(mut pc.events)
+        let out_from = list.len(pc.out)
+        let mut blk: Bytes = list.new()
+        hpack.encode(
+            mut pc.enc,
+            law_fields([(b":status", clone(st_b)), (b"content-length", b"5")]),
+            mut blk,
+        )
+        push_frame(mut pc, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, id, blk)
+        if is_2xx {
+            if rst_code_in(pc.out, out_from, id) != None
+                || engine.state(pc.c, pc.pool, id) != HalfClosedRemote {
+                return fail("connect 2xx cl", "CONNECT 200 with END_STREAM was wrongly rejected")
+            }
+        } else {
+            if rst_code_in(pc.out, out_from, id) != Some(h2.code_wire(Protocol))
+                || engine.state(pc.c, pc.pool, id) != Closed {
+                return fail("connect 403 cl", "CONNECT 403 truncated CL=5 was not rejected")
+            }
+        }
+    }
+    // CONNECT 200 tunnel carries arbitrary DATA frames even if peer sent stray content-length: 5.
+    let mut pt = client(h2.limits())
+    let t_id = result
+        .unwrap(engine.open(
+        mut pt.c,
+        mut pt.pool,
+        law_fields([(b":method", b"CONNECT"), (b":authority", b"tunnel.test:443")]),
+        false,
+        mut pt.scratch,
+        mut pt.out,
+    ))
+    let mut t_blk: Bytes = list.new()
+    hpack.encode(
+        mut pt.enc,
+        law_fields([(b":status", b"200"), (b"content-length", b"5")]),
+        mut t_blk,
+    )
+    push_frame(mut pt, frame.HEADERS, frame.END_HEADERS, t_id, t_blk)
+    remote_data(mut pt, t_id, b"0123456789", true)
+    if engine.state(pt.c, pt.pool, t_id) != HalfClosedRemote {
+        return fail("connect 2xx tunnel data", "CONNECT 200 tunnel rejected DATA bytes")
+    }
+
+    // 3. Server send matrix: (GET vs HEAD) × 6 statuses × CL in {0, 1, 5, 100}.
+    let send_cls: Inline[u64, 4] = [0, 1, 5, 100]
+    for is_head in [false, true] {
+        for si in 0u64 .. 6 {
+            let st = statuses[si]
+            let bodyless = is_head || si == 4 || si == 5
+            for ci in 0u64 .. 4 {
+                let cl = send_cls[ci]
+                let mut ps = server(h2.limits(), 65535)
+                let req_m = if is_head {
+                    "HEAD"
+                } else {
+                    "GET"
+                }
+                remote_headers(mut ps, 1, common(req_m), true)
+                let resp = law_fields([
+                    (b":status", clone(st)),
+                    (b"content-length", law_uint_bytes(cl)),
+                ])
+                // 3a. send_headers(end_stream: true)
+                let r_end = engine.send_headers(
+                    mut ps.c,
+                    mut ps.pool,
+                    1,
+                    resp,
+                    true,
+                    mut ps.scratch,
+                    mut ps.out,
+                )
+                let expect_end_ok = bodyless || cl == 0
+                if expect_end_ok {
+                    if r_end != Ok(()) {
+                        return fail(
+                            "server send matrix",
+                            "valid bodyless/CL=0 HEADERS(END_STREAM) refused",
+                        )
+                    }
+                } else {
+                    if r_end != Error(Message(ContentLengthMismatch)) {
+                        return fail(
+                            "server send matrix",
+                            "truncated HEADERS(END_STREAM) not refused",
+                        )
+                    }
+                    // Open without END_STREAM: empty END_STREAM DATA and Trailers must ALSO fail.
+                    result
+                        .unwrap(engine.send_headers(
+                        mut ps.c,
+                        mut ps.pool,
+                        1,
+                        resp,
+                        false,
+                        mut ps.scratch,
+                        mut ps.out,
+                    ))
+                    if engine.send_data(
+                        mut ps.c,
+                        mut ps.pool,
+                        1,
+                        b"",
+                        0,
+                        0,
+                        true,
+                        65536,
+                        mut ps.out,
+                    )
+                        != Error(Message(ContentLengthMismatch)) {
+                        return fail(
+                            "server send matrix",
+                            "truncated empty DATA(END_STREAM) not refused",
+                        )
+                    }
+                    if engine.send_headers(
+                        mut ps.c,
+                        mut ps.pool,
+                        1,
+                        law_fields([(b"x-tail", b"1")]),
+                        true,
+                        mut ps.scratch,
+                        mut ps.out,
+                    )
+                        != Error(Message(ContentLengthMismatch)) {
+                        return fail(
+                            "server send matrix",
+                            "truncated Trailers(END_STREAM) not refused",
+                        )
+                    }
+                    // Sending exact body succeeds when CL <= 5.
+                    if cl <= 5 {
+                        let body = make_body(cl)
+                        if engine.send_data(
+                            mut ps.c,
+                            mut ps.pool,
+                            1,
+                            body,
+                            0,
+                            cl,
+                            true,
+                            65536,
+                            mut ps.out,
+                        )
+                            != Ok(cl) {
+                            return fail("server send matrix", "exact body send failed")
+                        }
+                    }
+                }
+                // 3b. Bodyless responses MUST refuse any non-empty DATA byte.
+                if bodyless {
+                    remote_headers(mut ps, 3, common(req_m), true)
+                    result
+                        .unwrap(engine.send_headers(
+                        mut ps.c,
+                        mut ps.pool,
+                        3,
+                        resp,
+                        false,
+                        mut ps.scratch,
+                        mut ps.out,
+                    ))
+                    if engine.send_data(
+                        mut ps.c,
+                        mut ps.pool,
+                        3,
+                        b"x",
+                        0,
+                        1,
+                        false,
+                        65536,
+                        mut ps.out,
+                    )
+                        != Error(Message(ContentLengthMismatch)) {
+                        return fail("server send matrix", "bodyless response accepted DATA byte")
+                    }
+                    if engine.send_data(
+                        mut ps.c,
+                        mut ps.pool,
+                        3,
+                        b"",
+                        0,
+                        0,
+                        true,
+                        65536,
+                        mut ps.out,
+                    )
+                        != Ok(0) {
+                        return fail(
+                            "server send matrix",
+                            "bodyless response refused empty END_STREAM",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Server receive matrix: POST with CL in {0, 1, 5, 100} across all termination shapes.
+    for ci in 0u64 .. 4 {
+        let cl = send_cls[ci]
+        for mode in 0u64 .. 5 {
+            let mut ps = server(h2.limits(), 65535)
+            list.clear(mut ps.events)
+            let out_from = list.len(ps.out)
+            let mut blk: Bytes = list.new()
+            hpack.encode(
+                mut ps.enc,
+                law_fields([
+                    (b":method", b"POST"),
+                    (b":scheme", b"https"),
+                    (b":path", b"/u"),
+                    (b":authority", b"api.test"),
+                    (b"content-length", law_uint_bytes(cl)),
+                ]),
+                mut blk,
+            )
+            let mut wire: Bytes = list.new()
+            let body_len: u64 = match mode {
+                0 | 1 | 2 => 0,
+                3 => 1,
+                _ => if cl <= 5 {
+                    cl
+                } else {
+                    2
+                },
+            }
+            if mode == 0 {
+                raw(mut wire, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 1, blk)
+            } else {
+                raw(mut wire, frame.HEADERS, frame.END_HEADERS, 1, blk)
+                if mode == 1 {
+                    raw(mut wire, frame.DATA, frame.END_STREAM, 1, b"")
+                } else if mode == 2 {
+                    let mut tblk: Bytes = list.new()
+                    hpack.encode(mut ps.enc, law_fields([(b"x-t", b"1")]), mut tblk)
+                    raw(mut wire, frame.HEADERS, frame.END_HEADERS | frame.END_STREAM, 1, tblk)
+                } else {
+                    let body = make_body(body_len)
+                    list.append(mut wire, build_data_wire(1, body, 2, true))
+                }
+            }
+            push(mut ps, wire)
+            let want_ok = body_len == cl
+            let rst = rst_code_in(ps.out, out_from, 1)
+            if want_ok {
+                if rst != None || engine.state(ps.c, ps.pool, 1) != HalfClosedRemote {
+                    return fail("server recv matrix", "valid POST rejected cl=\(cl) mode=\(mode)")
+                }
+            } else {
+                if rst != Some(h2.code_wire(Protocol)) || engine.state(ps.c, ps.pool, 1) != Closed {
+                    return fail(
+                        "server recv matrix", "mismatched POST accepted cl=\(cl) mode=\(mode)",
+                    )
+                }
+            }
+        }
+    }
     Ok(())
 }

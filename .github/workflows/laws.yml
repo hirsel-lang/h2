@@ -71,16 +71,19 @@ jobs:
         hirsel.ai/h2@6/laws/engine_cancel_race_is_ignored
         hirsel.ai/h2@6/laws/engine_conforms_to_the_stream_model
         hirsel.ai/h2@6/laws/engine_connection_overrun_is_flow_control
+        hirsel.ai/h2@6/laws/engine_content_length_truncation_and_bodyless_matrix
         hirsel.ai/h2@6/laws/engine_continuation_flood_is_calm
         hirsel.ai/h2@6/laws/engine_credit_release_is_independent_of_response_output
         hirsel.ai/h2@6/laws/engine_field_bytes_are_judged_at_every_place
         hirsel.ai/h2@6/laws/engine_fragmentation_invariance
         hirsel.ai/h2@6/laws/engine_goaway_reports_unprocessed_streams
+        hirsel.ai/h2@6/laws/engine_goaway_retires_scheduler_and_quiescence_invariants
         hirsel.ai/h2@6/laws/engine_goaway_sent_gives_minimal_processing
         hirsel.ai/h2@6/laws/engine_head_state_tracks_partial_headers_and_continuations
         hirsel.ai/h2@6/laws/engine_idle_memory_is_within_16kib_cap
         hirsel.ai/h2@6/laws/engine_inbound_data_slot_multiplexed_and_chunked_matches_oracle
         hirsel.ai/h2@6/laws/engine_inbound_data_slot_recycling_and_shared_pool_isolation
+        hirsel.ai/h2@6/laws/engine_malformed_end_stream_content_length_zero_leak_and_isolation
         hirsel.ai/h2@6/laws/engine_no_content_response_keeps_its_content_length
         hirsel.ai/h2@6/laws/engine_ping_backlog_is_calm
         hirsel.ai/h2@6/laws/engine_quiet_tables_follow_the_acknowledgement
@@ -114,6 +117,7 @@ jobs:
         hirsel.ai/h2@6/laws/rfc7541_c4_requests_with_huffman_decode_and_encode
         hirsel.ai/h2@6/laws/rfc7541_c5_responses_without_huffman_decode
         hirsel.ai/h2@6/laws/rfc7541_c6_responses_with_huffman_decode_and_encode
+        hirsel.ai/h2@6/laws/rfc9113_connect_authority_and_host_equivalence_oracle
         hirsel.ai/h2@6/laws/rfc9113_smuggling_and_header_validation_oracle
         hirsel.ai/h2_server@2/h2_server/a_full_unit_queue_is_skipped_then_overload_is_closed
         hirsel.ai/h2_server@2/h2_server/a_peer_that_does_not_read_loses_lent_room_and_a_handler_at_work_keeps_it
@@ -131,7 +135,7 @@ jobs:
         hirsel.ai/h2_server@2/h2_server/uploads_a_small_server_cannot_hold_are_refused_unprocessed_and_the_rest_finish
         hirsel.ai/h2_server@2/h2_server/widened_room_is_back_when_the_handler_ends
         hirsel.ai/h2_server@2/h2_server/widened_room_is_capped_and_never_keeps_other_connections_out
-      floors: '{". --grant Tasks --grant Net --grant Clock": 85, "server --grant Tasks --grant Cores=2 --grant Net --grant Clock": 16}'
+      floors: '{". --grant Tasks --grant Net --grant Clock": 89, "server --grant Tasks --grant Cores=2 --grant Net --grant Clock": 16}'
 
   # What hirsel add asks for: h2 alone must never need Cores or Stderr.
   released-toolchain:

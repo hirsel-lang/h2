@@ -3071,3 +3071,441 @@ pub fn hpack_differential_and_wire_fuzz() -> Result[(), String] {
     }
     Ok(())
 }
+
+fn fuzz_check_req_both(
+    label: String,
+    f: hpack.Fields,
+    end_stream: bool,
+    want_valid: bool,
+    max_frame: u64,
+    chunk: u64,
+    mut rng: u64,
+) -> Result[(), String] {
+    fuzz_check_req_head(label, f, end_stream, want_valid, max_frame, chunk, mut rng)?
+    let mut fe = fuzz_client_ready(h2.limits())
+    let before = list.len(fe.out)
+    match engine.open(mut fe.c, mut fe.pool, f, end_stream, mut fe.scratch, mut fe.out) {
+        Ok(id) => {
+            if !want_valid {
+                return fail(label, "client engine.open accepted invalid request")
+            }
+            if id != 1 || engine.live_streams(fe.c) != 1 {
+                return fail(label, "client engine.open stream accounting wrong")
+            }
+        },
+        Error(Message(_)) => {
+            if want_valid {
+                return fail(label, "client engine.open rejected valid request")
+            }
+            if engine.live_streams(fe.c) != 0
+                || engine.state(fe.c, fe.pool, 1) != Idle
+                || list.len(fe.out) != before {
+                return fail(label, "rejected client open mutated state or output")
+            }
+        },
+        Error(_) => return fail(label, "client engine.open returned unexpected non-Message error"),
+    }
+    Ok(())
+}
+
+fn fuzz_ascii_toggle_case(src: Bytes, mut rng: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(src))
+    for c in src {
+        let b = if c >= b'a' && c <= b'z' && fuzz_bool(mut rng) {
+            c - 32
+        } else if c >= b'A' && c <= b'Z' && fuzz_bool(mut rng) {
+            c + 32
+        } else {
+            c
+        }
+        list.push(mut out, b)
+    }
+    take out
+}
+
+fn fuzz_push_u64_dec(mut out: Bytes, v: u64) {
+    if v == 0 {
+        list.push(mut out, b'0')
+        return
+    }
+    let mut rev: Bytes = list.new()
+    let mut x = v
+    while x > 0 {
+        list.push(mut rev, b'0' + int.narrow(x % 10))
+        x /= 10
+    }
+    let mut i = list.len(rev)
+    while i > 0 {
+        i -= 1
+        list.push(mut out, rev[i])
+    }
+}
+
+/// RFC 9113 §8.5 & RFC 9110 §9.3.6 CONNECT authority-form and Host equivalence oracle:
+/// - Exhaustive valid & invalid CONNECT :authority matrix across reg-name, IPv4, and IPv6
+///   (missing port, empty trailing colon, port 0, >65535, non-digits, userinfo, paths)
+/// - Explicit default-port stripping traps (:443 and :80 must NOT be elided on CONNECT host,
+///   while normal https/http requests preserve RFC 3986 §6.2.3 default-port equivalence)
+/// - 250 randomized differential trials checked identically on both server receive (with
+///   HEADERS+CONTINUATION splits and wire chunking) and client engine.open.
+@test
+pub fn rfc9113_connect_authority_and_host_equivalence_oracle() -> Result[(), String] {
+    let mut rng: u64 = 0xc099ec7a44308011u64
+
+    // 1. Valid CONNECT :authority forms (without host and with case-varied exact host).
+    let valid_auths: List[
+        Bytes,
+    ] = [
+        b"example.com:443",
+        b"example.com:80",
+        b"sub-1.example.test:1",
+        b"edge.example.test:8080",
+        b"high-port.test:65535",
+        b"127.0.0.1:443",
+        b"192.0.2.1:80",
+        b"10.0.0.1:8443",
+        b"[::1]:443",
+        b"[::1]:80",
+        b"[2001:db8::1]:443",
+        b"[2001:db8::ffff:192.0.2.1]:8443",
+        b"[::ffff:127.0.0.1]:65535",
+    ]
+    for i in 0u64 .. list.len(valid_auths) {
+        let auth = valid_auths[i]
+        fuzz_check_req_both(
+            "valid CONNECT no host \(i)",
+            fuzz_mk_fields([(b":method", b"CONNECT"), (b":authority", clone(auth))]),
+            false,
+            true,
+            16,
+            1,
+            mut rng,
+        )?
+        let host = fuzz_ascii_toggle_case(auth, mut rng)
+        fuzz_check_req_both(
+            "valid CONNECT matching host \(i)",
+            fuzz_mk_fields([
+                (b":method", b"CONNECT"),
+                (b":authority", clone(auth)),
+                (b"host", host),
+            ]),
+            false,
+            true,
+            20,
+            0,
+            mut rng,
+        )?
+    }
+
+    // 2. Invalid CONNECT :authority forms (missing port, empty colon, port 0, overflow,
+    //    malformed host/IPv6, userinfo, paths).
+    let bad_auths: List[
+        Bytes,
+    ] = [
+        b"",
+        b"example.com",
+        b"127.0.0.1",
+        b"[::1]",
+        b"[2001:db8::1]",
+        b"example.com:",
+        b"127.0.0.1:",
+        b"[::1]:",
+        b"example.com:0",
+        b"example.com:00",
+        b"example.com:00000",
+        b"127.0.0.1:0",
+        b"[::1]:0",
+        b"example.com:65536",
+        b"example.com:99999",
+        b"example.com:100000",
+        b"example.com:000443",
+        b"example.com:abc",
+        b"example.com:-1",
+        b"example.com:+443",
+        b"example.com:443a",
+        b"example.com:443:80",
+        b"[::1]:65536",
+        b"[::1]:abc",
+        b":443",
+        b":80",
+        b"[]:443",
+        b"user@example.com:443",
+        b"user:pass@example.com:443",
+        b"example.com:443/path",
+        b"example.com/path:443",
+        b"example.com:443?q=1",
+        b"example.com:443#frag",
+        b"[::1:443",
+        b"::1:443",
+        b"[not-ipv6]:443",
+        b"exa mple.com:443",
+    ]
+    for i in 0u64 .. list.len(bad_auths) {
+        fuzz_check_req_both(
+            "bad CONNECT authority \(i)",
+            fuzz_mk_fields([(b":method", b"CONNECT"), (b":authority", clone(bad_auths[i]))]),
+            false,
+            false,
+            16384,
+            0,
+            mut rng,
+        )?
+    }
+
+    // 3. Structural CONNECT pseudo-header rules (RFC 9113 §8.5).
+    fuzz_check_req_both(
+        "CONNECT missing authority",
+        fuzz_mk_fields([(b":method", b"CONNECT")]),
+        false,
+        false,
+        16384,
+        0,
+        mut rng,
+    )?
+    fuzz_check_req_both(
+        "CONNECT with scheme",
+        fuzz_mk_fields([
+            (b":method", b"CONNECT"),
+            (b":scheme", b"https"),
+            (b":authority", b"example.com:443"),
+        ]),
+        false,
+        false,
+        16384,
+        0,
+        mut rng,
+    )?
+    fuzz_check_req_both(
+        "CONNECT with path",
+        fuzz_mk_fields([
+            (b":method", b"CONNECT"),
+            (b":path", b"/"),
+            (b":authority", b"example.com:443"),
+        ]),
+        false,
+        false,
+        16384,
+        0,
+        mut rng,
+    )?
+
+    // 4. CONNECT host vs :authority mismatch traps (never strip :443 or :80 on CONNECT!).
+    let bad_connect_pairs: List[
+        (Bytes, Bytes),
+    ] = [
+        (b"example.com:443", b"example.com"),
+        (b"example.com:443", b"example.com:"),
+        (b"example.com:80", b"example.com"),
+        (b"example.com:80", b"example.com:"),
+        (b"[::1]:443", b"[::1]"),
+        (b"[::1]:80", b"[::1]"),
+        (b"127.0.0.1:443", b"127.0.0.1"),
+        (b"127.0.0.1:80", b"127.0.0.1"),
+        (b"example.com:443", b"example.com:8443"),
+        (b"example.com:443", b"example.com:0443"),
+        (b"example.com:443", b"other.com:443"),
+        (b"example.com:8080", b"example.com"),
+    ]
+    for i in 0u64 .. list.len(bad_connect_pairs) {
+        let (au, ho) = bad_connect_pairs[i]
+        fuzz_check_req_both(
+            "CONNECT host mismatch \(i)",
+            fuzz_mk_fields([
+                (b":method", b"CONNECT"),
+                (b":authority", clone(au)),
+                (b"host", clone(ho)),
+            ]),
+            false,
+            false,
+            16,
+            2,
+            mut rng,
+        )?
+    }
+    // Duplicate host on CONNECT must fail even when identical.
+    fuzz_check_req_both(
+        "CONNECT duplicate host",
+        fuzz_mk_fields([
+            (b":method", b"CONNECT"),
+            (b":authority", b"example.com:443"),
+            (b"host", b"example.com:443"),
+            (b"host", b"example.com:443"),
+        ]),
+        false,
+        false,
+        16384,
+        0,
+        mut rng,
+    )?
+
+    // 5. Contrast check: normal https/http requests keep RFC 3986 §6.2.3 default-port
+    //    equivalence, while cross-scheme default ports remain rejected.
+    let normal_cases: List[
+        (Bytes, Bytes, Bytes, bool),
+    ] = [
+        (b"https", b"example.com:443", b"example.com", true),
+        (b"https", b"example.com", b"EXAMPLE.COM:443", true),
+        (b"https", b"[::1]:443", b"[::1]", true),
+        (b"http", b"example.com:80", b"example.com", true),
+        (b"http", b"example.com", b"example.com:80", true),
+        (b"https", b"example.com:80", b"example.com", false),
+        (b"http", b"example.com:443", b"example.com", false),
+        (b"custom", b"example.com:443", b"example.com", false),
+        (b"custom", b"example.com:443", b"EXAMPLE.COM:443", true),
+    ]
+    for i in 0u64 .. list.len(normal_cases) {
+        let (sc, au, ho, want) = normal_cases[i]
+        fuzz_check_req_both(
+            "normal host/authority parity \(i)",
+            fuzz_mk_fields([
+                (b":method", b"GET"),
+                (b":scheme", clone(sc)),
+                (b":path", b"/"),
+                (b":authority", clone(au)),
+                (b"host", clone(ho)),
+            ]),
+            true,
+            want,
+            16384,
+            0,
+            mut rng,
+        )?
+    }
+
+    // 6. Randomized differential oracle (250 trials) mixing reg-name, IPv4, IPv6,
+    //    port classes, host-header mutations, CONTINUATION splits, and chunking.
+    let rand_hosts: Inline[
+        Bytes,
+        6,
+    ] = [
+        b"alpha.example.test",
+        b"Beta-2.Example.Org",
+        b"127.0.0.1",
+        b"198.51.100.42",
+        b"[::1]",
+        b"[2001:db8::cafe]",
+    ]
+    for trial in 0u64 .. 250 {
+        let host_base = rand_hosts[fuzz_below(mut rng, 6)]
+        let port_kind = fuzz_below(mut rng, 10)
+        let mut auth: Bytes = clone(host_base)
+        let mut auth_valid = true
+        let mut port_num: u64 = 443
+        match port_kind {
+            0 => {
+                // Default HTTPS port 443.
+                list.append(mut auth, b":443")
+                port_num = 443
+            },
+            1 => {
+                // Default HTTP port 80.
+                list.append(mut auth, b":80")
+                port_num = 80
+            },
+            2 => {
+                // Random valid port 1..65535.
+                port_num = 1 + fuzz_below(mut rng, 65535)
+                list.push(mut auth, b':')
+                fuzz_push_u64_dec(mut auth, port_num)
+            },
+            3 => {
+                // Boundary port 1 or 65535.
+                port_num = if fuzz_bool(mut rng) {
+                    1
+                } else {
+                    65535
+                }
+                list.push(mut auth, b':')
+                fuzz_push_u64_dec(mut auth, port_num)
+            },
+            4 => {
+                // Missing port -> invalid on CONNECT.
+                auth_valid = false
+            },
+            5 => {
+                // Trailing empty colon -> invalid.
+                list.push(mut auth, b':')
+                auth_valid = false
+            },
+            6 => {
+                // Port 0 -> invalid on CONNECT.
+                list.append(mut auth, b":0")
+                auth_valid = false
+            },
+            7 => {
+                // Overflow port 65536..100000 -> invalid.
+                let over = 65536 + fuzz_below(mut rng, 34465)
+                list.push(mut auth, b':')
+                fuzz_push_u64_dec(mut auth, over)
+                auth_valid = false
+            },
+            8 => {
+                // Non-digit in port -> invalid.
+                list.append(mut auth, b":44x")
+                auth_valid = false
+            },
+            _ => {
+                // Path suffix -> invalid.
+                list.append(mut auth, b":443/x")
+                auth_valid = false
+            },
+        }
+        let host_kind = fuzz_below(mut rng, 5)
+        let mut f = result.unwrap(hpack.fields(256, 8))
+        hpack.push(mut f, b":method", b"CONNECT", false)
+        hpack.push(mut f, b":authority", auth, false)
+        let mut want = auth_valid
+        match host_kind {
+            0 => {},
+            1 => {
+                // Case-varied exact match -> valid iff auth_valid.
+                hpack.push(mut f, b"host", fuzz_ascii_toggle_case(auth, mut rng), false)
+            },
+            2 => {
+                // Port-stripped host -> ALWAYS invalid on CONNECT (even when port is 443 or 80).
+                hpack.push(mut f, b"host", host_base, false)
+                want = false
+            },
+            3 => {
+                // Different valid port -> ALWAYS invalid on CONNECT.
+                let other_port: u64 = if port_num == 443 {
+                    8443
+                } else {
+                    443
+                }
+                let mut hval: Bytes = clone(host_base)
+                list.push(mut hval, b':')
+                fuzz_push_u64_dec(mut hval, other_port)
+                hpack.push(mut f, b"host", hval, false)
+                want = false
+            },
+            _ => {
+                // Different host with same port -> ALWAYS invalid.
+                let mut hval: Bytes = b"wrong.example.test:"
+                fuzz_push_u64_dec(mut hval, port_num)
+                hpack.push(mut f, b"host", hval, false)
+                want = false
+            },
+        }
+        let max_frame: u64 = if fuzz_below(mut rng, 3) == 0 {
+            12 + fuzz_below(mut rng, 20)
+        } else {
+            16384
+        }
+        let chunk: u64 = match fuzz_below(mut rng, 3) {
+            0 => 100000,
+            1 => 2,
+            _ => 0,
+        }
+        fuzz_check_req_both(
+            "CONNECT oracle trial \(trial) pk=\(port_kind) hk=\(host_kind)",
+            f,
+            false,
+            want,
+            max_frame,
+            chunk,
+            mut rng,
+        )?
+    }
+    Ok(())
+}

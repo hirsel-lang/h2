@@ -30,6 +30,7 @@ type Shape: key {
     status: u16,
     content_length: Option[u64],
     head: bool,
+    connect: bool,
     prioritized: bool
 }
 
@@ -195,8 +196,9 @@ fn check_request(
     f: hpack.Fields,
     at: Inline[Option[u64], 5],
     host: Option[u64],
+    connect: bool,
 ) -> Result[(), Fault] {
-    let mut http = true
+    let mut http = !connect
     let mut port: u16 = 443
     if let Some(i) = at[1] {
         let scheme = hpack.value(f, i)
@@ -225,7 +227,12 @@ fn check_request(
     }
     if let Some(i) = at[3] {
         let authority = hpack.value(f, i)
-        let sound = if http {
+        let sound = if connect {
+            match std.http_connection_fields.authority_port(authority) {
+                Some((_, p)) => p > 0,
+                None => false,
+            }
+        } else if http {
             std.http.valid_authority(authority)
         } else {
             unbroken(authority)
@@ -358,7 +365,7 @@ fn check_fields(f: hpack.Fields, kind: Kind) -> Result[Shape, Fault] {
                     return Error(EmptyPath)
                 }
             }
-            check_request(f, at, host)?
+            check_request(f, at, host, connect)?
         },
         ResponseHead => {
             if at[4] == None {
@@ -367,5 +374,5 @@ fn check_fields(f: hpack.Fields, kind: Kind) -> Result[Shape, Fault] {
         },
         TrailerBlock => {},
     }
-    Ok(Shape(status, content_length: length, head, prioritized))
+    Ok(Shape(status, content_length: length, head, connect, prioritized))
 }
