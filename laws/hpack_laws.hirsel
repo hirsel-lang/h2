@@ -694,3 +694,525 @@ pub fn hpack_indexed_dynamic_wrap_and_overflow() -> Result[(), String] {
     }
     Ok(())
 }
+
+type RefEntry {
+    name: Bytes,
+    value: Bytes
+}
+
+/// Independent zero-cache, zero-hint RFC 7541 reference encoder for differential verification.
+type RefEncoder {
+    entries: List[RefEntry],
+    size: u64,
+    max: u64,
+    storage: u64,
+    effective: u64,
+    low: u64,
+    signaled: u64
+}
+
+fn ref_encoder(storage: u64) -> RefEncoder {
+    let effective = if storage < 4096 {
+        storage
+    } else {
+        4096
+    }
+    RefEncoder(
+        entries: list.new(),
+        size: 0,
+        max: effective,
+        storage,
+        effective,
+        low: effective,
+        signaled: 4096,
+    )
+}
+
+fn ref_evict(mut r: RefEncoder, target: u64) {
+    while r.size > target && list.len(r.entries) > 0 {
+        let last = list.len(r.entries) - 1
+        let e = list.remove(mut r.entries, last)
+        r.size -= list.len(e.name) + list.len(e.value) + hpack.FIELD_OVERHEAD
+    }
+}
+
+fn ref_limit(mut r: RefEncoder, peer_max: u64) {
+    let effective = if peer_max < r.storage {
+        peer_max
+    } else {
+        r.storage
+    }
+    r.effective = effective
+    if effective < r.low {
+        r.low = effective
+    }
+}
+
+fn ref_resize(mut r: RefEncoder, storage: u64, peer_max: u64) {
+    r.storage = storage
+    ref_limit(mut r, peer_max)
+    if r.effective < r.max {
+        r.max = r.effective
+        ref_evict(mut r, r.max)
+    }
+}
+
+fn ref_write_string(s: Bytes, mut out: Bytes) {
+    let h = http_wire.field_coding.huffman_len(s)
+    if h <= list.len(s) && list.len(s) > 0 {
+        http_wire.field_coding.write_prefixed(h, 7, 0x80, mut out)
+        http_wire.field_coding.huffman_encode(s, mut out)
+    } else {
+        http_wire.field_coding.write_prefixed(list.len(s), 7, 0, mut out)
+        list.append(mut out, s)
+    }
+}
+
+fn load_static_oracle() -> hpack.Fields {
+    let mut d = hpack.decoder(0)
+    let mut block: Bytes = list.with_capacity(hpack.STATIC_COUNT)
+    for i in 1u64 .. hpack.STATIC_COUNT + 1 {
+        list.push(mut block, int.narrow(0x80 | i))
+    }
+    let mut out = result.unwrap(hpack.fields(1024, hpack.STATIC_COUNT))
+    let _ = result.unwrap(hpack.decode(mut d, block, 0, list.len(block), 65536, mut out))
+    take out
+}
+
+fn ref_encode(mut r: RefEncoder, statics: hpack.Fields, f: hpack.Fields, mut out: Bytes) {
+    if r.low < r.effective && r.low < r.signaled {
+        http_wire.field_coding.write_prefixed(r.low, 5, 0x20, mut out)
+        r.max = r.low
+        ref_evict(mut r, r.max)
+        r.signaled = r.low
+    }
+    if r.effective != r.signaled {
+        http_wire.field_coding.write_prefixed(r.effective, 5, 0x20, mut out)
+        r.signaled = r.effective
+    }
+    r.max = r.effective
+    ref_evict(mut r, r.max)
+    r.low = r.effective
+    for i in 0u64 .. hpack.count(f) {
+        let nm = hpack.name(f, i)
+        let val = hpack.value(f, i)
+        let secret = hpack.sensitive(f, i)
+        let mut static_exact: Option[u64] = None
+        let mut static_name: Option[u64] = None
+        for k in 0u64 .. hpack.count(statics) {
+            if hpack.name(statics, k) == nm {
+                if option.is_none(static_name) {
+                    static_name = Some(k + 1)
+                }
+                if hpack.value(statics, k) == val {
+                    static_exact = Some(k + 1)
+                    static_name = Some(k + 1)
+                    break
+                }
+            }
+        }
+        if !secret {
+            if let Some(k) = static_exact {
+                http_wire.field_coding.write_prefixed(k, 7, 0x80, mut out)
+                continue
+            }
+            let mut dyn_exact: Option[u64] = None
+            for d in 0u64 .. list.len(r.entries) {
+                if r.entries[d].name == nm && r.entries[d].value == val {
+                    dyn_exact = Some(d)
+                    break
+                }
+            }
+            if let Some(d) = dyn_exact {
+                http_wire.field_coding.write_prefixed(hpack.STATIC_COUNT + 1 + d, 7, 0x80, mut out)
+                continue
+            }
+        }
+        let esize = list.len(nm) + list.len(val) + hpack.FIELD_OVERHEAD
+        let fits = !secret && esize <= r.max
+        let (bits, flags): (u64, u8) = if secret {
+            (4, 0x10)
+        } else if fits {
+            (6, 0x40)
+        } else {
+            (4, 0x00)
+        }
+        let by_name = match static_name {
+            Some(k) => Some(k),
+            None => {
+                let mut dyn_name: Option[u64] = None
+                for d in 0u64 .. list.len(r.entries) {
+                    if r.entries[d].name == nm {
+                        dyn_name = Some(hpack.STATIC_COUNT + 1 + d)
+                        break
+                    }
+                }
+                dyn_name
+            },
+        }
+        match by_name {
+            Some(k) => http_wire.field_coding.write_prefixed(k, bits, flags, mut out),
+            None => {
+                list.push(mut out, flags)
+                ref_write_string(nm, mut out)
+            },
+        }
+        ref_write_string(val, mut out)
+        if fits {
+            ref_evict(mut r, r.max - esize)
+            list.insert(mut r.entries, 0, RefEntry(name: clone(nm), value: clone(val)))
+            r.size += esize
+        }
+    }
+}
+
+fn oracle_date_bytes(wall_ms: u64) -> Option[Bytes] {
+    let stamp = std.time.from_unix_ms(wall_ms)?
+    let mut b: Bytes = list.with_capacity(std.http_date.DATE_BYTES)
+    std.http_date.push(mut b, stamp)
+    Some(take b)
+}
+
+type HelperField = HStatus(u16) | HLength(u64) | HDateMs(u64) | HPlain(Bytes, Bytes, bool)
+
+type HelperOp = HBlock(List[HelperField]) | HSettings(u64) | HResize(u64)
+
+type HelperScript {
+    encoder_storage: u64,
+    decoder_storage: u64,
+    ops: List[HelperOp]
+}
+
+fn draw_helper_status(mut s: std.prop.Source) -> u16 {
+    let known: Inline[u16, 12] = [200, 201, 204, 206, 301, 304, 400, 404, 418, 500, 503, 0]
+    if std.prop.below(mut s, 4) < 3 {
+        known[std.prop.below(mut s, 12)]
+    } else {
+        int.narrow(std.prop.below(mut s, 65536))
+    }
+}
+
+fn draw_helper_length(mut s: std.prop.Source) -> u64 {
+    let edges: Inline[u64, 10] = [0, 1, 9, 10, 13, 27, 99, 100, 65535, 18446744073709551615]
+    if std.prop.below(mut s, 3) < 2 {
+        edges[std.prop.below(mut s, 10)]
+    } else {
+        std.prop.below(mut s, 1000000)
+    }
+}
+
+fn draw_helper_wall_ms(mut s: std.prop.Source, base_sec: u64) -> u64 {
+    match std.prop.below(mut s, 6) {
+        0 => base_sec * 1000 + std.prop.below(mut s, 1000),
+        1 => (base_sec + 1) * 1000 + std.prop.below(mut s, 1000),
+        2 => (base_sec + std.prop.below(mut s, 5)) * 1000 + std.prop.below(mut s, 1000),
+        3 => std.prop.below(mut s, 2500),
+        4 => 253402300799000 + std.prop.below(mut s, 2000),
+        _ => std.prop.below(mut s, 253402300799999),
+    }
+}
+
+fn draw_helper_block(mut s: std.prop.Source, base_sec: u64) -> List[HelperField] {
+    let mut fs: List[HelperField] = list.new()
+    // Bias toward realistic response shapes (so pos_seq hits heavily) while still exploring
+    // arbitrary orderings, >8 positions, wraps, evictions, and sensitive fields.
+    if std.prop.below(mut s, 2) == 0 {
+        list.push(mut fs, HStatus(draw_helper_status(mut s)))
+        list.push(mut fs, HPlain(b"server", b"Hirsel", false))
+        list.push(mut fs, HDateMs(draw_helper_wall_ms(mut s, base_sec)))
+        let ct = if std.prop.below(mut s, 2) == 0 {
+            b"application/json"
+        } else {
+            b"text/plain"
+        }
+        list.push(mut fs, HPlain(b"content-type", ct, false))
+        list.push(mut fs, HLength(draw_helper_length(mut s)))
+        if std.prop.below(mut s, 2) == 0 {
+            let v: Bytes = match std.prop.below(mut s, 4) {
+                0 => b"aaaa",
+                1 => b"bbbbbbbbbbb",
+                2 => b"ccccccccccccccccccc",
+                _ => b"dddddddddddddddddddddddddd",
+            }
+            list.push(mut fs, HPlain(b"x-variant", take v, false))
+        }
+        for _ in 0u64 .. std.prop.below(mut s, 6) {
+            let Field(name: take fnm, value: take fval, sensitive: fsec) = draw_field(mut s)
+            list.push(mut fs, HPlain(take fnm, take fval, fsec))
+        }
+    } else {
+        for _ in 0u64 .. std.prop.below(mut s, 12) {
+            match std.prop.below(mut s, 5) {
+                0 => list.push(mut fs, HStatus(draw_helper_status(mut s))),
+                1 => list.push(mut fs, HLength(draw_helper_length(mut s))),
+                2 => list.push(mut fs, HDateMs(draw_helper_wall_ms(mut s, base_sec))),
+                _ => {
+                    let Field(name: take fnm, value: take fval, sensitive: fsec) = draw_field(mut s)
+                    list.push(mut fs, HPlain(take fnm, take fval, fsec))
+                },
+            }
+        }
+    }
+    take fs
+}
+
+fn draw_helper_script(mut s: std.prop.Source) -> HelperScript {
+    let sizes: Inline[u64, 7] = [0, 32, 64, 128, 256, 1024, 4096]
+    let encoder_storage = sizes[std.prop.below(mut s, 7)]
+    let decoder_storage = 4096 + std.prop.below(mut s, 4097)
+    let mut base_sec: u64 = 1735140000
+    let mut ops: List[HelperOp] = list.new()
+    for _ in 0u64 .. 2 + std.prop.below(mut s, 14) {
+        if std.prop.below(mut s, 5) == 0 {
+            let n = sizes[std.prop.below(mut s, 7)]
+            list.push(
+                mut ops,
+                if std.prop.below(mut s, 2) == 0 {
+                    HSettings(n)
+                } else {
+                    HResize(n)
+                },
+            )
+        } else {
+            base_sec += std.prop.below(mut s, 2)
+            list.push(mut ops, HBlock(draw_helper_block(mut s, base_sec)))
+        }
+    }
+    HelperScript(encoder_storage, decoder_storage, ops: take ops)
+}
+
+fn show_helper_script(sc: HelperScript, mut out: String) {
+    string.push(mut out, "helper encoder ")
+    std.string.push_uint(mut out, sc.encoder_storage, 10, 0, '0')
+    string.push(mut out, " ops ")
+    std.string.push_uint(mut out, list.len(sc.ops), 10, 0, '0')
+}
+
+fn check_helper_script(sc: HelperScript) -> Result[(), String] {
+    let statics = load_static_oracle()
+    let mut fast_enc = hpack.encoder(sc.encoder_storage)
+    let mut plain_enc = hpack.encoder(sc.encoder_storage)
+    let mut oracle_enc = ref_encoder(sc.encoder_storage)
+    let mut dec = hpack.decoder(sc.decoder_storage)
+    let mut date_cache = hpack.date_cache()
+    let mut fast_f = result.unwrap(hpack.fields(256, 12))
+    let mut plain_f = result.unwrap(hpack.fields(256, 12))
+    let mut got = result.unwrap(hpack.fields(256, 12))
+    let mut et = result.unwrap(hpack.fields(0, 0))
+    let mut dt = result.unwrap(hpack.fields(0, 0))
+    let mut fast_block: Bytes = list.new()
+    let mut plain_block: Bytes = list.new()
+    let mut oracle_block: Bytes = list.new()
+    let mut peer_max: u64 = 4096
+    for op in sc.ops {
+        match op {
+            HSettings(n) => {
+                peer_max = n
+                hpack.limit(mut fast_enc, n)
+                hpack.limit(mut plain_enc, n)
+                ref_limit(mut oracle_enc, n)
+                hpack.allow(mut dec, n)
+            },
+            HResize(n) => {
+                hpack.resize(mut fast_enc, n, peer_max)
+                hpack.resize(mut plain_enc, n, peer_max)
+                ref_resize(mut oracle_enc, n, peer_max)
+            },
+            HBlock(fs) => {
+                hpack.clear(mut fast_f)
+                hpack.clear(mut plain_f)
+                for item in fs {
+                    match item {
+                        HStatus(code) => {
+                            hpack.push_status(mut fast_f, code)
+                            hpack.push(mut plain_f, b":status", string.as_bytes("\(code)"), false)
+                        },
+                        HLength(len) => {
+                            hpack.push_content_length(mut fast_f, len)
+                            hpack.push(
+                                mut plain_f,
+                                b"content-length",
+                                string.as_bytes("\(len)"),
+                                false,
+                            )
+                        },
+                        HDateMs(wall_ms) => {
+                            let before_count = hpack.count(fast_f)
+                            let ok = hpack.push_date_ms(mut fast_f, mut date_cache, wall_ms)
+                            match oracle_date_bytes(wall_ms) {
+                                Some(take want) => {
+                                    if !ok {
+                                        return Error(string.from("push_date_ms rejected valid ms"))
+                                    }
+                                    hpack.push(mut plain_f, b"date", want, false)
+                                },
+                                None => {
+                                    if ok || hpack.count(fast_f) != before_count {
+                                        return Error(string.from(
+                                            "push_date_ms mutated on invalid ms",
+                                        ))
+                                    }
+                                },
+                            }
+                        },
+                        HPlain(nm, val, secret) => {
+                            hpack.push(mut fast_f, nm, val, secret)
+                            hpack.push(mut plain_f, nm, val, secret)
+                        },
+                    }
+                }
+                if !same_fields(fast_f, plain_f) {
+                    return Error(string.from("helper Fields differs from reference push"))
+                }
+                list.clear(mut fast_block)
+                list.clear(mut plain_block)
+                list.clear(mut oracle_block)
+                hpack.encode(mut fast_enc, fast_f, mut fast_block)
+                hpack.encode(mut plain_enc, plain_f, mut plain_block)
+                ref_encode(mut oracle_enc, statics, plain_f, mut oracle_block)
+                if fast_block != oracle_block {
+                    return Error(string.from("hinted/cached encode diverged from RFC 7541 oracle"))
+                }
+                if plain_block != oracle_block {
+                    return Error(string.from(
+                        "unhinted cached encode diverged from RFC 7541 oracle",
+                    ))
+                }
+                if hpack.decode(mut dec, fast_block, 0, list.len(fast_block), 1048576, mut got)
+                    != Ok(Whole)
+                    || !same_fields(got, plain_f) {
+                    return Error(string.from("decoded block differs from input fields"))
+                }
+                for i in 0u64 .. hpack.count(plain_f) {
+                    if hpack.sensitive(got, i) != hpack.sensitive(plain_f, i) {
+                        return Error(string.from("sensitive bit differed after decode"))
+                    }
+                }
+                if hpack.encoder_table(fast_enc, mut et) != hpack.decoder_table(dec, mut dt)
+                    || !same_fields(et, dt) {
+                    return Error(string.from("encoder and decoder dynamic tables diverged"))
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+@test
+pub fn hpack_response_helpers_and_encoder_cache_match_reference() -> Result[(), String] {
+    // Span layout stays 24 bytes so fields_charge and engine reservations do not change.
+    if hpack.fields_charge(0, 1) != 24 {
+        return fail("Span size", "fields_charge(0, 1) changed from 24 bytes")
+    }
+
+    // Pre-reserved Fields: push_status, push_content_length, push_date, push_date_ms must
+    // allocate zero heap bytes (both on cache miss and cache hit).
+    let mut pre = result.unwrap(hpack.fields(256, 8))
+    let mut cache = hpack.date_cache()
+    if hpack.push_date(mut pre, cache) || hpack.count(pre) != 0 {
+        return fail("empty DateCache", "push_date succeeded before refresh")
+    }
+    let zero_alloc = bound bytes 0 {
+        hpack.push_status(mut pre, 200)
+        hpack.push_status(mut pre, 201)
+        hpack.push_content_length(mut pre, 0)
+        hpack.push_content_length(mut pre, 18446744073709551615)
+        let ok1 = hpack.push_date_ms(mut pre, mut cache, 1735140000500)
+        let ok2 = hpack.push_date_ms(mut pre, mut cache, 1735140000999)
+        let ok3 = hpack.push_date(mut pre, cache)
+        ok1 && ok2 && ok3
+    }
+    match zero_alloc {
+        Ok(true) if hpack.count(pre) == 7 => {},
+        _ => return fail("zero-alloc helpers", "allocated under bound bytes 0 or missed fields"),
+    }
+
+    // Explicit DateCache boundary transitions, out-of-order jumps, and out-of-range preservation.
+    let date_cases: Inline[
+        u64,
+        12,
+    ] = [
+        0,
+        999,
+        1000,
+        1001,
+        946684799999,
+        946684800000,
+        1709251199999,
+        1709251200000,
+        253402300799999,
+        0,
+        1709251200500,
+        1709251199000,
+    ]
+    let mut df = result.unwrap(hpack.fields(64, 2))
+    let mut dc = hpack.date_cache()
+    for ts in date_cases {
+        hpack.clear(mut df)
+        let want = option.unwrap(oracle_date_bytes(ts))
+        if !hpack.push_date_ms(mut df, mut dc, ts)
+            || hpack.count(df) != 1
+            || hpack.name(df, 0) != b"date"
+            || hpack.value(df, 0) != want {
+            return fail("DateCache boundary", "mismatch against std.http_date")
+        }
+    }
+    // Invalid timestamps leave both Fields and prior cached DateCache intact.
+    let last_valid = option.unwrap(oracle_date_bytes(1709251199000))
+    for bad in [253402300800000u64, 18446744073709551615u64] {
+        hpack.clear(mut df)
+        if hpack.push_date_ms(mut df, mut dc, bad) || hpack.count(df) != 0 {
+            return fail("DateCache invalid ms", "mutated Fields on out-of-range ms")
+        }
+        if !hpack.push_date(mut df, dc) || hpack.value(df, 0) != last_valid {
+            return fail("DateCache invalid ms", "corrupted previously cached valid DateCache")
+        }
+    }
+
+    // Dynamic index 126 (1-byte 0xfe) vs 127 (2-byte 0xff 0x00) boundary via both find_field
+    // and pos_seq hit! Fill 66 distinct 34-byte entries ("k" + 1-byte val -> esize 34, 66*34=2244 <= 4096).
+    let mut b_enc = hpack.encoder(4096)
+    let mut b_dec = hpack.decoder(4096)
+    let mut b_out: Bytes = list.new()
+    let mut b_got = result.unwrap(hpack.fields(128, 4))
+    let mut b_f = result.unwrap(hpack.fields(128, 4))
+    for j in 0u64 .. 66 {
+        hpack.clear(mut b_f)
+        let mut v: Bytes = list.new()
+        list.push(mut v, int.narrow(33 + j))
+        hpack.push(mut b_f, b"k", v, false)
+        list.clear(mut b_out)
+        hpack.encode(mut b_enc, b_f, mut b_out)
+        if hpack.decode(mut b_dec, b_out, 0, list.len(b_out), 65536, mut b_got) != Ok(Whole) {
+            return fail("index 127 setup", "decode failed")
+        }
+    }
+    // Entry j=1 is at d=64 (index 62+64=126 -> 0xfe); entry j=0 is at d=65 (index 62+65=127 -> 0xff 0x00).
+    hpack.clear(mut b_f)
+    hpack.push(mut b_f, b"k", b"\"", false)
+    hpack.push(mut b_f, b"k", b"!", false)
+    for round in 0u64 .. 2 {
+        list.clear(mut b_out)
+        hpack.encode(mut b_enc, b_f, mut b_out)
+        if b_out != b"\xfe\xff\x00" {
+            return fail("indexed 126/127 boundary", "wrong 7-bit prefix encoding")
+        }
+        if hpack.decode(mut b_dec, b_out, 0, list.len(b_out), 65536, mut b_got) != Ok(Whole)
+            || !same_fields(b_got, b_f) {
+            return fail("indexed 126/127 boundary", "round-trip decode mismatch")
+        }
+        let _ = round
+    }
+
+    // Randomized differential property check against zero-cache RFC 7541 oracle.
+    let mut c = std.prop.config()
+    c.cases = 400
+    match std.prop.check(
+        c,
+        std.prop.make(draw_helper_script, show_helper_script),
+        check_helper_script,
+    ) {
+        Ok(()) => Ok(()),
+        Error(()) => Error(string.from("hpack helpers or encoder cache diverged from oracle")),
+    }
+}

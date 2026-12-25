@@ -137,10 +137,16 @@ pub type Reply: send {
     body: Bytes
 }
 
-/// How a server answers its requests, made by raw or direct.
+type DirectAnswer[
+    S: shareable + send,
+]: shareable + send =
+    Return(fn(S, hpack.Fields) -> Option[Reply], u64)
+    | Into(fn(S, hpack.Fields, hpack.DateCache, mut Reply) -> bool, u64)
+
+/// How a server answers its requests, made by raw, direct, or direct_into.
 pub opaque type Handler[S: shareable + send]: shareable + send {
     run: fn(S, take Stream) waits,
-    answer: Option[(fn(S, hpack.Fields) -> Option[Reply], u64)]
+    answer: Option[DirectAnswer[S]]
 }
 
 /// Runs every request in its own task, with state and the request's stream, whose first piece
@@ -176,7 +182,19 @@ pub fn direct[S: shareable + send](
     steps: u64,
     run: fn(S, take Stream) waits,
 ) -> Handler[S] noalloc {
-    Handler(run, answer: Some((answer, steps)))
+    Handler(run, answer: Some(Return(answer, steps)))
+}
+
+/// Like direct, but lends cleared reply buffers reused across requests on the connection and
+/// the connection's cached HTTP date (refreshed once per second). answer fills reply.head and
+/// reply.body and returns true to send the reply, or returns false before having any effect to
+/// leave the request to run. Reusable buffers are released when the connection goes idle.
+pub fn direct_into[S: shareable + send](
+    answer: fn(S, hpack.Fields, hpack.DateCache, mut Reply) -> bool,
+    steps: u64,
+    run: fn(S, take Stream) waits,
+) -> Handler[S] noalloc {
+    Handler(run, answer: Some(Into(answer, steps)))
 }
 
 /// What a server runs for each request: the caller's state, which every request shares, and
@@ -847,6 +865,16 @@ const TURN_COMMANDS: u64 = 32
 /// on a shared core can cost a scheduler tick each time.
 const PART_STREAMS: u64 = 4
 
+/// Reusable reply buffers kept per connection for direct_into.
+const KEPT_REPLIES: u64 = PART_STREAMS
+
+/// Largest direct_into reply head and body buffers retained for reuse.
+const KEPT_HEAD_BYTES: u64 = 1024
+
+const KEPT_HEAD_SPANS: u64 = 16
+
+const KEPT_BODY_BYTES: u64 = 4096
+
 type Machine {
     failures: Option[core.Client[HandlerFailure]],
     /// Reports lost since one was delivered.
@@ -865,6 +893,17 @@ type Machine {
     handlers: List[Worker],
     /// Streams whose reply was made without a task and is not all written.
     direct: u64,
+    /// True when serving a direct_into handler that reuses reply buffers.
+    reuses_replies: bool,
+    /// Cleared reply heads and bodies recycled between direct_into responses; empty when idle.
+    free_heads: List[hpack.Fields],
+    free_bodies: List[Bytes],
+    /// Lazily allocated handoff cell for lending Reply buffers into isolate; None when idle.
+    reply_cell: Option[Cell[Option[Reply]]],
+    /// Recent monotonic time from run_machine, and the connection's cached HTTP date.
+    now_ns: u64,
+    date_until: u64,
+    date_cache: hpack.DateCache,
     /// A handler that cannot wait ran since the clock was read.
     answered: bool,
     handler_slots: u64,
@@ -1245,8 +1284,15 @@ fn drop_live(mut m: Machine, i: u64, error: Error) {
     if option.is_none(alive) {
         m.direct -= 1
     }
-    if let Some(Sending(done: Some(take tx), ..)) = take sending {
-        reply(tx, Error(error))
+    if let Some(Sending(body: take body, ending: take ending, done: take done, ..)) = take sending {
+        if let Some(take tx) = take done {
+            reply(tx, Error(error))
+        } else if m.reuses_replies {
+            if let SendRest(take head, _) = take ending {
+                recycle_head(mut m, take head)
+            }
+            recycle_body(mut m, take body)
+        }
     }
     let n = held_bytes + unread
     if n > 0 {
@@ -1710,6 +1756,9 @@ fn padded(m: Machine) -> bool {
         || list.capacity(m.streams) > 0
         || list.capacity(m.handlers) > 0
         || list.capacity(m.out) > 0
+        || list.capacity(m.free_heads) > 0
+        || list.capacity(m.free_bodies) > 0
+        || option.is_some(m.reply_cell)
 }
 
 /// Frees those buffers once a tick finds the connection idle, so that calls one after another
@@ -1721,6 +1770,9 @@ fn slim(mut m: Machine) {
         m.out = list.new()
         m.read_buf = None
         m.read_cap = 0
+        m.free_heads = list.new()
+        m.free_bodies = list.new()
+        m.reply_cell = None
     }
 }
 
@@ -1894,10 +1946,18 @@ fn accept_stream[S: shareable + send](
     end_stream: bool,
 ) waits {
     if end_stream {
-        if let Some((answer, steps)) = serving.handler.answer {
-            if answer_direct(mut m, serving.state, answer, steps, id) {
-                return
-            }
+        match serving.handler.answer {
+            Some(Return(answer, steps)) => {
+                if answer_direct(mut m, serving.state, answer, steps, id) {
+                    return
+                }
+            },
+            Some(Into(answer, steps)) => {
+                if answer_direct_into(mut m, serving.state, answer, steps, id) {
+                    return
+                }
+            },
+            None => {},
         }
     }
     let share = m.handler_share + held_fields(engine.scratch_fields(m.scratch))
@@ -1975,6 +2035,142 @@ fn answer_direct[S: shareable + send](
     match take made {
         Ok(Ok(Ok(Ok(None)))) => return false,
         Ok(Ok(Ok(Ok(Some(take whole))))) => {
+            let Reply(head: take head, body: take body) = take whole
+            sending = Some(Sending(
+                body: take body,
+                at: 0,
+                ending: SendRest(take head, None),
+                done: None,
+            ))
+        },
+        Ok(Ok(Ok(Error(spent)))) => report(mut m, Steps, site_word(spent.site), 0, 0),
+        Ok(Ok(Error(cap))) => report(mut m, Budget, 0, cap.requested, cap.available),
+        Ok(Error(take causes)) => report_causes(mut m, causes),
+        Error(cap) => report(mut m, Budget, 0, cap.requested, cap.available),
+    }
+    let broken = option.is_none(sending)
+    let mut live = blank_live(id, None, None, until)
+    live.ended = true
+    live.share = share
+    live.sending = take sending
+    m.used += share
+    m.direct += 1
+    list.push(mut m.streams, take live)
+    if broken {
+        terminate(mut m, list.len(m.streams) - 1, true)
+    } else {
+        engine.schedule_stream(mut m.c, mut m.pool, id)
+    }
+    true
+}
+
+fn take_reply_buf(mut m: Machine) -> Reply {
+    let head = match list.pop(mut m.free_heads) {
+        Some(take f) => take f,
+        None => hpack.empty_fields(),
+    }
+    let body = match list.pop(mut m.free_bodies) {
+        Some(take b) => take b,
+        None => list.new(),
+    }
+    Reply(head: take head, body: take body)
+}
+
+fn recycle_head(mut m: Machine, take head: hpack.Fields) {
+    if !m.reuses_replies || list.len(m.free_heads) >= KEPT_REPLIES {
+        return
+    }
+    if hpack.fields_within(head, KEPT_HEAD_BYTES, KEPT_HEAD_SPANS) {
+        if list.capacity(m.free_heads) == 0 {
+            if let Error(_) = list.try_reserve(mut m.free_heads, KEPT_REPLIES) {
+                return
+            }
+        }
+        let mut clean = take head
+        hpack.clear(mut clean)
+        list.push(mut m.free_heads, take clean)
+    }
+}
+
+fn recycle_body(mut m: Machine, take body: Bytes) {
+    if !m.reuses_replies || list.len(m.free_bodies) >= KEPT_REPLIES {
+        return
+    }
+    let cap = list.capacity(body)
+    if cap > 0 && cap <= KEPT_BODY_BYTES {
+        if list.capacity(m.free_bodies) == 0 {
+            if let Error(_) = list.try_reserve(mut m.free_bodies, KEPT_REPLIES) {
+                return
+            }
+        }
+        let mut clean = take body
+        list.clear(mut clean)
+        list.push(mut m.free_bodies, take clean)
+    }
+}
+
+fn refresh_date(mut m: Machine) {
+    if m.now_ns >= m.date_until {
+        let wall_ms = host.wall_ms(m.clock)
+        if !hpack.refresh_date_ms(mut m.date_cache, wall_ms) {
+            m.date_cache = hpack.date_cache()
+        }
+        m.date_until = int.saturating_add(m.now_ns, (1000 - wall_ms % 1000) * 1000000)
+    }
+}
+
+/// Runs a direct_into handler on the decoded fields with lent reply buffers and a
+/// connection-cached HTTP date. False when it left the request to a task or there is no room.
+fn answer_direct_into[S: shareable + send](
+    mut m: Machine,
+    state: Arc[S],
+    answer: fn(S, hpack.Fields, hpack.DateCache, mut Reply) -> bool,
+    steps: u64,
+    id: u32,
+) -> bool waits {
+    let share = m.handler_share
+    if list.len(m.handlers) + m.direct >= m.handler_slots || !fund(mut m, share) {
+        return false
+    }
+    let until = handler_until(m)
+    refresh_date(mut m)
+    let date = m.date_cache
+    if option.is_none(m.reply_cell) {
+        m.reply_cell = Some(cell.new(None))
+    }
+    let buf = take_reply_buf(mut m)
+    let made = {
+        let Some(slot) = m.reply_cell else {
+            return false
+        }
+        let _ = cell.replace(slot, Some(take buf))
+        let res = isolate(
+            fn() -> Result[Result[(bool, Reply), OutOfTime], Capacity] {
+                bound bytes m.o.handler_bytes {
+                    bound steps steps {
+                        let mut out = option.unwrap(cell.replace(slot, None))
+                        let ok = answer(state, engine.scratch_fields(m.scratch), date, mut out)
+                        (ok, take out)
+                    }
+                }
+            },
+        )
+        let _ = cell.replace(slot, None)
+        take res
+    }
+    m.answered = true
+    if steps > TURN_STEPS {
+        m.fed = PART_STREAMS
+    }
+    let mut sending: Option[Sending] = None
+    match take made {
+        Ok(Ok(Ok(Ok((false, take unused_reply))))) => {
+            let Reply(head: take head, body: take body) = take unused_reply
+            recycle_head(mut m, take head)
+            recycle_body(mut m, take body)
+            return false
+        },
+        Ok(Ok(Ok(Ok((true, take whole))))) => {
             let Reply(head: take head, body: take body) = take whole
             sending = Some(Sending(
                 body: take body,
@@ -2096,6 +2292,7 @@ fn pump(mut m: Machine) -> bool {
         }
         others += 1
         let Sending(body: take body, at, ending: take queued, done: take done) = take w
+        let direct_reuse = option.is_none(done) && m.reuses_replies
         if let SendHead(head, ends) = queued {
             engine.unschedule_stream(mut m.c, mut m.pool, id)
             send_head(mut m, id, head, ends, done)
@@ -2105,7 +2302,13 @@ fn pump(mut m: Machine) -> bool {
             SendRest(take head, take trailers) => {
                 let whole = list.len(body) == 0 && option.is_none(trailers)
                 let sent = put_head(mut m, id, head, whole)
+                if direct_reuse {
+                    recycle_head(mut m, take head)
+                }
                 if whole || result.is_err(sent) {
+                    if direct_reuse {
+                        recycle_body(mut m, take body)
+                    }
                     engine.unschedule_stream(mut m.c, mut m.pool, id)
                     tell(mut m, id, done, take sent)
                     continue
@@ -2189,11 +2392,17 @@ fn pump(mut m: Machine) -> bool {
                     }
                 },
                 Error(e) => {
+                    if direct_reuse {
+                        recycle_body(mut m, take body)
+                    }
                     engine.unschedule_stream(mut m.c, mut m.pool, id)
                     tell(mut m, id, done, Error(e))
                     continue
                 },
             }
+        }
+        if direct_reuse {
+            recycle_body(mut m, take body)
         }
         engine.unschedule_stream(mut m.c, mut m.pool, id)
         match take ending {
@@ -2910,10 +3119,12 @@ fn run_machine[S: shareable + send](
     inbox: Receiver[Inbox],
 ) -> Result[(), Error] waits {
     let mut t = now(m)
+    m.now_ns = t
     loop {
         if m.answered {
             m.answered = false
             t = now(m)
+            m.now_ns = t
             expire_streams(mut m, t)
         }
         on_time(mut m, t)?
@@ -2958,6 +3169,7 @@ fn run_machine[S: shareable + send](
             }
         }
         t = now(m)
+        m.now_ns = t
         m.fed = 0
         expire_streams(mut m, t)
         let mut left = TURN_COMMANDS
@@ -2973,6 +3185,7 @@ fn run_machine[S: shareable + send](
                     answered = true
                     give_way(mut m)
                     t = now(m)
+                    m.now_ns = t
                     expire_streams(mut m, t)
                 },
                 Error(Empty) => {
@@ -3228,6 +3441,10 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
     let window = stream_window(o)
     let body_share = body_charge(o)
     let handler_share = handler_charge(o)
+    let reuses_replies = match serving {
+        Some(Serving(handler: Handler(answer: Some(Into(..)), ..), ..)) => true,
+        _ => false,
+    }
     let mut m = Machine(
         failures: take failures,
         dropped: 0,
@@ -3256,6 +3473,13 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
         streams: list.new(),
         handlers: list.new(),
         direct: 0,
+        reuses_replies,
+        free_heads: list.new(),
+        free_bodies: list.new(),
+        reply_cell: None,
+        now_ns: t,
+        date_until: 0,
+        date_cache: hpack.date_cache(),
         answered: false,
         handler_slots,
         lender: take lender,

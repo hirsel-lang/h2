@@ -13,8 +13,15 @@ pub opaque type Fields: send {
 type Span: key {
     name_end: u64,
     value_end: u64,
-    sensitive: bool
+    sensitive: bool,
+    hint: u8
 }
+
+const HINT_NONE: u8 = 0
+
+const HINT_NAME_BASE: u8 = 128
+
+const POS_CACHE_LEN: u64 = 8
 
 /// RFC 7541 §4.1: a field's size is its name and value lengths plus 32.
 pub const FIELD_OVERHEAD: u64 = 32
@@ -47,9 +54,24 @@ pub fn fields_fit(f: Fields, byte_room: u64, n_fields: u64) -> bool {
     list.capacity(f.buf) >= byte_room && list.capacity(f.spans) >= n_fields
 }
 
+pkg fn fields_within(f: Fields, max_bytes: u64, max_spans: u64) -> bool noalloc {
+    let bc = list.capacity(f.buf)
+    let sc = list.capacity(f.spans)
+    (bc > 0 || sc > 0) && bc <= max_bytes && sc <= max_spans
+}
+
 pub fn clear(mut f: Fields) noalloc {
     list.clear(mut f.buf)
     list.clear(mut f.spans)
+}
+
+fn push_decimal(mut out: Bytes, n: u64) {
+    let mut digits: Inline[u8, 64] = [0; 64]
+    let start = int.radix_digits(n, 10, mut digits)
+    if !bytebuf.append_inline(mut out, digits, start, 64) {
+        list.reserve(mut out, 64 - start)
+        let _ = bytebuf.append_inline(mut out, digits, start, 64)
+    }
 }
 
 /// Appends one field. Grows the caller's Fields when it is full.
@@ -57,7 +79,187 @@ pub fn push(mut f: Fields, nm: Bytes, val: Bytes, secret: bool) {
     list.append(mut f.buf, nm)
     let name_end = list.len(f.buf)
     list.append(mut f.buf, val)
-    list.push(mut f.spans, Span(name_end, value_end: list.len(f.buf), sensitive: secret))
+    list.push(
+        mut f.spans,
+        Span(name_end, value_end: list.len(f.buf), sensitive: secret, hint: HINT_NONE),
+    )
+}
+
+/// Appends `:status` formatted in base 10 without intermediate allocation.
+pub fn push_status(mut f: Fields, status: u16) {
+    let text = string.as_bytes(STATIC_TEXT)
+    let exact: u8 = match status {
+        200 => 8,
+        204 => 9,
+        206 => 10,
+        304 => 11,
+        400 => 12,
+        404 => 13,
+        500 => 14,
+        _ => 0,
+    }
+    if exact != 0 {
+        let (na_u16, nl_u8, _, vl_u8) = STATIC_ENTRIES[int.widen(exact) - 1]
+        let na: u64 = int.widen(na_u16)
+        let nl: u64 = int.widen(nl_u8)
+        let vl: u64 = int.widen(vl_u8)
+        let base = list.len(f.buf)
+        list.append(mut f.buf, list.slice(text, na, na + nl + vl))
+        list.push(
+            mut f.spans,
+            Span(name_end: base + nl, value_end: base + nl + vl, sensitive: false, hint: exact),
+        )
+        return
+    }
+    let base = list.len(f.buf)
+    list.append(mut f.buf, list.slice(text, 76, 83))
+    let name_end = base + 7
+    push_decimal(mut f.buf, int.widen(status))
+    list.push(
+        mut f.spans,
+        Span(name_end, value_end: list.len(f.buf), sensitive: false, hint: HINT_NAME_BASE + 8),
+    )
+}
+
+/// Appends `content-length` formatted in base 10 without intermediate allocation.
+pub fn push_content_length(mut f: Fields, len: u64) {
+    let text = string.as_bytes(STATIC_TEXT)
+    let base = list.len(f.buf)
+    list.append(mut f.buf, list.slice(text, 334, 348))
+    let name_end = base + 14
+    push_decimal(mut f.buf, len)
+    list.push(
+        mut f.spans,
+        Span(name_end, value_end: list.len(f.buf), sensitive: false, hint: HINT_NAME_BASE + 28),
+    )
+}
+
+/// One formatted RFC 9110 IMF-fixdate value, cached by Unix second.
+pub opaque type DateCache: send + key {
+    valid: bool,
+    second: u64,
+    data: Inline[u8, 29]
+}
+
+/// An empty date cache with no cached timestamp.
+pub fn date_cache() -> DateCache noalloc {
+    DateCache(valid: false, second: 0, data: [0; 29])
+}
+
+fn write_two(mut out: Inline[u8, 29], at: u64, n: u8) noalloc {
+    out[at] = b'0' + n / 10
+    out[at + 1] = b'0' + n % 10
+}
+
+fn write_four(mut out: Inline[u8, 29], at: u64, n: u16) noalloc {
+    out[at] = b'0' + int.narrow(n / 1000)
+    out[at + 1] = b'0' + int.narrow(n / 100 % 10)
+    out[at + 2] = b'0' + int.narrow(n / 10 % 10)
+    out[at + 3] = b'0' + int.narrow(n % 10)
+}
+
+fn write_three(mut out: Inline[u8, 29], at: u64, s: String) noalloc {
+    let b = string.as_bytes(s)
+    out[at] = b[0]
+    out[at + 1] = b[1]
+    out[at + 2] = b[2]
+}
+
+/// Refreshes cache with the IMF-fixdate for wall_ms (milliseconds since the Unix epoch) when
+/// the Unix second changes. Returns false without modifying cache when wall_ms is outside
+/// std.time's timestamp range.
+pub fn refresh_date_ms(mut cache: DateCache, wall_ms: u64) -> bool noalloc {
+    let sec = wall_ms / 1000
+    if cache.valid && cache.second == sec {
+        return true
+    }
+    let Some(stamp) = std.time.from_unix_ms(wall_ms) else {
+        return false
+    }
+    let Some(c) = std.time.civil(stamp, 0) else {
+        return false
+    }
+    let d = std.time.date_of(c)
+    let mut data: Inline[u8, 29] = [0; 29]
+    write_three(
+        mut data,
+        0,
+        match std.time.weekday(d) {
+            Monday => "Mon",
+            Tuesday => "Tue",
+            Wednesday => "Wed",
+            Thursday => "Thu",
+            Friday => "Fri",
+            Saturday => "Sat",
+            Sunday => "Sun",
+        },
+    )
+    data[3] = b','
+    data[4] = b' '
+    write_two(mut data, 5, std.time.day(d))
+    data[7] = b' '
+    write_three(
+        mut data,
+        8,
+        match std.time.month(d) {
+            1 => "Jan",
+            2 => "Feb",
+            3 => "Mar",
+            4 => "Apr",
+            5 => "May",
+            6 => "Jun",
+            7 => "Jul",
+            8 => "Aug",
+            9 => "Sep",
+            10 => "Oct",
+            11 => "Nov",
+            _ => "Dec",
+        },
+    )
+    data[11] = b' '
+    write_four(mut data, 12, std.time.year(d))
+    data[16] = b' '
+    write_two(mut data, 17, std.time.hour(c))
+    data[19] = b':'
+    write_two(mut data, 20, std.time.minute(c))
+    data[22] = b':'
+    write_two(mut data, 23, std.time.second(c))
+    data[25] = b' '
+    write_three(mut data, 26, "GMT")
+    cache.data = data
+    cache.second = sec
+    cache.valid = true
+    true
+}
+
+/// Appends `date` and the cached IMF-fixdate value to f. Returns false without modifying f
+/// when cache holds no valid timestamp.
+pub fn push_date(mut f: Fields, cache: DateCache) -> bool {
+    if !cache.valid {
+        return false
+    }
+    let text = string.as_bytes(STATIC_TEXT)
+    let base = list.len(f.buf)
+    if list.capacity(f.buf) - base < 33 {
+        list.reserve(mut f.buf, 33)
+    }
+    list.append(mut f.buf, list.slice(text, 395, 399))
+    let name_end = base + 4
+    let _ = bytebuf.append_inline(mut f.buf, cache.data, 0, 29)
+    list.push(
+        mut f.spans,
+        Span(name_end, value_end: base + 33, sensitive: false, hint: HINT_NAME_BASE + 33),
+    )
+    true
+}
+
+/// Refreshes cache for wall_ms (milliseconds since the Unix epoch) and appends `date` to f.
+/// Returns false without modifying f or cache when wall_ms is outside std.time's range.
+pub fn push_date_ms(mut f: Fields, mut cache: DateCache, wall_ms: u64) -> bool {
+    if !refresh_date_ms(mut cache, wall_ms) {
+        return false
+    }
+    push_date(mut f, cache)
 }
 
 pub fn count(f: Fields) -> u64 noalloc {
@@ -354,7 +556,7 @@ fn set_max(mut t: Table, max: u64) {
 }
 
 /// The entry at dynamic index d, 0 the newest. Requires d < t.count.
-fn entry(t: Table, d: u64) -> Entry {
+fn entry(t: Table, d: u64) -> Entry noalloc {
     let n = list.len(t.entries)
     t.entries[(t.head + t.count - 1 - d) % n]
 }
@@ -369,7 +571,7 @@ fn ring_append(t: Table, at: u64, len: u64, mut out: Bytes) {
     }
 }
 
-fn ring_equal(t: Table, at: u64, len: u64, b: Bytes) -> bool {
+fn ring_equal(t: Table, at: u64, len: u64, b: Bytes) -> bool noalloc {
     if list.len(b) != len {
         return false
     }
@@ -431,11 +633,26 @@ fn insert(mut t: Table, nm: Bytes, val: Bytes) {
     t.size += esize
 }
 
-fn value_at(t: Table, e: Entry) -> u64 {
+fn value_at(t: Table, e: Entry) -> u64 noalloc {
     let r = list.len(t.ring)
     let a: u64 = int.widen(e.at)
     let n: u64 = int.widen(e.name_len)
     (a + n) % r
+}
+
+fn entry_matches(t: Table, d: u64, buf: Bytes, fstart: u64, nlen: u64, vlen: u64) -> bool noalloc {
+    let x = entry(t, d)
+    if int.widen(x.name_len) != nlen || int.widen(x.value_len) != vlen {
+        return false
+    }
+    let at: u64 = int.widen(x.at)
+    let total = nlen + vlen
+    let r = list.len(t.ring)
+    if at + total <= r {
+        return list.slice(t.ring, at, at + total) == list.slice(buf, fstart, fstart + total)
+    }
+    ring_equal(t, at, nlen, list.slice(buf, fstart, fstart + nlen))
+        && ring_equal(t, value_at(t, x), vlen, list.slice(buf, fstart + nlen, fstart + total))
 }
 
 pub type HpackError: key =
@@ -634,6 +851,7 @@ pub fn decode_with(
                             name_end: start + nlen,
                             value_end: start + field_len,
                             sensitive: false,
+                            hint: int.narrow(index),
                         ),
                     )
                 } else {
@@ -656,6 +874,7 @@ pub fn decode_with(
                             name_end: start + nlen,
                             value_end: start + field_len,
                             sensitive: false,
+                            hint: HINT_NONE,
                         ),
                     )
                 } else {
@@ -802,14 +1021,18 @@ fn find_name(e: Encoder, h: u64, nm: Bytes) -> Option[u64] {
 
 /// An HPACK encoder. effective is min(peer maximum, table storage); signaled is the
 /// maximum the peer's decoder last learned from us, and low the smallest effective value
-/// since then.
+/// since then. inserted counts dynamic insertions (1-based sequence numbers); pos_seq
+/// caches the last matched dynamic entry's sequence number for the first POS_CACHE_LEN
+/// positions in a header block.
 pub opaque type Encoder: send {
     table: Table,
     index: http_wire.field_index.Index,
     storage: u64,
     effective: u64,
     low: u64,
-    signaled: u64
+    signaled: u64,
+    inserted: u64,
+    pos_seq: Inline[u64, 8]
 }
 
 /// An encoder with table storage up to table_max bytes, allocated lazily on first dynamic
@@ -828,6 +1051,8 @@ pub fn encoder(table_max: u64) -> Encoder {
         effective,
         low: effective,
         signaled: 4096,
+        inserted: 0,
+        pos_seq: [0u64; 8],
     )
 }
 
@@ -913,20 +1138,66 @@ fn write_updates(mut e: Encoder, mut out: Bytes) {
     trim_index(mut e)
 }
 
+fn write_indexed(idx: u64, mut out: Bytes) {
+    if idx < 127 {
+        list.push(mut out, 0x80 | int.narrow(idx))
+    } else {
+        http_wire.field_coding.write_prefixed(idx, 7, 0x80, mut out)
+    }
+}
+
 /// Appends f as one header block. Policy, per field in order: sensitive is a literal never
 /// indexed, with an indexed name when one matches; an exact match is indexed; an entry
 /// that fits the table is a literal with incremental indexing; anything else a literal
 /// without indexing. Strings are Huffman-coded unless that is longer.
 pub fn encode(mut e: Encoder, f: Fields, mut out: Bytes) {
     write_updates(mut e, mut out)
-    for i in 0u64 .. count(f) {
-        let n = name(f, i)
-        let v = value(f, i)
-        let (static_exact, static_name) = find_static(n, v)
-        let secret = sensitive(f, i)
+    let mut fstart: u64 = 0
+    for i in 0u64 .. list.len(f.spans) {
+        let span = f.spans[i]
+        let secret = span.sensitive
+        let hint = span.hint
+        if !secret {
+            if hint > 0 && hint <= 61 {
+                list.push(mut out, 0x80 | hint)
+                fstart = span.value_end
+                continue
+            }
+            if i < POS_CACHE_LEN {
+                let seq = e.pos_seq[i]
+                if seq > 0 {
+                    let d = e.inserted - seq
+                    if d < e.table.count
+                        && entry_matches(
+                            e.table,
+                            d,
+                            f.buf,
+                            fstart,
+                            span.name_end - fstart,
+                            span.value_end - span.name_end,
+                        ) {
+                        write_indexed(STATIC_COUNT + 1 + d, mut out)
+                        fstart = span.value_end
+                        continue
+                    }
+                }
+            }
+        }
+        let n = list.slice(f.buf, fstart, span.name_end)
+        let v = list.slice(f.buf, span.name_end, span.value_end)
+        fstart = span.value_end
+        let (static_exact, static_name): (Option[u64], Option[u64]) = if hint == HINT_NONE {
+            find_static(n, v)
+        } else if hint <= 61 {
+            let k: u64 = int.widen(hint)
+            (Some(k), Some(k))
+        } else {
+            let k: u64 = int.widen(hint - HINT_NAME_BASE)
+            (None, Some(k))
+        }
         if !secret {
             if let Some(k) = static_exact {
-                http_wire.field_coding.write_prefixed(k, 7, 0x80, mut out)
+                list.push(mut out, 0x80 | int.narrow(k))
                 continue
             }
         }
@@ -934,7 +1205,10 @@ pub fn encode(mut e: Encoder, f: Fields, mut out: Bytes) {
         let field_hash = http_wire.field_index.hash(name_hash, v)
         if !secret {
             if let Some(d) = find_field(e, field_hash, n, v) {
-                http_wire.field_coding.write_prefixed(STATIC_COUNT + 1 + d, 7, 0x80, mut out)
+                if i < POS_CACHE_LEN {
+                    e.pos_seq[i] = e.inserted - d
+                }
+                write_indexed(STATIC_COUNT + 1 + d, mut out)
                 continue
             }
         }
@@ -964,6 +1238,10 @@ pub fn encode(mut e: Encoder, f: Fields, mut out: Bytes) {
         if fits {
             insert(mut e.table, n, v)
             file_newest(mut e, name_hash, field_hash)
+            e.inserted += 1
+            if i < POS_CACHE_LEN {
+                e.pos_seq[i] = e.inserted
+            }
         }
     }
 }

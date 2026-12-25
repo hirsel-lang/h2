@@ -52,6 +52,7 @@ jobs:
         hirsel.ai/h2@6/conn/deadline_after_data_discards_queued_writes_and_sends_grpc_trailers
         hirsel.ai/h2@6/conn/deadline_before_head_sends_grpc_trailers_only
         hirsel.ai/h2@6/conn/default_options_fund_every_advertised_stream
+        hirsel.ai/h2@6/conn/direct_into_reuses_buffers_falls_back_isolates_faults_and_slims_when_idle
         hirsel.ai/h2@6/conn/early_stream_ends_cancel_handlers_waiting_outside_stream_io
         hirsel.ai/h2@6/conn/goaway_is_flushed_while_peer_is_blocked_writing_a_reset_flood
         hirsel.ai/h2@6/conn/one_way_black_hole_honors_deadline_keeps_reverse_and_concurrent_streams_and_recovers
@@ -110,6 +111,7 @@ jobs:
         hirsel.ai/h2@6/laws/hpack_encode_decode_agree_under_table_changes
         hirsel.ai/h2@6/laws/hpack_indexed_dynamic_wrap_and_overflow
         hirsel.ai/h2@6/laws/hpack_refuses_desyncing_blocks
+        hirsel.ai/h2@6/laws/hpack_response_helpers_and_encoder_cache_match_reference
         hirsel.ai/h2@6/laws/hpack_static_lookup_parity_all_entries_and_misses
         hirsel.ai/h2@6/laws/hpack_test_case_stories_decode_to_upstream_header_lists
         hirsel.ai/h2@6/laws/rfc7541_c2_literal_fields_decode
@@ -135,7 +137,7 @@ jobs:
         hirsel.ai/h2_server@2/h2_server/uploads_a_small_server_cannot_hold_are_refused_unprocessed_and_the_rest_finish
         hirsel.ai/h2_server@2/h2_server/widened_room_is_back_when_the_handler_ends
         hirsel.ai/h2_server@2/h2_server/widened_room_is_capped_and_never_keeps_other_connections_out
-      floors: '{". --grant Tasks --grant Net --grant Clock": 89, "server --grant Tasks --grant Cores=2 --grant Net --grant Clock": 16}'
+      floors: '{". --grant Tasks --grant Net --grant Clock": 91, "server --grant Tasks --grant Cores=2 --grant Net --grant Clock": 16}'
 
   # What hirsel add asks for: h2 alone must never need Cores or Stderr.
   released-toolchain:

@@ -4985,3 +4985,477 @@ fn tls_inline_flush_and_writer_handoff_preserve_frames_without_stalling(
     run_tls_flush_case(tasks, n, clock, true, true)?;
     run_tls_flush_case(tasks, n, clock, false, false)
 }
+
+fn direct_into_answer(
+    _clock: Clock,
+    req: hpack.Fields,
+    date: hpack.DateCache,
+    mut out: Reply,
+) -> bool {
+    let Some(i) = hpack.find(req, string.as_bytes(":path")) else {
+        return false
+    }
+    let path = hpack.value(req, i)
+    if path == b"/fallback" {
+        // Deliberately dirty the lent buffers before declining; conn must clear before reuse.
+        hpack.push(mut out.head, string.as_bytes("x-dirty"), string.as_bytes("stale"), false)
+        list.append(mut out.body, string.as_bytes("dirty-fallback-bytes"))
+        return false
+    }
+    if path == b"/fail" {
+        hpack.push(mut out.head, string.as_bytes("x-dirty"), string.as_bytes("panic"), false)
+        list.append(mut out.body, string.as_bytes("dirty-panic-bytes"))
+        core.fail("direct_into trap")
+    }
+    if path == b"/steps" {
+        let mut n: u64 = 0
+        loop {
+            n += 1
+        }
+    }
+    if path == b"/bytes" {
+        hpack.push(mut out.head, string.as_bytes("x-dirty"), string.as_bytes("oom"), false)
+        let mut huge: Bytes = list.with_capacity(262144)
+        list.append(mut out.body, huge)
+        return true
+    }
+    if path == b"/headless" {
+        hpack.push(mut out.head, string.as_bytes("x-no-status"), string.as_bytes("1"), false)
+        return true
+    }
+    if path == b"/length" {
+        hpack.push_status(mut out.head, 200)
+        hpack.push_content_length(mut out.head, 5)
+        list.append(mut out.body, string.as_bytes("ab"))
+        return true
+    }
+    if path == b"/empty" {
+        hpack.push_status(mut out.head, 204)
+        let _ = hpack.push_date(mut out.head, date)
+        return true
+    }
+    if path == b"/small" {
+        list.append(mut out.body, string.as_bytes("ok-small"))
+        hpack.push_status(mut out.head, 200)
+        let _ = hpack.push_date(mut out.head, date)
+        hpack.push_content_length(mut out.head, list.len(out.body))
+        return true
+    }
+    if path == b"/created" {
+        list.append(mut out.body, string.as_bytes("created-201"))
+        hpack.push_status(mut out.head, 201)
+        let _ = hpack.push_date(mut out.head, date)
+        hpack.push_content_length(mut out.head, list.len(out.body))
+        return true
+    }
+    if path == b"/window" {
+        list.append(mut out.body, string.as_bytes("sentqueued output"))
+        hpack.push_status(mut out.head, 200)
+        let _ = hpack.push_date(mut out.head, date)
+        hpack.push_content_length(mut out.head, list.len(out.body))
+        return true
+    }
+    if path == b"/big" {
+        // Larger than KEPT_BODY_BYTES (4096) so it exercises non-pooled oversized bodies.
+        list.fill(mut out.body, 5000, b'B')
+        hpack.push_status(mut out.head, 200)
+        let _ = hpack.push_date(mut out.head, date)
+        hpack.push_content_length(mut out.head, list.len(out.body))
+        return true
+    }
+    false
+}
+
+fn direct_into_fallback(_clock: Clock, take s: Stream) waits {
+    loop {
+        match next(s) {
+            Ok(Head(_, true)) | Ok(Body(_, true)) | Ok(Tail(_)) => break,
+            Ok(_) => {},
+            Error(_) => return,
+        }
+    }
+    let mut head = result.unwrap(hpack.fields(64, 2))
+    hpack.push_status(mut head, 202)
+    let _ = respond(s, head, true)
+}
+
+fn read_headers_decoded(
+    mut r: ReadHalf,
+    mut d: hpack.Decoder,
+    stream: u32,
+    want_end: bool,
+) -> Result[hpack.Fields, String] waits {
+    let f = await_frame(mut r, 1, stream)?
+    if (f.flags & 1 != 0) != want_end {
+        return Error("unexpected END_STREAM on HEADERS")
+    }
+    let mut out = result.unwrap(hpack.fields(512, 16))
+    if hpack.decode(mut d, f.payload, 0, list.len(f.payload), 65536, mut out) != Ok(Whole) {
+        return Error("failed to decode HEADERS")
+    }
+    Ok(take out)
+}
+
+fn read_stream_body(mut r: ReadHalf, stream: u32) -> Result[Bytes, String] waits {
+    let mut body: Bytes = list.new()
+    loop {
+        let f = await_frame(mut r, 0, stream)?
+        list.append(mut body, f.payload)
+        if f.flags & 1 != 0 {
+            return Ok(take body)
+        }
+    }
+}
+
+fn expect_header_value(fields: hpack.Fields, nm: Bytes, want: Bytes) -> Result[(), String] {
+    let Some(i) = hpack.find(fields, nm) else {
+        return Error("missing expected header")
+    }
+    if hpack.value(fields, i) != want {
+        return Error("header value mismatch")
+    }
+    Ok(())
+}
+
+// Class-level law for direct_into: verifies lent buffer reuse across bursts and oversized
+// bodies with zero leftover bytes, flow-control backpressure & RST_STREAM recycling, clean
+// fallback & fault isolation (fail/steps/budget/invalid reply), DateCache rollover across
+// virtual clock second boundaries, and slim() releasing pooled buffers when idle.
+@test
+fn direct_into_reuses_buffers_falls_back_isolates_faults_and_slims_when_idle(
+    tasks: Tasks,
+    net_cap: Net,
+) -> Result[(), String] waits {
+    // 1735140000500 ms == Wed, 25 Dec 2024 15:20:00.500 GMT.
+    let start_wall_ms: u64 = 1735140000500
+    let (take initial, clock) = std.sim.world.new(11, 0, start_wall_ms)
+    let mut world = take initial
+    let plan = std.sim.world.detach(mut world)
+    let (n, take port) = provide.net(bytes 4096)
+    let config = std.sim.net.Config(queue_bytes: 16, fragment_bytes: 3, latency_ns: 0)
+    let link = task.spawn(
+        tasks,
+        bytes 4194304,
+        LawLink(port: take port, tasks, net: n, clock, plan: take plan, config),
+        law_network,
+    )
+    let (take listener, addr) = listen_law(n)?
+    let (
+        take failures,
+        take reported,
+    ): (
+        core.Client[HandlerFailure],
+        core.Inbox[HandlerFailure],
+    ) = result.unwrap(conn.new(8, bytes 0))
+    let mut o = options()
+    o.max_concurrent_streams = Some(8)
+    o.on_handler_failure = grpc_internal()
+    let job = ServeJob(
+        listener: take listener,
+        clock,
+        tasks,
+        o: take o,
+        handler: direct_into(direct_into_answer, 4096, direct_into_fallback),
+    )
+    let server = task.spawn(tasks, bytes 4194304, (take job, Some(take failures)), serve_reported)
+    let Ok(take socket) = host.connect(n, addr, Never) else {
+        return Error("direct_into client could not connect")
+    }
+    let (take r, take w) = net.split(take socket)
+    let mut reader = take r
+    let mut writer = take w
+    let mut dec = hpack.decoder(4096)
+
+    // Phase 1: concurrent burst (> PART_STREAMS and > KEPT_REPLIES) mixing statuses, empty,
+    // small, oversized (> 4096 B), dirty fallback, and body request, at wall second 0.
+    let date0 = b"Wed, 25 Dec 2024 15:20:00 GMT"
+    let mut start = client_preface()
+    list.append(mut start, raw_frame(4, 0, 0, b""))
+    list.append(mut start, raw_frame(4, 1, 0, b""))
+    list.append(mut start, ask_path(1, b"/small", true))
+    list.append(mut start, ask_path(3, b"/created", true))
+    list.append(mut start, ask_path(5, b"/empty", true))
+    list.append(mut start, ask_path(7, b"/big", true))
+    list.append(mut start, ask_path(9, b"/fallback", true))
+    list.append(mut start, ask_path(11, b"/small", true))
+    result.unwrap(put(mut writer, start))
+
+    let mut got_h1 = false
+    let mut got_h3 = false
+    let mut got_h5 = false
+    let mut got_h7 = false
+    let mut got_h9 = false
+    let mut got_h11 = false
+    let mut done_1 = false
+    let mut done_3 = false
+    let mut done_5 = false
+    let mut done_7 = false
+    let mut done_9 = false
+    let mut done_11 = false
+    let mut b1: Bytes = list.new()
+    let mut b3: Bytes = list.new()
+    let mut b7: Bytes = list.new()
+    let mut b11: Bytes = list.new()
+    while !(done_1 && done_3 && done_5 && done_7 && done_9 && done_11) {
+        let Ok(take f) = read_frame(mut reader) else {
+            return Error("peer closed during direct_into phase 1 burst")
+        }
+        if f.kind == 1 {
+            let mut h = result.unwrap(hpack.fields(512, 16))
+            if hpack.decode(mut dec, f.payload, 0, list.len(f.payload), 65536, mut h) != Ok(Whole) {
+                return Error("failed to decode phase 1 HEADERS")
+            }
+            let ended = f.flags & 1 != 0
+            if f.stream == 1 {
+                expect_header_value(h, b":status", b"200")?
+                expect_header_value(h, b"date", date0)?
+                expect_header_value(h, b"content-length", b"8")?
+                if hpack.count(h) != 3 || ended {
+                    return Error("stream 1 headers mismatch")
+                }
+                got_h1 = true
+            } else if f.stream == 3 {
+                expect_header_value(h, b":status", b"201")?
+                expect_header_value(h, b"date", date0)?
+                expect_header_value(h, b"content-length", b"11")?
+                if hpack.count(h) != 3 || ended {
+                    return Error("stream 3 headers mismatch")
+                }
+                got_h3 = true
+            } else if f.stream == 5 {
+                expect_header_value(h, b":status", b"204")?
+                expect_header_value(h, b"date", date0)?
+                if hpack.count(h) != 2 || !ended {
+                    return Error("stream 5 had stale headers")
+                }
+                got_h5 = true
+                done_5 = true
+            } else if f.stream == 7 {
+                expect_header_value(h, b":status", b"200")?
+                expect_header_value(h, b"content-length", b"5000")?
+                if ended {
+                    return Error("stream 7 ended without body")
+                }
+                got_h7 = true
+            } else if f.stream == 9 {
+                expect_header_value(h, b":status", b"202")?
+                if !ended {
+                    return Error("stream 9 fallback did not end on head")
+                }
+                got_h9 = true
+                done_9 = true
+            } else if f.stream == 11 {
+                expect_header_value(h, b":status", b"200")?
+                expect_header_value(h, b"date", date0)?
+                expect_header_value(h, b"content-length", b"8")?
+                if hpack.count(h) != 3 || ended {
+                    return Error("stream 11 had dirty leftover headers from fallback")
+                }
+                got_h11 = true
+            } else {
+                return Error("unexpected HEADERS stream in phase 1")
+            }
+        } else if f.kind == 0 {
+            let ended = f.flags & 1 != 0
+            if f.stream == 1 {
+                list.append(mut b1, f.payload)
+                if ended {
+                    done_1 = true
+                }
+            } else if f.stream == 3 {
+                list.append(mut b3, f.payload)
+                if ended {
+                    done_3 = true
+                }
+            } else if f.stream == 7 {
+                list.append(mut b7, f.payload)
+                if ended {
+                    done_7 = true
+                }
+            } else if f.stream == 11 {
+                list.append(mut b11, f.payload)
+                if ended {
+                    done_11 = true
+                }
+            } else {
+                return Error("unexpected DATA stream in phase 1")
+            }
+        }
+    }
+    let mut want_big: Bytes = list.new()
+    list.fill(mut want_big, 5000, b'B')
+    if !(got_h1 && got_h3 && got_h5 && got_h7 && got_h9 && got_h11)
+        || b1 != b"ok-small"
+        || b3 != b"created-201"
+        || b7 != want_big
+        || b11 != b"ok-small" {
+        return Error("phase 1 body or header completeness mismatch")
+    }
+
+    // Request with body goes to run even on a direct_into path.
+    let mut with_body = ask_path(13, b"/small", false)
+    list.append(mut with_body, raw_frame(0, 1, 13, b"req-body"))
+    result.unwrap(put(mut writer, with_body))
+    let h13 = read_headers_decoded(mut reader, mut dec, 13, true)?
+    expect_header_value(h13, b":status", b"202")?
+
+    // Phase 2: fault isolation (fail, steps, budget, headless, length mismatch) must report
+    // failures, keep the connection healthy, and leave pooled buffers uncorrupted.
+    let fault_cases: Inline[
+        (u32, Bytes, Option[FailureReason]),
+        5,
+    ] = [
+        (15, b"/fail", Some(Application)),
+        (19, b"/steps", Some(Steps)),
+        (23, b"/bytes", Some(Budget)),
+        (27, b"/headless", None),
+        (31, b"/length", None),
+    ]
+    for (sid, fpath, want_reason) in fault_cases {
+        result.unwrap(put(mut writer, ask_path(sid, fpath, true)))
+        if fpath == b"/length" {
+            let hl = read_headers_decoded(mut reader, mut dec, sid, false)?
+            expect_header_value(hl, b":status", b"200")?
+            let reset = await_frame(mut reader, 3, sid)?
+            if get_u32(reset.payload, 0) != 2 {
+                return Error("direct_into /length was not reset with INTERNAL_ERROR")
+            }
+        } else {
+            let hf = read_headers_decoded(mut reader, mut dec, sid, true)?
+            expect_header_value(hf, b"grpc-status", b"13")?
+        }
+        if let Some(want) = want_reason {
+            let Ok(rep) = conn.receive(reported) else {
+                return Error("direct_into failure went unreported")
+            }
+            if rep.reason != want {
+                return Error("direct_into failure reported wrong reason")
+            }
+        }
+        // Immediately verify next direct_into reply is clean (zero leftover dirty headers/body).
+        let check_id = sid + 2
+        result.unwrap(put(mut writer, ask_path(check_id, b"/small", true)))
+        let hc = read_headers_decoded(mut reader, mut dec, check_id, false)?
+        expect_header_value(hc, b":status", b"200")?
+        expect_header_value(hc, b"content-length", b"8")?
+        if hpack.count(hc) != 3 || read_stream_body(mut reader, check_id)? != b"ok-small" {
+            return Error("pooled buffer corrupted after fault")
+        }
+    }
+
+    // Phase 3: flow-control backpressure (INITIAL_WINDOW_SIZE = 4) + RST_STREAM on stalled
+    // direct_into stream + WINDOW_UPDATE resuming sibling stream.
+    let mut win_reqs = raw_frame(4, 0, 0, b"\x00\x04\x00\x00\x00\x04")
+    list.append(mut win_reqs, ask_path(35, b"/window", true))
+    list.append(mut win_reqs, ask_path(37, b"/window", true))
+    result.unwrap(put(mut writer, win_reqs))
+    let _ = read_headers_decoded(mut reader, mut dec, 35, false)?
+    expect_data(mut reader, 35, b"sent", false)?
+    let _ = read_headers_decoded(mut reader, mut dec, 37, false)?
+    expect_data(mut reader, 37, b"sent", false)?
+    // Reset 35 while its body is mid-flight, then open 37's window and run another reply.
+    let mut resume = raw_frame(3, 0, 35, b"\x00\x00\x00\x08")
+    list.append(mut resume, raw_frame(8, 0, 37, b"\x00\x00\x00\x40"))
+    list.append(mut resume, ask_path(39, b"/empty", true))
+    result.unwrap(put(mut writer, resume))
+    expect_data(mut reader, 37, b"queued output", true)?
+    let h39 = read_headers_decoded(mut reader, mut dec, 39, true)?
+    expect_header_value(h39, b":status", b"204")?
+
+    // Restore wide window for Phase 4.
+    result.unwrap(put(mut writer, raw_frame(4, 0, 0, b"\x00\x04\x00\x01\x00\x00")))
+
+    // Phase 4: idle slim() must free free_heads/free_bodies/reply_cell so the connection leaves
+    // no timer, and a subsequent request after slim() still works cleanly.
+    let ticker = task.spawn(tasks, bytes 65536, (take world, 60), law_clock_stops)
+    let Ok(true) = task.join(take ticker) else {
+        return Error("idle direct_into connection kept timers alive (slim missed pooled buffers)")
+    }
+    result.unwrap(put(mut writer, ask_path(41, b"/small", true)))
+    let h41 = read_headers_decoded(mut reader, mut dec, 41, false)?
+    expect_header_value(h41, b":status", b"200")?
+    expect_header_value(h41, b"date", date0)?
+    expect_header_value(h41, b"content-length", b"8")?
+    if hpack.count(h41) != 3 || read_stream_body(mut reader, 41)? != b"ok-small" {
+        return Error("post-slim direct_into reply mismatch")
+    }
+
+    let _ = (take reader, take writer)
+    let _ = task.join(take server)
+    let _ = take link
+
+    // Phase 5: controlled virtual clock (ClockHand) verifies exact 1-second DateCache caching,
+    // rollover at exact date_until boundary, invalid out-of-range wall_ms omission, and recovery.
+    let (vclock, take raw_hand) = provide.clock(0, 1735140000500)
+    let mut hand = take raw_hand
+    let (take listener2, addr2) = listen_law(net_cap)?
+    let mut o2 = options()
+    o2.max_concurrent_streams = Some(4)
+    let server2 = task.spawn(
+        tasks,
+        bytes o2.task_bytes,
+        ServeJob(
+            listener: take listener2,
+            clock: vclock,
+            tasks,
+            o: take o2,
+            handler: direct_into(direct_into_answer, 4096, direct_into_fallback),
+        ),
+        serve_one,
+    )
+    let Ok(take sock2) = host.connect(net_cap, addr2, Never) else {
+        return Error("phase 5 client connect failed")
+    }
+    let (take r2, take w2) = net.split(take sock2)
+    let mut reader2 = take r2
+    let mut writer2 = take w2
+    let mut dec2 = hpack.decoder(4096)
+    let mut p5 = client_preface()
+    list.append(mut p5, raw_frame(4, 0, 0, b""))
+    list.append(mut p5, raw_frame(4, 1, 0, b""))
+    list.append(mut p5, ask_path(1, b"/empty", true))
+    result.unwrap(put(mut writer2, p5))
+    let ph1 = read_headers_decoded(mut reader2, mut dec2, 1, true)?
+    expect_header_value(ph1, b"date", b"Wed, 25 Dec 2024 15:20:00 GMT")?
+
+    // Still 1 ms before date_until (500_000_000 ns): cache hit retains second 00 even if wall stepped.
+    core.clock.advance_to(mut hand, 499000000)
+    core.clock.set_wall(mut hand, 1735140000999)
+    result.unwrap(put(mut writer2, ask_path(3, b"/empty", true)))
+    let ph3 = read_headers_decoded(mut reader2, mut dec2, 3, true)?
+    expect_header_value(ph3, b"date", b"Wed, 25 Dec 2024 15:20:00 GMT")?
+
+    // Exact date_until boundary (500_000_000 ns): refreshes to second 01.
+    core.clock.advance_to(mut hand, 500000000)
+    core.clock.set_wall(mut hand, 1735140001000)
+    result.unwrap(put(mut writer2, ask_path(5, b"/empty", true)))
+    let ph5 = read_headers_decoded(mut reader2, mut dec2, 5, true)?
+    expect_header_value(ph5, b"date", b"Wed, 25 Dec 2024 15:20:01 GMT")?
+
+    // Next second (1_500_000_000 ns): refreshes to second 02.
+    core.clock.advance_to(mut hand, 1500000000)
+    core.clock.set_wall(mut hand, 1735140002250)
+    result.unwrap(put(mut writer2, ask_path(7, b"/empty", true)))
+    let ph7 = read_headers_decoded(mut reader2, mut dec2, 7, true)?
+    expect_header_value(ph7, b"date", b"Wed, 25 Dec 2024 15:20:02 GMT")?
+
+    // Out-of-range wall_ms clears cached date (omitted rather than stale).
+    core.clock.advance_to(mut hand, 2250000000)
+    core.clock.set_wall(mut hand, 253402300800000)
+    result.unwrap(put(mut writer2, ask_path(9, b"/empty", true)))
+    let ph9 = read_headers_decoded(mut reader2, mut dec2, 9, true)?
+    if option.is_some(hpack.find(ph9, b"date")) {
+        return Error("out-of-range wall_ms emitted a stale date header")
+    }
+
+    // Valid wall_ms after out-of-range recovers cleanly.
+    core.clock.advance_to(mut hand, 3250000000)
+    core.clock.set_wall(mut hand, 1735140005000)
+    result.unwrap(put(mut writer2, ask_path(11, b"/empty", true)))
+    let ph11 = read_headers_decoded(mut reader2, mut dec2, 11, true)?
+    expect_header_value(ph11, b"date", b"Wed, 25 Dec 2024 15:20:05 GMT")?
+
+    let _ = (take reader2, take writer2)
+    let _ = task.join(take server2)
+    Ok(())
+}
