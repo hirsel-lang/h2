@@ -411,6 +411,84 @@ fn check_miss(
     Ok(())
 }
 
+/// RFC 7541 Appendix A, independent of the decoder and its static index hints.
+fn load_static_oracle() -> hpack.Fields {
+    let mut out = result.unwrap(hpack.fields(684, 61))
+    for (
+        name,
+        value,
+    ) in [
+        (b":authority", b""),
+        (b":method", b"GET"),
+        (b":method", b"POST"),
+        (b":path", b"/"),
+        (b":path", b"/index.html"),
+        (b":scheme", b"http"),
+        (b":scheme", b"https"),
+        (b":status", b"200"),
+        (b":status", b"204"),
+        (b":status", b"206"),
+        (b":status", b"304"),
+        (b":status", b"400"),
+        (b":status", b"404"),
+        (b":status", b"500"),
+        (b"accept-charset", b""),
+        (b"accept-encoding", b"gzip, deflate"),
+    ] {
+        hpack.push(mut out, name, value, false)
+    }
+    for name in [
+        b"accept-language",
+        b"accept-ranges",
+        b"accept",
+        b"access-control-allow-origin",
+        b"age",
+        b"allow",
+        b"authorization",
+        b"cache-control",
+        b"content-disposition",
+        b"content-encoding",
+        b"content-language",
+        b"content-length",
+        b"content-location",
+        b"content-range",
+        b"content-type",
+        b"cookie",
+        b"date",
+        b"etag",
+        b"expect",
+        b"expires",
+        b"from",
+        b"host",
+        b"if-match",
+        b"if-modified-since",
+        b"if-none-match",
+        b"if-range",
+        b"if-unmodified-since",
+        b"last-modified",
+        b"link",
+        b"location",
+        b"max-forwards",
+        b"proxy-authenticate",
+        b"proxy-authorization",
+        b"range",
+        b"referer",
+        b"refresh",
+        b"retry-after",
+        b"server",
+        b"set-cookie",
+        b"strict-transport-security",
+        b"transfer-encoding",
+        b"user-agent",
+        b"vary",
+        b"via",
+        b"www-authenticate",
+    ] {
+        hpack.push(mut out, name, b"", false)
+    }
+    take out
+}
+
 @test
 pub fn hpack_static_lookup_parity_all_entries_and_misses() -> Result[(), String] {
     // Prime a zero-table encoder so subsequent blocks carry no dynamic-table size update.
@@ -424,6 +502,12 @@ pub fn hpack_static_lookup_parity_all_entries_and_misses() -> Result[(), String]
         return fail("prime encoder(0)", "decode failed")
     }
 
+    let appendix = load_static_oracle()
+    let mut encoded: Bytes = list.new()
+    hpack.encode(mut enc, appendix, mut encoded)
+    if list.len(encoded) != 61 {
+        return fail("Appendix A", "expected one indexed byte per field")
+    }
     let mut entry_fields = result.unwrap(hpack.fields(128, 1))
     let mut f = result.unwrap(hpack.fields(128, 1))
     let mut got = result.unwrap(hpack.fields(128, 1))
@@ -431,9 +515,12 @@ pub fn hpack_static_lookup_parity_all_entries_and_misses() -> Result[(), String]
 
     // Every RFC 7541 Appendix A entry (1..=61): exact match, sensitive exact match,
     // and name-only match.
-    for i in 1u64 .. hpack.STATIC_COUNT + 1 {
+    for i in 1u64 .. 62 {
         let mut idx_block: Bytes = list.new()
         let idx_byte: u8 = int.narrow(0x80 | i)
+        if encoded[i - 1] != idx_byte {
+            return fail("Appendix A", "wrong index for a field without a hint")
+        }
         list.push(mut idx_block, idx_byte)
         if hpack.decode(mut dec, idx_block, 0, 1, 65536, mut entry_fields) != Ok(Whole)
             || hpack.count(entry_fields) != 1 {
@@ -441,6 +528,9 @@ pub fn hpack_static_lookup_parity_all_entries_and_misses() -> Result[(), String]
         }
         let nm = hpack.name(entry_fields, 0)
         let val = hpack.value(entry_fields, 0)
+        if nm != hpack.name(appendix, i - 1) || val != hpack.value(appendix, i - 1) {
+            return fail("Appendix A", "indexed field has the wrong name or value")
+        }
 
         // Exact (name, value) match -> single indexed byte 0x80 | i.
         list.clear(mut block)
@@ -766,17 +856,6 @@ fn ref_write_string(s: Bytes, mut out: Bytes) {
         http_wire.field_coding.write_prefixed(list.len(s), 7, 0, mut out)
         list.append(mut out, s)
     }
-}
-
-fn load_static_oracle() -> hpack.Fields {
-    let mut d = hpack.decoder(0)
-    let mut block: Bytes = list.with_capacity(hpack.STATIC_COUNT)
-    for i in 1u64 .. hpack.STATIC_COUNT + 1 {
-        list.push(mut block, int.narrow(0x80 | i))
-    }
-    let mut out = result.unwrap(hpack.fields(1024, hpack.STATIC_COUNT))
-    let _ = result.unwrap(hpack.decode(mut d, block, 0, list.len(block), 65536, mut out))
-    take out
 }
 
 fn ref_encode(mut r: RefEncoder, statics: hpack.Fields, f: hpack.Fields, mut out: Bytes) {
