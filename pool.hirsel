@@ -38,7 +38,7 @@ fn socket_on[S: shareable + send](
     take stop: Receiver[Until],
     take lender: Option[Lender],
 ) -> Result[(), Error] waits {
-    let limits = funded_limits(o, Server, !option.is_some(lender))
+    let limits = funded_limits(o, handler, option.is_none(lender))
     let secured = option.is_some(server)
     let (take r, take w) = match take server {
         None => net.split(take socket),
@@ -294,7 +294,7 @@ fn run_pool[N: cross, S: shareable + send](
     share_server: fn(Option[std.https.Server]) -> Option[std.https.Server],
     run: fn(take SocketJob[S]) waits,
 ) -> Result[(), Error] waits {
-    let _ = funded_limits(o, Server, false)
+    let _ = funded_limits(o, serving.handler, false)
     let budget = int.saturating_add(o.task_bytes, int.saturating_mul(4, o.io_bytes))
     if limits.connections == 0 || limits.connections >= CONNECTIONS_MAX {
         return Error(Closed)

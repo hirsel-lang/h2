@@ -644,7 +644,7 @@ fn serve_echo(take job: EchoServer) -> Result[(), Error] waits {
         Some(take held) => accept_h2(take socket, held, Never)?,
         None => net.split(take socket),
     }
-    let limits = funded_limits(o, Server, true)
+    let limits = funded_limits(o, raw(echo_each), true)
     serve_transport(
         tasks,
         clock,
@@ -1170,7 +1170,7 @@ fn a_burst_past_the_limit_is_refused_whatever_the_reader_budget(
     let mut o = options()
     o.task_bytes = o.task_bytes - 2 * (o.io_bytes - 4096)
     o.io_bytes = 4096
-    let expected = funded_limits(o, Server, true).max_concurrent_streams
+    let expected = funded_limits(o, raw(hold_handler), true).max_concurrent_streams
     let server = task.spawn(
         tasks,
         bytes o.task_bytes,
@@ -2275,6 +2275,117 @@ fn a_reply_made_without_a_task_waits_for_its_window(tasks: Tasks) -> Result[(), 
     Ok(())
 }
 
+fn mixed_fallback(_: Clock, take s: Stream) waits {
+    let Ok(Head(_, true)) = next(s) else {
+        return
+    }
+    let mut head = result.unwrap(hpack.fields(64, 1))
+    hpack.push_status(mut head, 202)
+    let mut tail = result.unwrap(hpack.fields(64, 1))
+    hpack.push(mut tail, b"x-done", b"yes", false)
+    let _ = finish_with(s, Some(take head), b"taskrest", take tail)
+}
+
+fn mixed_replies(tasks: Tasks, into: bool) -> Result[(), String] waits {
+    let world = law_world(tasks)
+    let (take listener, addr) = listen_law(world.net)?
+    let mut o = options()
+    o.max_concurrent_streams = Some(2)
+    o.handler_bytes = 131072
+    o.handler_timeout_ns = SHORT_DEADLINE
+    o.on_handler_failure = grpc_internal()
+    let handler = if into {
+        direct_into(direct_into_answer, 4096, mixed_fallback)
+    } else {
+        direct(verdict, 4096, mixed_fallback)
+    }
+    let server = task.spawn(
+        tasks,
+        bytes o.task_bytes,
+        ServeJob(listener: take listener, clock: world.clock, tasks, o: take o, handler),
+        serve_one,
+    )
+    let (take r, take w) = net.split(result.unwrap(host.connect(world.net, addr, Never)))
+    let mut reader = take r
+    let mut writer = take w
+    let mut d = hpack.decoder(4096)
+    let mut start = client_preface()
+    list.append(mut start, raw_frame(4, 0, 0, b"\x00\x04\x00\x00\x00\x04"))
+    list.append(mut start, raw_frame(4, 1, 0, b""))
+    list.append(mut start, ask_path(1, b"/left", true))
+    result.unwrap(put(mut writer, start))
+    if advertised_streams(mut reader)? != 2 {
+        return Error("the mixed server did not advertise both funded slots")
+    }
+    expect_status(mut reader, mut d, 1, b"202", false)?
+    expect_data(mut reader, 1, b"task", false)?
+
+    // Keep the task blocked. Sixteen leaked 128 KiB shares of any kind would exhaust
+    // even the entire 2 MiB connection budget, before the next request.
+    let mut id: u32 = 3
+    for _ in 0u64 .. 16 {
+        for path in [b"/fail", b"/headless"] {
+            result.unwrap(put(mut writer, ask_path(id, path, true)))
+            let failure = read_headers_decoded(mut reader, mut d, id, true)?
+            expect_header_value(failure, b":status", b"200")?
+            expect_header_value(failure, b"grpc-status", b"13")?
+            id += 2
+        }
+        for cancel in [true, false] {
+            result.unwrap(put(mut writer, ask_path(id, b"/window", true)))
+            expect_status(mut reader, mut d, id, b"200", false)?
+            expect_data(mut reader, id, b"sent", false)?
+            if cancel {
+                result.unwrap(put(mut writer, raw_frame(3, 0, id, b"\x00\x00\x00\x08")))
+            } else {
+                result.unwrap(put(mut writer, raw_frame(8, 0, id, b"\x00\x00\x00\x40")))
+                expect_data(mut reader, id, b"queued output", true)?
+            }
+            id += 2
+        }
+    }
+    result.unwrap(put(mut writer, ask_path(id, b"/window", true)))
+    expect_status(mut reader, mut d, id, b"200", false)?
+    expect_data(mut reader, id, b"sent", false)?
+    result.unwrap(put(mut writer, ask_path(id + 2, b"/empty", true)))
+    let refused = await_frame(mut reader, 3, id + 2)?
+    if get_u32(refused.payload, 0) != 7 {
+        return Error("a third stream escaped the mixed limit")
+    }
+    result.unwrap(put(mut writer, raw_frame(8, 0, 1, b"\x00\x00\x00\x04")))
+    expect_data(mut reader, 1, b"rest", false)?
+    let tail = read_headers_decoded(mut reader, mut d, 1, true)?
+    expect_header_value(tail, b"x-done", b"yes")?
+    cancelled(mut reader, id)?
+    if host.mono_ns(world.clock) != SHORT_DEADLINE {
+        return Error("the stalled direct reply missed its deadline")
+    }
+
+    // Both slots must be immediately reusable after trailers and timeout.
+    for stream in [id + 4, id + 6] {
+        result.unwrap(put(mut writer, ask_path(stream, b"/window", true)))
+        expect_status(mut reader, mut d, stream, b"200", false)?
+        expect_data(mut reader, stream, b"sent", false)?
+    }
+    for stream in [id + 6, id + 4] {
+        result.unwrap(put(mut writer, raw_frame(8, 0, stream, b"\x00\x00\x00\x40")))
+        expect_data(mut reader, stream, b"queued output", true)?
+    }
+    let _ = (take reader, take writer)
+    let Ok(Ok(())) = task.join(take server) else {
+        return Error("the mixed connection failed to drain")
+    }
+    Ok(())
+}
+
+@test
+fn mixed_replies_recover_both_slots_across_backpressure_and_terminal_responses(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    mixed_replies(tasks, false)?
+    mixed_replies(tasks, true)
+}
+
 /// Stream 1 asks for path with room for one request at a time: it ends as a failed handler does,
 /// and only then does stream 3 get its answer.
 fn expect_no_reply(
@@ -2977,7 +3088,7 @@ fn reset_flood(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
         return Error("the client could not write its preface")
     }
     let advertised = advertised_streams(mut r)?
-    let expected = funded_limits(options(), Server, true).max_concurrent_streams
+    let expected = funded_limits(options(), raw(clock_blocked), true).max_concurrent_streams
     let advertised_u64: u64 = int.widen(advertised)
     if advertised_u64 != expected {
         return Error("default SETTINGS_MAX_CONCURRENT_STREAMS did not match the budget")
@@ -4567,7 +4678,7 @@ fn serve_tls_flush(take job: TlsFlushServer) -> Result[(), Error] waits {
     if via_serve_connection {
         serve_connection(tasks, clock, None, take r, take w, take o, (), handler)
     } else {
-        let limits = funded_limits(o, Server, true)
+        let limits = funded_limits(o, handler, true)
         let lend_max = beyond(o)
         serve_transport(
             tasks,

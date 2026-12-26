@@ -54,6 +54,7 @@ jobs:
         hirsel.ai/h2@6/conn/direct_into_reuses_buffers_falls_back_isolates_faults_and_slims_when_idle
         hirsel.ai/h2@6/conn/early_stream_ends_cancel_handlers_waiting_outside_stream_io
         hirsel.ai/h2@6/conn/goaway_is_flushed_while_peer_is_blocked_writing_a_reset_flood
+        hirsel.ai/h2@6/conn/mixed_replies_recover_both_slots_across_backpressure_and_terminal_responses
         hirsel.ai/h2@6/conn/one_way_black_hole_honors_deadline_keeps_reverse_and_concurrent_streams_and_recovers
         hirsel.ai/h2@6/conn/one_way_black_hole_keepalive_and_abort_fail_fast_and_recover
         hirsel.ai/h2@6/conn/peer_cancellation_releases_the_clock_blocked_handlers_slot
