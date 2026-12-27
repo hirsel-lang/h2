@@ -388,7 +388,7 @@ fn check_literal_prefix(
         } else {
             fail(label, "wrong static name index")
         },
-        _ => fail(label, "could not read 4-bit name index"),
+        Ok(None | Some(..)) | Error(..) => fail(label, "could not read 4-bit name index"),
     }
 }
 
@@ -1203,7 +1203,13 @@ pub fn hpack_response_helpers_and_encoder_cache_match_reference() -> Result[(), 
     }
     match zero_alloc {
         Ok(true) if hpack.count(pre) == 7 => {},
-        _ => return fail("zero-alloc helpers", "allocated under bound bytes 0 or missed fields"),
+        Ok(..)
+            | Error(
+                ..,
+            ) => return fail(
+            "zero-alloc helpers",
+            "allocated under bound bytes 0 or missed fields",
+        ),
     }
 
     // Explicit DateCache boundary transitions, out-of-order jumps, and out-of-range preservation.

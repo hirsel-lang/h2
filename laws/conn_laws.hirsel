@@ -198,7 +198,7 @@ fn never_acks(take job: SilentServer) -> Result[(u64, u32), NetError] waits {
             let mut rest: Bytes = list.with_capacity(1)
             return match host.recv_bounded(mut reader, mut rest, 1, Never) {
                 Ok(0) => Ok((at, code)),
-                _ => Error(Reset),
+                Ok(..) | Error(..) => Error(Reset),
             }
         }
     }
@@ -344,7 +344,20 @@ fn a_peer_that_stops_reading_is_calmed_within_the_connection_budget(
     let _ = take world
     match take outcome {
         Ok(Error(Protocol(e))) if e.code == EnhanceYourCalm && e.why == Backlog => Ok(()),
-        Ok(_) => Error("the connection did not end with ENHANCE_YOUR_CALM for the backlog"),
+        Ok(
+            Ok(..)
+                | Error(
+                    conn.Net(..)
+                        | conn.NoAlpn
+                        | conn.Protocol(..)
+                        | Stream(..)
+                        | conn.Refused(..)
+                        | conn.GoAway(..)
+                        | conn.Timeout
+                        | conn.Closed
+                        | conn.NoRoom(..),
+                ),
+        ) => Error("the connection did not end with ENHANCE_YOUR_CALM for the backlog"),
         Error(_) => Error("the connection task failed: it outgrew its budget"),
     }
 }
@@ -539,7 +552,7 @@ fn late_reader(tasks: Tasks, n: Net, clock: Clock, out_max: u64) -> Result[(), S
     let _ = (take reader, take writer)
     match task.join(take server) {
         Ok(Ok(())) => Ok(()),
-        _ => Error("the server did not close cleanly"),
+        Ok(Ok(..) | Error(..)) | Error(..) => Error("the server did not close cleanly"),
     }
 }
 
@@ -685,7 +698,7 @@ fn copy_all(take halves: (ReadHalf, WriteHalf)) waits {
             Ok(n) if n > 0 => if let Error(_) = put(mut to, data) {
                 return
             },
-            _ => return,
+            Ok(..) | Error(..) => return,
         }
     }
 }
@@ -713,7 +726,7 @@ fn count_records(take job: RelayJob) -> u64 waits {
         let mut data: Bytes = list.with_capacity(65536)
         match host.recv_bounded(mut from, mut data, 65536, Never) {
             Ok(n) if n > 0 => {},
-            _ => break,
+            Ok(..) | Error(..) => break,
         }
         for i in 0u64 .. list.len(data) {
             if left > 0 {
@@ -1217,7 +1230,7 @@ fn collect_handler(_clock: Clock, take s: Stream) waits {
                     break
                 }
             },
-            _ => return,
+            Ok(conn.Head(..) | conn.Body(..) | conn.Tail(..)) | Error(..) => return,
         }
     }
     let mut head = result.unwrap(hpack.fields(256, 4))
@@ -1503,7 +1516,7 @@ fn finish_early(tasks: Tasks, cause: EarlyEnd) -> Result[(), String] waits {
             }
         },
         LostTransport => {},
-        _ => {
+        conn.ConfiguredDeadline | conn.HeaderDeadline => {
             let rst = await_frame(mut reader, 3, 1)?
             if get_u32(rst.payload, 0) != 8 || host.mono_ns(world.clock) != SHORT_DEADLINE {
                 return Error("the deadline did not reset the stream with CANCEL at expiry")
@@ -1521,7 +1534,38 @@ fn finish_early(tasks: Tasks, cause: EarlyEnd) -> Result[(), String] waits {
     match task.join(take server) {
         Ok(Error(GoAway(0, Internal))) if cause == PeerGoAway => {},
         Ok(Ok(())) if cause != PeerGoAway => {},
-        _ => return Error("the connection reported the wrong terminal result"),
+        Ok(
+            Ok(..)
+                | Error(
+                    conn.Net(..)
+                        | conn.NoAlpn
+                        | conn.Protocol(..)
+                        | Stream(..)
+                        | conn.Refused(..)
+                        | conn.GoAway(
+                            _,
+                            h2.NoError
+                                | h2.Protocol
+                                | h2.Internal
+                                | h2.FlowControl
+                                | h2.SettingsTimeout
+                                | h2.StreamClosed
+                                | h2.FrameSize
+                                | h2.RefusedStream
+                                | h2.Cancel
+                                | h2.Compression
+                                | h2.Connect
+                                | h2.EnhanceYourCalm
+                                | h2.InadequateSecurity
+                                | h2.Http11Required
+                                | h2.Unknown(..),
+                        )
+                        | conn.Timeout
+                        | conn.Closed
+                        | conn.NoRoom(..),
+                ),
+        )
+            | Error(..) => return Error("the connection reported the wrong terminal result"),
     }
     if host.mono_ns(world.clock) >= HANDLER_WAKE {
         return Error("the server waited for the handler's clock instead of cancelling it")
@@ -2163,7 +2207,7 @@ fn left_over(_: Clock, take s: Stream) waits {
         let ended = match item {
             Head(_, end) => end,
             Body(_, end) => end,
-            _ => false,
+            conn.Tail(..) => false,
         }
         if ended {
             break
@@ -2565,7 +2609,7 @@ fn read_queued_request(clock: Clock, take s: Stream) waits {
                 }
                 break
             },
-            _ => return,
+            Ok(conn.Head(..) | conn.Body(..) | conn.Tail(..)) | Error(..) => return,
         }
     }
     let mut response = result.unwrap(hpack.fields(64, 2))
@@ -2691,7 +2735,21 @@ fn peer_ping_interval_tolerates_two_strikes_then_sends_debug_goaway(
     let _ = (take reader, take writer)
     match task.join(take server) {
         Ok(Error(Protocol(e))) if e.code == EnhanceYourCalm => Ok(()),
-        _ => Error("the server reported the wrong PING policy error"),
+        Ok(
+            Ok(..)
+                | Error(
+                    conn.Net(..)
+                        | conn.NoAlpn
+                        | conn.Protocol(..)
+                        | Stream(..)
+                        | conn.Refused(..)
+                        | conn.GoAway(..)
+                        | conn.Timeout
+                        | conn.Closed
+                        | conn.NoRoom(..),
+                ),
+        )
+            | Error(..) => Error("the server reported the wrong PING policy error"),
     }
 }
 
@@ -2703,7 +2761,22 @@ fn expect_silence(mut r: ReadHalf, until: Until) -> Result[(), String] waits {
     let mut byte: Bytes = list.with_capacity(1)
     match host.recv_bounded(mut r, mut byte, 1, until) {
         Error(TimedOut) => Ok(()),
-        _ => Error("the idle connection sent bytes or closed"),
+        Ok(..)
+            | Error(
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | TimedOut
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace,
+            ) => Error("the idle connection sent bytes or closed"),
     }
 }
 
@@ -2860,7 +2933,10 @@ fn read_statuses(client: Client, clock: Clock, until: Until) -> Result[(), Strin
                 tail = take fields
                 break
             },
-            _ => return Error("a NO_ERROR reset discarded the response body or trailers"),
+            Ok(conn.Head(..) | conn.Body(..) | conn.Tail(..))
+                | Error(
+                    ..,
+                ) => return Error("a NO_ERROR reset discarded the response body or trailers"),
         }
     }
     if body != b"msg" {
@@ -2954,13 +3030,69 @@ fn check_client_fatal_goaway(tasks: Tasks) -> Result[(), String] waits {
     seen?
     match stream_outcome {
         Error(GoAway(1, EnhanceYourCalm)) => {},
-        _ => return Error(
+        Ok(..)
+            | Error(
+                conn.Net(..)
+                    | conn.NoAlpn
+                    | conn.Protocol(..)
+                    | Stream(..)
+                    | conn.Refused(..)
+                    | conn.GoAway(
+                        _,
+                        h2.NoError
+                            | h2.Protocol
+                            | h2.Internal
+                            | h2.FlowControl
+                            | h2.SettingsTimeout
+                            | h2.StreamClosed
+                            | h2.FrameSize
+                            | h2.RefusedStream
+                            | h2.Cancel
+                            | h2.Compression
+                            | h2.Connect
+                            | h2.EnhanceYourCalm
+                            | h2.InadequateSecurity
+                            | h2.Http11Required
+                            | h2.Unknown(..),
+                    )
+                    | conn.Timeout
+                    | conn.Closed
+                    | conn.NoRoom(..),
+            ) => return Error(
             "fatal client GOAWAY did not fail an in-flight stream with GoAway(1, EnhanceYourCalm)",
         ),
     }
     match conn_outcome {
         Error(GoAway(1, EnhanceYourCalm)) => Ok(()),
-        _ => Error(
+        Ok(..)
+            | Error(
+                conn.Net(..)
+                    | conn.NoAlpn
+                    | conn.Protocol(..)
+                    | Stream(..)
+                    | conn.Refused(..)
+                    | conn.GoAway(
+                        _,
+                        h2.NoError
+                            | h2.Protocol
+                            | h2.Internal
+                            | h2.FlowControl
+                            | h2.SettingsTimeout
+                            | h2.StreamClosed
+                            | h2.FrameSize
+                            | h2.RefusedStream
+                            | h2.Cancel
+                            | h2.Compression
+                            | h2.Connect
+                            | h2.EnhanceYourCalm
+                            | h2.InadequateSecurity
+                            | h2.Http11Required
+                            | h2.Unknown(..),
+                    )
+                    | conn.Timeout
+                    | conn.Closed
+                    | conn.NoRoom(..),
+            ) => Error(
             "fatal client GOAWAY did not end the connection with GoAway(1, EnhanceYourCalm)",
         ),
     }
@@ -3131,7 +3263,7 @@ fn reset_flood(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
     let mut rest: Bytes = list.with_capacity(1)
     match host.recv_bounded(mut r, mut rest, 1, Never) {
         Ok(0) => Ok(()),
-        _ => Error("the connection stayed open after its GOAWAY"),
+        Ok(..) | Error(..) => Error("the connection stayed open after its GOAWAY"),
     }
 }
 
@@ -3183,7 +3315,20 @@ fn a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound(
     }
     match take first {
         Error(Protocol(e)) if e.code == EnhanceYourCalm && e.why == Flood => {},
-        _ => return Error("the flooded connection did not end with ENHANCE_YOUR_CALM for Flood"),
+        Ok(..)
+            | Error(
+                conn.Net(..)
+                    | conn.NoAlpn
+                    | conn.Protocol(..)
+                    | Stream(..)
+                    | conn.Refused(..)
+                    | conn.GoAway(..)
+                    | conn.Timeout
+                    | conn.Closed
+                    | conn.NoRoom(..),
+            ) => return Error(
+            "the flooded connection did not end with ENHANCE_YOUR_CALM for Flood",
+        ),
     }
     if let Error(_) = second {
         return Error("the fresh connection did not end cleanly at the client's EOF")
@@ -3254,7 +3399,21 @@ fn goaway_is_flushed_while_peer_is_blocked_writing_a_reset_flood(
     }
     match joined {
         Ok(Error(Protocol(e))) if e.code == EnhanceYourCalm => Ok(()),
-        _ => Error("the server did not end with ENHANCE_YOUR_CALM"),
+        Ok(
+            Ok(..)
+                | Error(
+                    conn.Net(..)
+                        | conn.NoAlpn
+                        | conn.Protocol(..)
+                        | Stream(..)
+                        | conn.Refused(..)
+                        | conn.GoAway(..)
+                        | conn.Timeout
+                        | conn.Closed
+                        | conn.NoRoom(..),
+                ),
+        )
+            | Error(..) => Error("the server did not end with ENHANCE_YOUR_CALM"),
     }
 }
 
@@ -3384,7 +3543,8 @@ fn check_two_phase(tasks: Tasks, ack_ping: bool) -> Result[(), String] waits {
     let _ = take world
     match joined {
         Ok(Ok(())) => Ok(()),
-        _ => Error("two-phase GOAWAY server did not close cleanly"),
+        Ok(Ok(..) | Error(..))
+            | Error(..) => Error("two-phase GOAWAY server did not close cleanly"),
     }
 }
 
@@ -3485,7 +3645,8 @@ fn rfc9218_priority_orders_data_on_the_wire(tasks: Tasks) -> Result[(), String] 
     }
     match joined {
         Ok(Ok(())) => Ok(()),
-        _ => Error("server did not close cleanly after priority test"),
+        Ok(Ok(..) | Error(..))
+            | Error(..) => Error("server did not close cleanly after priority test"),
     }
 }
 
@@ -3639,7 +3800,8 @@ fn bh_read_stream_body(s: Stream, expected: Bytes) -> Result[(), String] waits {
                     break
                 }
             },
-            _ => return Error("stream body was interrupted or corrupted"),
+            Ok(conn.Head(..) | conn.Body(..) | conn.Tail(..))
+                | Error(..) => return Error("stream body was interrupted or corrupted"),
         }
     }
     if body != expected {
@@ -3759,7 +3921,18 @@ fn one_way_black_hole_honors_deadline_keeps_reverse_and_concurrent_streams_and_r
     // Stream 3 must honor its deadline cleanly without silent corruption or hang.
     match next(dropped_stream) {
         Error(Timeout) => {},
-        _ => return Error("dropped stream did not return Timeout at its deadline"),
+        Ok(..)
+            | Error(
+                conn.Net(..)
+                    | conn.NoAlpn
+                    | conn.Protocol(..)
+                    | Stream(..)
+                    | conn.Refused(..)
+                    | conn.GoAway(..)
+                    | conn.Timeout
+                    | conn.Closed
+                    | conn.NoRoom(..),
+            ) => return Error("dropped stream did not return Timeout at its deadline"),
     }
     if host.mono_ns(world.clock) != req_deadline {
         return Error("dropped stream did not wake at its exact deadline")
@@ -3881,7 +4054,18 @@ fn one_way_black_hole_keepalive_and_abort_fail_fast_and_recover(
     }
     match next(s1) {
         Error(Timeout) => {},
-        _ => return Error("keepalive did not fail stream under reverse black hole"),
+        Ok(..)
+            | Error(
+                conn.Net(..)
+                    | conn.NoAlpn
+                    | conn.Protocol(..)
+                    | Stream(..)
+                    | conn.Refused(..)
+                    | conn.GoAway(..)
+                    | conn.Timeout
+                    | conn.Closed
+                    | conn.NoRoom(..),
+            ) => return Error("keepalive did not fail stream under reverse black hole"),
     }
     if host.mono_ns(world.clock) != 2 * KEEPALIVE_INTERVAL {
         return Error("keepalive did not detect reverse black hole at 2 * keepalive_ns")
@@ -3891,7 +4075,18 @@ fn one_way_black_hole_keepalive_and_abort_fail_fast_and_recover(
     let ka_close_deadline = 2 * KEEPALIVE_INTERVAL + 50000000
     match close(take owner, At(world.clock, ka_close_deadline)) {
         Error(Timeout) => {},
-        _ => return Error("keepalive-failed connection did not report Timeout on close"),
+        Ok(..)
+            | Error(
+                conn.Net(..)
+                    | conn.NoAlpn
+                    | conn.Protocol(..)
+                    | Stream(..)
+                    | conn.Refused(..)
+                    | conn.GoAway(..)
+                    | conn.Timeout
+                    | conn.Closed
+                    | conn.NoRoom(..),
+            ) => return Error("keepalive-failed connection did not report Timeout on close"),
     }
     if host.mono_ns(world.clock) > ka_close_deadline {
         return Error(
@@ -3951,7 +4146,34 @@ fn one_way_black_hole_keepalive_and_abort_fail_fast_and_recover(
     }
     match next(stalled) {
         Error(Net(Reset)) => {},
-        _ => return Error("abort on black-holed connection did not fail stream with Net(Reset)"),
+        Ok(..)
+            | Error(
+                conn.Net(
+                    Denied
+                        | Refused
+                        | Unreachable
+                        | InUse
+                        | Reset
+                        | TimedOut
+                        | Aborted
+                        | Other(..)
+                        | Tls(..)
+                        | BoundNotListening(..)
+                        | Oversize(..)
+                        | Exhausted
+                        | NoSpace,
+                )
+                    | conn.NoAlpn
+                    | conn.Protocol(..)
+                    | Stream(..)
+                    | conn.Refused(..)
+                    | conn.GoAway(..)
+                    | conn.Timeout
+                    | conn.Closed
+                    | conn.NoRoom(..),
+            ) => return Error(
+            "abort on black-holed connection did not fail stream with Net(Reset)",
+        ),
     }
     if host.mono_ns(world2.clock) != abort_at {
         return Error("abort on black-holed connection did not wake stream at abort time")
@@ -3997,7 +4219,7 @@ fn room_handler(clock: Clock, take initial: Stream) waits {
                 host.sleep_until(clock, host.mono_ns(clock) + 3 * SECOND + id * 10000000)
                 return
             },
-            _ => return,
+            Ok(conn.Head(..) | conn.Body(..) | conn.Tail(..)) | Error(..) => return,
         }
         for order in orders {
             if order == b'-' {
@@ -4042,7 +4264,16 @@ fn room_handler(clock: Clock, take initial: Stream) waits {
                     }
                 },
                 Error(NoRoom(_)) => list.push(mut answer, b'n'),
-                Error(_) => list.push(mut answer, b'e'),
+                Error(
+                    conn.Net(..)
+                        | conn.NoAlpn
+                        | conn.Protocol(..)
+                        | Stream(..)
+                        | conn.Refused(..)
+                        | conn.GoAway(..)
+                        | conn.Timeout
+                        | conn.Closed,
+                ) => list.push(mut answer, b'e'),
             }
             let _ = write(s, answer, false)
         }
@@ -4413,7 +4644,7 @@ fn large_call(
                 }
                 break
             },
-            _ => break,
+            conn.Head(..) | conn.Body(..) => break,
         }
     }
     Error("the 4 MiB call did not return an empty message and OK trailers")
@@ -4866,7 +5097,14 @@ fn run_tls_flush_case(
                 Refused => "Refused",
                 TimedOut => "TimedOut",
                 Aborted => "Aborted",
-                _ => "Other",
+                Unreachable
+                    | InUse
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace => "Other",
             }
             let s_tag = match task.join(take server) {
                 Ok(Ok(())) => "server Ok",
@@ -4874,7 +5112,15 @@ fn run_tls_flush_case(
                 Ok(Error(Closed)) => "server Closed",
                 Ok(Error(Timeout)) => "server Timeout",
                 Ok(Error(Net(_))) => "server Net",
-                Ok(Error(_)) => "server OtherErr",
+                Ok(
+                    Error(
+                        conn.Protocol(..)
+                            | Stream(..)
+                            | conn.Refused(..)
+                            | conn.GoAway(..)
+                            | conn.NoRoom(..),
+                    ),
+                ) => "server OtherErr",
                 Error(_) => "server TaskErr",
             }
             return Error("TLS handshake failed: \(tag) / \(s_tag)")

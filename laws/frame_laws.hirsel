@@ -219,7 +219,27 @@ fn fuzz_feed(mut fe: FuzzEngine, b: Bytes) -> Result[(), String] {
                 }
                 return Ok(())
             },
-            Ok(ev) => list.push(mut fe.events, ev),
+            Ok(Ignored) => list.push(mut fe.events, Ignored),
+            Ok(PeerSettings) => list.push(mut fe.events, PeerSettings),
+            Ok(SettingsAcked) => list.push(mut fe.events, SettingsAcked),
+            Ok(Head(stream, end_stream)) => list.push(mut fe.events, Head(stream, end_stream)),
+            Ok(Informational(stream)) => list.push(mut fe.events, Informational(stream)),
+            Ok(Trailers(stream)) => list.push(mut fe.events, Trailers(stream)),
+            Ok(
+                Data(stream, lo, hi, end_stream),
+            ) => list.push(mut fe.events, Data(stream, lo, hi, end_stream)),
+            Ok(PeerReset(stream, code)) => list.push(mut fe.events, PeerReset(stream, code)),
+            Ok(
+                StreamError(stream, code, why),
+            ) => list.push(mut fe.events, StreamError(stream, code, why)),
+            Ok(Writable(stream)) => list.push(mut fe.events, Writable(stream)),
+            Ok(Pong(data)) => list.push(mut fe.events, Pong(data)),
+            Ok(PeerPing) => list.push(mut fe.events, PeerPing),
+            Ok(GoAway(last_stream, code)) => list.push(mut fe.events, GoAway(last_stream, code)),
+            Ok(Unprocessed(stream)) => list.push(mut fe.events, Unprocessed(stream)),
+            Ok(
+                PriorityUpdate(stream, priority),
+            ) => list.push(mut fe.events, PriorityUpdate(stream, priority)),
             Error(e) => {
                 fe.err = Some(e)
                 return Ok(())
@@ -355,7 +375,40 @@ fn fuzz_check_req_head(
             StreamError(stream: 1, code: Protocol, ..) => {
                 saw_proto_err = true
             },
-            _ => {},
+            engine.NeedMore
+                | engine.Ignored
+                | engine.PeerSettings
+                | engine.SettingsAcked
+                | engine.Head(..)
+                | engine.Informational(..)
+                | engine.Trailers(..)
+                | engine.Data(..)
+                | engine.PeerReset(..)
+                | engine.StreamError(
+                    stream: _,
+                    code: h2.NoError
+                        | h2.Protocol
+                        | h2.Internal
+                        | h2.FlowControl
+                        | h2.SettingsTimeout
+                        | h2.StreamClosed
+                        | h2.FrameSize
+                        | h2.RefusedStream
+                        | h2.Cancel
+                        | h2.Compression
+                        | h2.Connect
+                        | h2.EnhanceYourCalm
+                        | h2.InadequateSecurity
+                        | h2.Http11Required
+                        | h2.Unknown(..),
+                    why: _,
+                )
+                | engine.Writable(..)
+                | engine.Pong(..)
+                | engine.PeerPing
+                | engine.GoAway(..)
+                | engine.Unprocessed(..)
+                | engine.PriorityUpdate(..) => {},
         }
     }
     if want_valid {
@@ -455,7 +508,40 @@ fn fuzz_check_resp_head(
             StreamError(stream, code: Protocol, ..) if stream == id => {
                 saw_proto = true
             },
-            _ => {},
+            engine.NeedMore
+                | engine.Ignored
+                | engine.PeerSettings
+                | engine.SettingsAcked
+                | engine.Head(..)
+                | engine.Informational(..)
+                | engine.Trailers(..)
+                | engine.Data(..)
+                | engine.PeerReset(..)
+                | engine.StreamError(
+                    stream: _,
+                    code: h2.NoError
+                        | h2.Protocol
+                        | h2.Internal
+                        | h2.FlowControl
+                        | h2.SettingsTimeout
+                        | h2.StreamClosed
+                        | h2.FrameSize
+                        | h2.RefusedStream
+                        | h2.Cancel
+                        | h2.Compression
+                        | h2.Connect
+                        | h2.EnhanceYourCalm
+                        | h2.InadequateSecurity
+                        | h2.Http11Required
+                        | h2.Unknown(..),
+                    why: _,
+                )
+                | engine.Writable(..)
+                | engine.Pong(..)
+                | engine.PeerPing
+                | engine.GoAway(..)
+                | engine.Unprocessed(..)
+                | engine.PriorityUpdate(..) => {},
         }
     }
     if want_valid {
@@ -531,7 +617,40 @@ fn fuzz_check_trailers(
             StreamError(stream, code: Protocol, ..) if stream == id => {
                 saw_proto = true
             },
-            _ => {},
+            engine.NeedMore
+                | engine.Ignored
+                | engine.PeerSettings
+                | engine.SettingsAcked
+                | engine.Head(..)
+                | engine.Informational(..)
+                | engine.Trailers(..)
+                | engine.Data(..)
+                | engine.PeerReset(..)
+                | engine.StreamError(
+                    stream: _,
+                    code: h2.NoError
+                        | h2.Protocol
+                        | h2.Internal
+                        | h2.FlowControl
+                        | h2.SettingsTimeout
+                        | h2.StreamClosed
+                        | h2.FrameSize
+                        | h2.RefusedStream
+                        | h2.Cancel
+                        | h2.Compression
+                        | h2.Connect
+                        | h2.EnhanceYourCalm
+                        | h2.InadequateSecurity
+                        | h2.Http11Required
+                        | h2.Unknown(..),
+                    why: _,
+                )
+                | engine.Writable(..)
+                | engine.Pong(..)
+                | engine.PeerPing
+                | engine.GoAway(..)
+                | engine.Unprocessed(..)
+                | engine.PriorityUpdate(..) => {},
         }
     }
     if want_valid {
@@ -1537,9 +1656,26 @@ fn fuzz_trace_sig(fe: FuzzEngine) -> (Option[engine.ConnError], List[u64]) {
                     in_data = None
                 }
             },
-            other => {
-                in_data = None
-                list.push(mut sig, fuzz_event_tag(other))
+            engine.NeedMore
+                | engine.Ignored
+                | engine.PeerSettings
+                | engine.SettingsAcked
+                | engine.Head(..)
+                | engine.Informational(..)
+                | engine.Trailers(..)
+                | engine.PeerReset(..)
+                | engine.StreamError(..)
+                | engine.Writable(..)
+                | engine.Pong(..)
+                | engine.PeerPing
+                | engine.GoAway(..)
+                | engine.Unprocessed(..)
+                | engine.PriorityUpdate(..) => {
+                let other = ev;
+                {
+                    in_data = None
+                    list.push(mut sig, fuzz_event_tag(other))
+                }
             },
         }
     }
@@ -1768,7 +1904,39 @@ pub fn frame_decoder_and_engine_ingress_fuzz() -> Result[(), String] {
                 GoAway(last_stream: 1, code: NoError) => {
                     saw_ga = true
                 },
-                _ => {},
+                engine.NeedMore
+                    | engine.Ignored
+                    | engine.PeerSettings
+                    | engine.SettingsAcked
+                    | engine.Head(..)
+                    | engine.Informational(..)
+                    | engine.Trailers(..)
+                    | engine.Data(..)
+                    | engine.PeerReset(..)
+                    | engine.StreamError(..)
+                    | engine.Writable(..)
+                    | engine.Pong(..)
+                    | engine.PeerPing
+                    | engine.GoAway(
+                        last_stream: _,
+                        code: h2.NoError
+                            | h2.Protocol
+                            | h2.Internal
+                            | h2.FlowControl
+                            | h2.SettingsTimeout
+                            | h2.StreamClosed
+                            | h2.FrameSize
+                            | h2.RefusedStream
+                            | h2.Cancel
+                            | h2.Compression
+                            | h2.Connect
+                            | h2.EnhanceYourCalm
+                            | h2.InadequateSecurity
+                            | h2.Http11Required
+                            | h2.Unknown(..),
+                    )
+                    | engine.Unprocessed(..)
+                    | engine.PriorityUpdate(..) => {},
             }
         }
         if !saw_head || !saw_data || !saw_ga {
@@ -1920,7 +2088,13 @@ pub fn frame_decoder_and_engine_ingress_fuzz() -> Result[(), String] {
     fuzz_feed(mut wu_edge, w)?
     match wu_edge.err {
         Some(e) if e.code == FlowControl => {},
-        _ => return fail("WINDOW_UPDATE conn 0x7fffffff + 1", "missing conn FLOW_CONTROL_ERROR"),
+        None
+            | Some(
+                ..,
+            ) => return fail(
+            "WINDOW_UPDATE conn 0x7fffffff + 1",
+            "missing conn FLOW_CONTROL_ERROR",
+        ),
     }
 
     // 9. SETTINGS invalid values, framing errors, and unknown IDs ignored cleanly.
@@ -2077,7 +2251,23 @@ pub fn frame_decoder_and_engine_ingress_fuzz() -> Result[(), String] {
                     mut out_buf,
                 ) {
                     Ok(NeedMore) => break,
-                    Ok(_) => {},
+                    Ok(
+                        engine.Ignored
+                            | engine.PeerSettings
+                            | engine.SettingsAcked
+                            | engine.Head(..)
+                            | engine.Informational(..)
+                            | engine.Trailers(..)
+                            | engine.Data(..)
+                            | engine.PeerReset(..)
+                            | engine.StreamError(..)
+                            | engine.Writable(..)
+                            | engine.Pong(..)
+                            | engine.PeerPing
+                            | engine.GoAway(..)
+                            | engine.Unprocessed(..)
+                            | engine.PriorityUpdate(..),
+                    ) => {},
                     Error(_) => {
                         died = true
                         break
@@ -2129,7 +2319,23 @@ pub fn frame_decoder_and_engine_ingress_fuzz() -> Result[(), String] {
                 mut out_buf,
             ) {
                 Ok(NeedMore) => break,
-                Ok(_) => {},
+                Ok(
+                    engine.Ignored
+                        | engine.PeerSettings
+                        | engine.SettingsAcked
+                        | engine.Head(..)
+                        | engine.Informational(..)
+                        | engine.Trailers(..)
+                        | engine.Data(..)
+                        | engine.PeerReset(..)
+                        | engine.StreamError(..)
+                        | engine.Writable(..)
+                        | engine.Pong(..)
+                        | engine.PeerPing
+                        | engine.GoAway(..)
+                        | engine.Unprocessed(..)
+                        | engine.PriorityUpdate(..),
+                ) => {},
                 Error(_) => break,
             }
         }
@@ -2168,7 +2374,22 @@ pub fn frame_decoder_and_engine_ingress_fuzz() -> Result[(), String] {
                     Ok(Data(stream, lo, hi, ..)) => {
                         engine.consumed(mut c, mut shared_pool, stream, hi - lo)
                     },
-                    Ok(_) => {},
+                    Ok(
+                        engine.Ignored
+                            | engine.PeerSettings
+                            | engine.SettingsAcked
+                            | engine.Head(..)
+                            | engine.Informational(..)
+                            | engine.Trailers(..)
+                            | engine.PeerReset(..)
+                            | engine.StreamError(..)
+                            | engine.Writable(..)
+                            | engine.Pong(..)
+                            | engine.PeerPing
+                            | engine.GoAway(..)
+                            | engine.Unprocessed(..)
+                            | engine.PriorityUpdate(..),
+                    ) => {},
                     Error(_) => {
                         died = true
                         break
@@ -2418,7 +2639,23 @@ pub fn frame_decoder_and_engine_ingress_fuzz() -> Result[(), String] {
                     mut out_buf,
                 ) {
                     Ok(NeedMore) => break,
-                    Ok(_) => {},
+                    Ok(
+                        engine.Ignored
+                            | engine.PeerSettings
+                            | engine.SettingsAcked
+                            | engine.Head(..)
+                            | engine.Informational(..)
+                            | engine.Trailers(..)
+                            | engine.Data(..)
+                            | engine.PeerReset(..)
+                            | engine.StreamError(..)
+                            | engine.Writable(..)
+                            | engine.Pong(..)
+                            | engine.PeerPing
+                            | engine.GoAway(..)
+                            | engine.Unprocessed(..)
+                            | engine.PriorityUpdate(..),
+                    ) => {},
                     Error(_) => break,
                 }
                 engine.drained(mut c)
@@ -3103,7 +3340,16 @@ fn fuzz_check_req_both(
                 return fail(label, "rejected client open mutated state or output")
             }
         },
-        Error(_) => return fail(label, "client engine.open returned unexpected non-Message error"),
+        Error(
+            engine.Dead
+                | engine.GoingAway
+                | engine.StreamLimit
+                | engine.IdsExhausted
+                | engine.NotOpen(..)
+                | engine.WrongRole
+                | engine.HeaderListTooLarge(..)
+                | engine.Phase,
+        ) => return fail(label, "client engine.open returned unexpected non-Message error"),
     }
     Ok(())
 }

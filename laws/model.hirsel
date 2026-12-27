@@ -64,9 +64,11 @@ fn classify(s: Ref, k: u64) -> Class {
         Closed => match s.mem {
             Some(Seen(j)) if j == k => CMem,
             Some(Ours(j)) if j == k => COurs,
-            _ => COther,
+            None | Some(laws.Seen(..) | laws.Ours(..)) => COther,
         },
-        live => CLive(live),
+        Open => CLive(Open),
+        HalfLocal => CLive(HalfLocal),
+        HalfRemote => CLive(HalfRemote),
     }
 }
 
@@ -120,7 +122,7 @@ fn ref_step(state: Ref, a: Act) -> Ref {
                 s.last = Head
             },
             CLive(HalfRemote) => stream_err(mut s, k, CODE_STREAM_CLOSED),
-            CLive(_) => if end {
+            CLive(laws.Idle | laws.Open | laws.HalfLocal | laws.Closed) => if end {
                 peer_ended(mut s, k)
                 s.last = Trailers
             } else {
@@ -136,7 +138,7 @@ fn ref_step(state: Ref, a: Act) -> Ref {
         PeerData(k, end) => match classify(s, k) {
             CIdle => conn_err(mut s, CODE_PROTOCOL),
             CLive(HalfRemote) => stream_err(mut s, k, CODE_STREAM_CLOSED),
-            CLive(_) => {
+            CLive(laws.Idle | laws.Open | laws.HalfLocal | laws.Closed) => {
                 if end {
                     peer_ended(mut s, k)
                 }
@@ -160,13 +162,13 @@ fn ref_step(state: Ref, a: Act) -> Ref {
                 closed_seen(mut s, k)
                 s.last = Reset
             },
-            _ => {
+            laws.CMem | laws.COurs | laws.COther => {
                 s.last = Ignored
             },
         },
         PeerUpdate(k) => match classify(s, k) {
             CIdle => conn_err(mut s, CODE_PROTOCOL),
-            _ => {
+            laws.CLive(..) | laws.CMem | laws.COurs | laws.COther => {
                 s.last = Ignored
             },
         },
@@ -183,7 +185,7 @@ fn ref_step(state: Ref, a: Act) -> Ref {
                 closed_seen(mut s, k)
                 s.last = Sent
             },
-            _ => {
+            laws.Idle | laws.HalfLocal | laws.Closed => {
                 s.last = Refused
             },
         },
@@ -194,7 +196,7 @@ fn ref_step(state: Ref, a: Act) -> Ref {
             Closed => {
                 s.last = Refused
             },
-            _ => {
+            laws.Open | laws.HalfLocal | laws.HalfRemote => {
                 closed_by_us(mut s, k)
                 s.last = Sent
             },
@@ -375,7 +377,16 @@ fn observed(p: Peer, from: u64) -> Obs {
         PeerReset(..) => Reset,
         Ignored => Ignored,
         StreamError(code, ..) => StreamErr(h2.code_wire(code)),
-        _ => Quiet,
+        engine.NeedMore
+            | engine.PeerSettings
+            | engine.SettingsAcked
+            | engine.Informational(..)
+            | engine.Writable(..)
+            | engine.Pong(..)
+            | engine.PeerPing
+            | engine.GoAway(..)
+            | engine.Unprocessed(..)
+            | engine.PriorityUpdate(..) => Quiet,
     }
 }
 
@@ -482,7 +493,7 @@ fn engine_conforms(sc: StreamScript) -> Result[(), String] {
     }
     match std.model.conforms(reference(), ref_bounds(), boundary(), trace) {
         Conforms(_, _) => Ok(()),
-        _ => {
+        std.model.Diverged(..) | std.model.Incomplete(..) => {
             let mut text = string.from("engine diverged from the stream model: ")
             for e in trace {
                 show_act(e.hint, mut text)

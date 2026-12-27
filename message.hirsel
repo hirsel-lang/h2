@@ -180,7 +180,7 @@ fn host_len(authority: Bytes, default: u16) -> u64 {
     }
     match std.http_connection_fields.authority_port(authority) {
         Some((colon, port)) if port == default => colon,
-        _ => n,
+        None | Some(..) => n,
     }
 }
 

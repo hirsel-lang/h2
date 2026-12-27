@@ -113,7 +113,22 @@ pub fn conn_code(r: ConnReason) -> h2.Code {
         MalformedStreams => EnhanceYourCalm,
         DataFrameFlood => EnhanceYourCalm,
         SettingsTimeout => SettingsTimeout,
-        _ => Protocol,
+        engine.BadPreface
+            | engine.StreamZero(..)
+            | engine.NonZeroStream(..)
+            | engine.BadPadding
+            | engine.ContinuationExpected
+            | engine.ContinuationUnexpected
+            | engine.IdleStream(..)
+            | engine.EvenStream
+            | engine.StreamIdRegressed
+            | engine.Push
+            | engine.SettingValue(..)
+            | engine.UnsolicitedAck
+            | engine.ZeroIncrement
+            | engine.GoAwayRaised
+            | engine.Local
+            | engine.UnexpectedPriorityUpdate => Protocol,
     }
 }
 
@@ -1080,7 +1095,30 @@ fn conn_error(mut c: Connection, why: ConnReason, mut out: Bytes) -> ConnError {
         TooManyResets => b"too_many_resets",
         MalformedStreams => b"malformed_streams",
         DataFrameFlood => b"data_frame_flood",
-        _ => b"",
+        engine.BadPreface
+            | engine.FrameTooLarge
+            | engine.FrameLength(..)
+            | engine.StreamZero(..)
+            | engine.NonZeroStream(..)
+            | engine.BadPadding
+            | engine.ContinuationExpected
+            | engine.ContinuationUnexpected
+            | engine.IdleStream(..)
+            | engine.EvenStream
+            | engine.StreamIdRegressed
+            | engine.ClosedStream
+            | engine.Push
+            | engine.Hpack(..)
+            | engine.HeaderBlockTooLarge
+            | engine.SettingValue(..)
+            | engine.UnsolicitedAck
+            | engine.WindowOverflow
+            | engine.ZeroIncrement
+            | engine.ReceiveWindow
+            | engine.GoAwayRaised
+            | engine.SettingsTimeout
+            | engine.Local
+            | engine.UnexpectedPriorityUpdate => b"",
     }
     die(mut c, e, debug_text, mut out)
     e
@@ -1089,7 +1127,7 @@ fn conn_error(mut c: Connection, why: ConnReason, mut out: Bytes) -> ConnError {
 fn die(mut c: Connection, e: ConnError, debug_text: Bytes, mut out: Bytes) {
     let last = match c.goaway_sent {
         Some(prev) if prev < c.peer_last => prev,
-        _ => c.peer_last,
+        None | Some(..) => c.peer_last,
     }
     frame.write_goaway(last, h2.code_wire(e.code), debug_text, mut out)
     c.goaway_sent = Some(last)
@@ -3200,7 +3238,7 @@ pub fn goaway(mut c: Connection, code: h2.Code, debug_text: Bytes, mut out: Byte
     }
     let last = match c.goaway_sent {
         Some(prev) if prev < c.peer_last => prev,
-        _ => c.peer_last,
+        None | Some(..) => c.peer_last,
     }
     c.draining = None
     frame.write_goaway(last, h2.code_wire(code), debug_text, mut out)
@@ -3469,7 +3507,13 @@ pub fn head_state(c: Connection) -> HeadState {
         } else {
             NoHead
         },
-        _ => NoHead,
+        engine.RxPreface(..)
+            | engine.RxData(..)
+            | engine.RxEntries(..)
+            | engine.RxDebug(..)
+            | engine.RxPriority(..)
+            | engine.RxSkip(..)
+            | engine.RxDead => NoHead,
     }
 }
 
@@ -3482,7 +3526,7 @@ pub fn peer_settings(c: Connection) -> h2.Settings {
 pub fn quiescent(c: Connection) -> bool noalloc {
     let going = match (c.goaway_sent, c.goaway_received) {
         (None, None) => false,
-        _ => true,
+        (None | Some(..), None | Some(..)) => true,
     }
     going
         && c.peer_live == 0

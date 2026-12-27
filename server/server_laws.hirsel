@@ -208,7 +208,7 @@ fn room_handler(clock: Clock, take initial: h2.conn.Stream) waits {
                 host.sleep_until(clock, host.mono_ns(clock) + 3 * SECOND + id * 10000000)
                 return
             },
-            _ => return,
+            Ok(h2.conn.Head(..) | h2.conn.Body(..) | h2.conn.Tail(..)) | Error(..) => return,
         }
         for order in orders {
             if order == b'-' {
@@ -253,7 +253,16 @@ fn room_handler(clock: Clock, take initial: h2.conn.Stream) waits {
                     }
                 },
                 Error(NoRoom(_)) => list.push(mut answer, b'n'),
-                Error(_) => list.push(mut answer, b'e'),
+                Error(
+                    h2.conn.Net(..)
+                        | h2.conn.NoAlpn
+                        | h2.conn.Protocol(..)
+                        | Stream(..)
+                        | h2.conn.Refused(..)
+                        | h2.conn.GoAway(..)
+                        | h2.conn.Timeout
+                        | h2.conn.Closed,
+                ) => list.push(mut answer, b'e'),
             }
             let _ = h2.conn.write(s, answer, false)
         }
@@ -1481,7 +1490,22 @@ fn a_full_unit_queue_is_skipped_then_overload_is_closed(
     let mut buf: Bytes = list.with_capacity(1)
     match host.recv_bounded(mut reader, mut buf, 1, At(world.clock, 1000000000)) {
         Ok(0) | Error(Reset) => {},
-        _ => return Error("an excess socket stayed live"),
+        Ok(..)
+            | Error(
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | TimedOut
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace,
+            ) => return Error("an excess socket stayed live"),
     }
     let Ok(_) = conn.try_receive(first) else {
         return Error("first unit lost its socket")
@@ -1617,7 +1641,22 @@ fn losing_a_busy_unit_wakes_the_supervisor_and_reclaims_the_socket(
     let mut buf: Bytes = list.with_capacity(1)
     match host.recv_bounded(mut reader, mut buf, 1, At(world.clock, 1000000000)) {
         Ok(0) | Error(Reset) => Ok(()),
-        _ => Error("the unit left its connection open"),
+        Ok(..)
+            | Error(
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | TimedOut
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace,
+            ) => Error("the unit left its connection open"),
     }
 }
 

@@ -61,7 +61,7 @@ fn decode_stories(
             }
             let ok = match hpack.decode(mut d, wire, at, at + len, 1 << 32, mut out) {
                 Ok(Whole) => fields_digest(out, mut buf) == expected[k].1[seq],
-                _ => false,
+                Ok(hpack.Whole | hpack.Over(..)) | Error(..) => false,
             }
             if !ok {
                 string.push(mut bad, "\(encoder)/\(story)#\(seq) ")

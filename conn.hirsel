@@ -406,10 +406,14 @@ pub fn next(s: Stream) -> Result[Piece, Error] waits {
                 let _ = submit(s.tx, Consumed(s.id, n))
                 return Ok(Body(take body, end))
             },
-            Ok(Got(take piece)) => {
+            Ok(Got(Head(take head, end))) => {
+                let _ = submit(s.tx, Consumed(s.id, 0))
+                return Ok(Head(take head, end))
+            },
+            Ok(Got(Tail(take tail))) => {
                 // Every piece frees a slot. Only DATA earns flow-control credit.
                 let _ = submit(s.tx, Consumed(s.id, 0))
-                return Ok(take piece)
+                return Ok(Tail(take tail))
             },
             Ok(Gone(take error)) => return Error(take error),
             Ok(Hurry(lent)) => {
@@ -566,7 +570,18 @@ type Link {
 fn net_error(error: NetError) -> Error {
     match error {
         TimedOut => Timeout,
-        _ => Net(error),
+        Denied
+            | Refused
+            | Unreachable
+            | InUse
+            | Reset
+            | Aborted
+            | Other(..)
+            | Tls(..)
+            | BoundNotListening(..)
+            | Oversize(..)
+            | Exhausted
+            | NoSpace => Net(error),
     }
 }
 
@@ -579,8 +594,52 @@ fn read_loop(take job: ReadJob) -> Option[ReadHalf] waits {
         match host.recv_ready(mut read, Never) {
             Ok(()) => {},
             Error(Aborted) => return Some(take read),
-            Error(error) => {
-                let _ = channel.send(tx, ReadFailed(error))
+            Error(Denied) => {
+                let _ = channel.send(tx, ReadFailed(Denied))
+                return Some(take read)
+            },
+            Error(Refused) => {
+                let _ = channel.send(tx, ReadFailed(Refused))
+                return Some(take read)
+            },
+            Error(Unreachable) => {
+                let _ = channel.send(tx, ReadFailed(Unreachable))
+                return Some(take read)
+            },
+            Error(InUse) => {
+                let _ = channel.send(tx, ReadFailed(InUse))
+                return Some(take read)
+            },
+            Error(Reset) => {
+                let _ = channel.send(tx, ReadFailed(Reset))
+                return Some(take read)
+            },
+            Error(TimedOut) => {
+                let _ = channel.send(tx, ReadFailed(TimedOut))
+                return Some(take read)
+            },
+            Error(Other(code)) => {
+                let _ = channel.send(tx, ReadFailed(Other(code)))
+                return Some(take read)
+            },
+            Error(Tls(failure)) => {
+                let _ = channel.send(tx, ReadFailed(Tls(failure)))
+                return Some(take read)
+            },
+            Error(BoundNotListening(port)) => {
+                let _ = channel.send(tx, ReadFailed(BoundNotListening(port)))
+                return Some(take read)
+            },
+            Error(Oversize(max)) => {
+                let _ = channel.send(tx, ReadFailed(Oversize(max)))
+                return Some(take read)
+            },
+            Error(Exhausted) => {
+                let _ = channel.send(tx, ReadFailed(Exhausted))
+                return Some(take read)
+            },
+            Error(NoSpace) => {
+                let _ = channel.send(tx, ReadFailed(NoSpace))
                 return Some(take read)
             },
         }
@@ -604,7 +663,19 @@ fn write_all(mut w: WriteHalf, b: Bytes, until: Until) -> Result[(), NetError] w
                 at += n
             },
             Ok(_) => return Error(Reset),
-            Error(error) => return Error(error),
+            Error(Denied) => return Error(Denied),
+            Error(Refused) => return Error(Refused),
+            Error(Unreachable) => return Error(Unreachable),
+            Error(InUse) => return Error(InUse),
+            Error(Reset) => return Error(Reset),
+            Error(TimedOut) => return Error(TimedOut),
+            Error(Aborted) => return Error(Aborted),
+            Error(Other(code)) => return Error(Other(code)),
+            Error(Tls(failure)) => return Error(Tls(failure)),
+            Error(BoundNotListening(port)) => return Error(BoundNotListening(port)),
+            Error(Oversize(max)) => return Error(Oversize(max)),
+            Error(Exhausted) => return Error(Exhausted),
+            Error(NoSpace) => return Error(NoSpace),
         }
     }
     let _ = host.send_pair(mut w, empty, empty, until)?
@@ -621,7 +692,18 @@ fn write_loop(take job: WriteJob) -> Option[WriteHalf] waits {
         ] = match write_all(mut half, list.slice(b, at, list.len(b)), until) {
             Ok(()) => Ok(take b),
             Error(Aborted) => return Some(take half),
-            Error(error) => Error(error),
+            Error(Denied) => Error(Denied),
+            Error(Refused) => Error(Refused),
+            Error(Unreachable) => Error(Unreachable),
+            Error(InUse) => Error(InUse),
+            Error(Reset) => Error(Reset),
+            Error(TimedOut) => Error(TimedOut),
+            Error(Other(code)) => Error(Other(code)),
+            Error(Tls(failure)) => Error(Tls(failure)),
+            Error(BoundNotListening(port)) => Error(BoundNotListening(port)),
+            Error(Oversize(max)) => Error(Oversize(max)),
+            Error(Exhausted) => Error(Exhausted),
+            Error(NoSpace) => Error(NoSpace),
         }
         if let Error(_) = channel.send(tx, Written(take half, take result)) {
             break
@@ -688,7 +770,21 @@ fn finish_link(
             Written(take half, _) => {
                 write = Some(take half)
             },
-            take other => refuse(take other),
+            ReadFailed(..) => {},
+            Opening(_, _, _, take ack) => reply(ack, Error(Closed)),
+            Writing(_, _, take ack) => reply(ack, Error(Closed)),
+            Consumed(..)
+                | Kept(..)
+                | Cancelling(..)
+                | HandlerDone(..)
+                | GaveBack(..)
+                | Waiting(..)
+                | Pressed
+                | Silent => {},
+            Deadline(_, _, _, take ack) => reply(ack, Error(Closed)),
+            Reprioritize(_, _, take ack) => reply(ack, Error(Closed)),
+            Widening(_, _, take ack) => reply(ack, Error(Closed)),
+            Closing(_, take ack) => reply(ack, Ok(())),
         }
     }
     if secured {
@@ -1057,7 +1153,7 @@ fn tell(done: Done, take sent: Result[(), engine.SendRefusal]) {
 fn body_size(item: Item) -> u64 {
     match item {
         Got(Body(data, _)) => list.len(data),
-        _ => 0,
+        Got(Head(..) | Body(..) | Tail(..)) | Gone(..) | Hurry(..) | Probe => 0,
     }
 }
 
@@ -1105,8 +1201,24 @@ fn deliver(mut m: Machine, i: u64, take item: Item) -> bool {
 fn push_held(mut q: Deque[Item], take item: Item, size: u64, left: u64) {
     let (take data, end): (Bytes, bool) = match take item {
         Got(Body(take body, last)) => (take body, last),
-        take other => {
-            deque.push_back(mut q, take other)
+        Got(Head(take head, last)) => {
+            deque.push_back(mut q, Got(Head(take head, last)))
+            return
+        },
+        Got(Tail(take tail)) => {
+            deque.push_back(mut q, Got(Tail(take tail)))
+            return
+        },
+        Gone(take error) => {
+            deque.push_back(mut q, Gone(take error))
+            return
+        },
+        Hurry(n) => {
+            deque.push_back(mut q, Hurry(n))
+            return
+        },
+        Probe => {
+            deque.push_back(mut q, Probe)
             return
         },
     }
@@ -1121,7 +1233,12 @@ fn push_held(mut q: Deque[Item], take item: Item, size: u64, left: u64) {
                 return
             }
         },
-        Some(take other) => deque.push_back(mut q, take other),
+        Some(Got(Body(take prior, true))) => deque.push_back(mut q, Got(Body(take prior, true))),
+        Some(Got(Head(take head, end))) => deque.push_back(mut q, Got(Head(take head, end))),
+        Some(Got(Tail(take tail))) => deque.push_back(mut q, Got(Tail(take tail))),
+        Some(Gone(take error)) => deque.push_back(mut q, Gone(take error)),
+        Some(Hurry(n)) => deque.push_back(mut q, Hurry(n)),
+        Some(Probe) => deque.push_back(mut q, Probe),
         None => {},
     }
     let rest = size - at
@@ -1163,7 +1280,11 @@ fn trimmed(take item: Item) -> Item {
             list.append(mut exact, data)
             Got(Body(take exact, end))
         },
-        take other => take other,
+        Got(Head(take head, end)) => Got(Head(take head, end)),
+        Got(Tail(take tail)) => Got(Tail(take tail)),
+        Gone(take error) => Gone(take error),
+        Hurry(n) => Hurry(n),
+        Probe => Probe,
     }
 }
 
@@ -1403,7 +1524,18 @@ fn ask(mut m: Machine, id: u32, n: u64, take done: Done) waits {
         let lent = lend(mut m, j, n)
         let refused = match lent {
             Error(NoRoom(_)) => true,
-            _ => false,
+            Ok(..)
+                | Error(
+                    Net(..)
+                        | NoAlpn
+                        | Protocol(..)
+                        | Stream(..)
+                        | Refused(..)
+                        | GoAway(..)
+                        | Timeout
+                        | Closed
+                        | NoRoom(..),
+                ) => false,
         }
         if !refused || !may_wait || m.lent == 0 {
             reply(done, take lent)
@@ -2098,7 +2230,7 @@ fn answer_direct[S: shareable + send](
             )
             match resolved(mut m, steps, take made) {
                 Some(None) => return false,
-                Some(take reply) => take reply,
+                Some(Some(take reply)) => Some(take reply),
                 None => None,
             }
         },
@@ -2258,7 +2390,35 @@ fn feed[S: shareable + send](
                 at = list.len(chunk)
                 return Ok(())
             },
-            Ok(ev) => on_event(mut m, serving, ev, chunk)?,
+            Ok(Ignored | PeerSettings | SettingsAcked) => {},
+            Ok(Head(stream, end_stream)) => {
+                on_event(mut m, serving, Head(stream, end_stream), chunk)?
+            },
+            Ok(Informational(stream)) => {
+                on_event(mut m, serving, Informational(stream), chunk)?
+            },
+            Ok(Trailers(stream)) => on_event(mut m, serving, Trailers(stream), chunk)?,
+            Ok(Data(stream, lo, hi, end_stream)) => {
+                on_event(mut m, serving, Data(stream, lo, hi, end_stream), chunk)?
+            },
+            Ok(PeerReset(stream, code)) => {
+                on_event(mut m, serving, PeerReset(stream, code), chunk)?
+            },
+            Ok(StreamError(stream, code, why)) => {
+                on_event(mut m, serving, StreamError(stream, code, why), chunk)?
+            },
+            Ok(Writable(stream)) => on_event(mut m, serving, Writable(stream), chunk)?,
+            Ok(Pong(data)) => on_event(mut m, serving, Pong(data), chunk)?,
+            Ok(PeerPing) => on_event(mut m, serving, PeerPing, chunk)?,
+            Ok(GoAway(last_stream, code)) => {
+                on_event(mut m, serving, GoAway(last_stream, code), chunk)?
+            },
+            Ok(Unprocessed(stream)) => {
+                on_event(mut m, serving, Unprocessed(stream), chunk)?
+            },
+            Ok(PriorityUpdate(stream, priority)) => {
+                on_event(mut m, serving, PriorityUpdate(stream, priority), chunk)?
+            },
             Error(e) => return Error(Protocol(e)),
         }
     }
@@ -2460,7 +2620,7 @@ fn pump_write(mut m: Machine, i: u64, take write: QueuedWrite, mut full: bool) -
     }
     let ends = match ending {
         EndData => true,
-        _ => false,
+        Open | SendTrailers(..) => false,
     }
     let mut pos = at
     let sent = send_part(mut m, id, body, mut pos, ends, mut full)
@@ -2676,7 +2836,18 @@ fn read_lent(mut m: Machine, mut half: ReadHalf) -> Result[Option[Bytes], NetErr
             m.read_buf = Some(take data)
             Ok(None)
         },
-        Error(error) => Error(error),
+        Error(Denied) => Error(Denied),
+        Error(Refused) => Error(Refused),
+        Error(Unreachable) => Error(Unreachable),
+        Error(InUse) => Error(InUse),
+        Error(Reset) => Error(Reset),
+        Error(Aborted) => Error(Aborted),
+        Error(Other(code)) => Error(Other(code)),
+        Error(Tls(failure)) => Error(Tls(failure)),
+        Error(BoundNotListening(port)) => Error(BoundNotListening(port)),
+        Error(Oversize(max)) => Error(Oversize(max)),
+        Error(Exhausted) => Error(Exhausted),
+        Error(NoSpace) => Error(NoSpace),
     }
 }
 
@@ -2829,7 +3000,22 @@ fn check_expiry(c: engine.Connection, role: h2.Role, expiry: Expiry) -> Result[(
     match expiry {
         Reset(Cancel) => Ok(()),
         _ if role == Client => Error(Refused(WrongRole)),
-        Reset(_) => Ok(()),
+        Reset(
+            h2.NoError
+                | h2.Protocol
+                | h2.Internal
+                | h2.FlowControl
+                | h2.SettingsTimeout
+                | h2.StreamClosed
+                | h2.FrameSize
+                | h2.RefusedStream
+                | h2.Compression
+                | h2.Connect
+                | h2.EnhanceYourCalm
+                | h2.InadequateSecurity
+                | h2.Http11Required
+                | h2.Unknown(..),
+        ) => Ok(()),
         Trailers(
             headers,
         ) => match engine.check_terminal_headers(c, headers.trailers_only, headers.trailers) {
@@ -3085,6 +3271,12 @@ fn give_way(mut m: Machine) waits {
 /// The largest output buffer a connection keeps between writes: one frame of the default size.
 const KEPT_OUTPUT: u64 = 16384 + frame.HEADER_LEN
 
+fn flush_failed(mut m: Machine, take half: WriteHalf, error: NetError) -> Result[bool, Error] {
+    m.write = Some(take half)
+    list.clear(mut m.out)
+    Error(net_error(error))
+}
+
 /// Keeps a written packet's buffer for the next packet.
 fn keep_output(mut m: Machine, take sent: Bytes) {
     if list.len(m.out) == 0 && list.capacity(sent) <= KEPT_OUTPUT {
@@ -3122,11 +3314,20 @@ fn flush(mut m: Machine, link: Link, t: u64, until: Until) -> Result[bool, Error
                 return Error(net_error(Reset))
             },
             Error(TimedOut) => break,
-            Error(error) => {
-                m.write = Some(take half)
-                list.clear(mut m.out)
-                return Error(net_error(error))
+            Error(Denied) => return flush_failed(mut m, take half, Denied),
+            Error(Refused) => return flush_failed(mut m, take half, Refused),
+            Error(Unreachable) => return flush_failed(mut m, take half, Unreachable),
+            Error(InUse) => return flush_failed(mut m, take half, InUse),
+            Error(Reset) => return flush_failed(mut m, take half, Reset),
+            Error(Aborted) => return flush_failed(mut m, take half, Aborted),
+            Error(Other(code)) => return flush_failed(mut m, take half, Other(code)),
+            Error(Tls(failure)) => return flush_failed(mut m, take half, Tls(failure)),
+            Error(BoundNotListening(port)) => {
+                return flush_failed(mut m, take half, BoundNotListening(port))
             },
+            Error(Oversize(max)) => return flush_failed(mut m, take half, Oversize(max)),
+            Error(Exhausted) => return flush_failed(mut m, take half, Exhausted),
+            Error(NoSpace) => return flush_failed(mut m, take half, NoSpace),
         }
     }
     if at == end {
@@ -3135,11 +3336,20 @@ fn flush(mut m: Machine, link: Link, t: u64, until: Until) -> Result[bool, Error
                 confirmed = true
             },
             Error(TimedOut) => {},
-            Error(error) => {
-                m.write = Some(take half)
-                list.clear(mut m.out)
-                return Error(net_error(error))
+            Error(Denied) => return flush_failed(mut m, take half, Denied),
+            Error(Refused) => return flush_failed(mut m, take half, Refused),
+            Error(Unreachable) => return flush_failed(mut m, take half, Unreachable),
+            Error(InUse) => return flush_failed(mut m, take half, InUse),
+            Error(Reset) => return flush_failed(mut m, take half, Reset),
+            Error(Aborted) => return flush_failed(mut m, take half, Aborted),
+            Error(Other(code)) => return flush_failed(mut m, take half, Other(code)),
+            Error(Tls(failure)) => return flush_failed(mut m, take half, Tls(failure)),
+            Error(BoundNotListening(port)) => {
+                return flush_failed(mut m, take half, BoundNotListening(port))
             },
+            Error(Oversize(max)) => return flush_failed(mut m, take half, Oversize(max)),
+            Error(Exhausted) => return flush_failed(mut m, take half, Exhausted),
+            Error(NoSpace) => return flush_failed(mut m, take half, NoSpace),
         }
     }
     if confirmed {
@@ -3294,7 +3504,17 @@ fn refuse(take command: Inbox) {
         Reprioritize(_, _, take ack) => reply(ack, Error(Closed)),
         Widening(_, _, take ack) => reply(ack, Error(Closed)),
         Closing(_, take ack) => reply(ack, Ok(())),
-        _ => {},
+        Readable(..)
+            | ReadFailed(..)
+            | Written(..)
+            | Consumed(..)
+            | Kept(..)
+            | Cancelling(..)
+            | HandlerDone(..)
+            | GaveBack(..)
+            | Waiting(..)
+            | Pressed
+            | Silent => {},
     }
 }
 
@@ -3352,7 +3572,22 @@ fn settle_writer(mut m: Machine, link: Link, inbox: Receiver[Inbox], deadline: u
                 m.read = Some(take half)
             },
             Ok(ReadFailed(_)) => {},
-            Ok(take other) => refuse(take other),
+            Ok(Opening(_, _, _, take ack)) => reply(ack, Error(Closed)),
+            Ok(Writing(_, _, take ack)) => reply(ack, Error(Closed)),
+            Ok(
+                Consumed(..)
+                    | Kept(..)
+                    | Cancelling(..)
+                    | HandlerDone(..)
+                    | GaveBack(..)
+                    | Waiting(..)
+                    | Pressed
+                    | Silent,
+            ) => {},
+            Ok(Deadline(_, _, _, take ack)) => reply(ack, Error(Closed)),
+            Ok(Reprioritize(_, _, take ack)) => reply(ack, Error(Closed)),
+            Ok(Widening(_, _, take ack)) => reply(ack, Error(Closed)),
+            Ok(Closing(_, take ack)) => reply(ack, Ok(())),
             Error(_) => return,
         }
     }
@@ -3388,7 +3623,14 @@ fn wind_down(mut m: Machine, take link: Link, inbox: Receiver[Inbox], error: Err
     settle_writer(mut m, link, inbox, deadline)
     let finish_deadline = match error {
         Timeout => now(m),
-        _ => deadline,
+        Net(..)
+            | NoAlpn
+            | Protocol(..)
+            | Stream(..)
+            | Refused(..)
+            | GoAway(..)
+            | Closed
+            | NoRoom(..) => deadline,
     }
     let read = replace(mut m.read, None)
     let write = replace(mut m.write, None)
@@ -3522,7 +3764,13 @@ fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
     let handler_share = handler_charge(o)
     let reuses_replies = match serving {
         Some(Serving(handler: Handler(answer: Some(Into(..)), ..), ..)) => true,
-        _ => false,
+        None
+            | Some(
+                Serving(
+                    state: _,
+                    handler: Handler(run: _, answer: None | Some(Return(..) | Into(..))),
+                ),
+            ) => false,
     }
     let mut m = Machine(
         failures: take failures,
@@ -3996,7 +4244,7 @@ fn accept_h2(
     }
     match std.https.accept(take hello, server, ["h2"], until) {
         Ok((take r, take w, Some(0))) => Ok((take r, take w)),
-        Ok(_) => Error(NoAlpn),
+        Ok((_, _, None | Some(..))) => Error(NoAlpn),
         Error(e) => Error(net_error(e)),
     }
 }
