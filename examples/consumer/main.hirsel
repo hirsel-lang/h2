@@ -18,8 +18,12 @@ fn deliver(
     let mut at: u64 = 0
     loop {
         match h2.engine.receive(mut to, mut pool, from, mut at, mut scratch, mut back) {
-            Ok(NeedMore) => break,
-            Ok(ev) => list.push(mut events, ev),
+            Ok(ev) => {
+                if ev == NeedMore {
+                    break
+                }
+                list.push(mut events, ev)
+            }
             Error(_) => return Error(Exit(status: 1)),
         }
     }
