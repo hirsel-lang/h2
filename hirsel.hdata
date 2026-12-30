@@ -4,6 +4,7 @@ pkg_v1.Workspace(
         name: "hirsel.ai/h2",
         version: "6.0.0",
         min_hirsel: "0.6.0",
+        license: Some("MIT AND BSD-3-Clause"),
         description: Some(
             "HTTP/2 framing, HPACK, a connection engine, and client and connection drivers for Hirsel",
         ),
@@ -20,6 +21,7 @@ pkg_v1.Workspace(
             ("conn.hirsel", "conn"),
             ("pool.hirsel", "conn"),
         ],
+        assets: Some(["NOTICES.md"]),
         dependencies: [
             ("std", Toolchain(package: "std", major: 1, authority: [])),
             (
@@ -27,10 +29,10 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/http_wire",
                     major: 1,
-                    root: "sha256:5cb60f066c18107203266c604ad4b3a14802e6ad41802f87d83109b7bbacdc6a",
+                    root: "sha256:bb7506bcb117ad4461ebfc82d2c8a72e66bb051e628ec49d058ccdea97c37681",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/http_wire",
-                        rev: "8aa60c0520c47c342fe9fd0fdedc697faf441566",
+                        rev: "b0bf291f084ab43df9cb9dbdf85d5b8134ee6d66",
                         reference: None,
                         dir: None,
                     ),

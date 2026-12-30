@@ -291,7 +291,8 @@ fn dispatch(
             Error(Full(take back)) => {
                 pending = take back
             },
-            Error(_) => return false,
+            Error(Closed(..)) => return false,
+            Error(..) => fail("h2_server: a socket is larger than its connection"),
         }
     }
     true
@@ -315,7 +316,15 @@ fn start_member(
                 Pool(_, h2.conn.Online(take to)),
             ) => return Ok(Member(to: take to, outstanding: 0, queued: 0)),
             Error(Empty) => return Error(h2.conn.Timeout),
-            _ => return Error(h2.conn.Closed),
+            Ok(
+                Install(..)
+                    | Pool(_, h2.conn.Online(..) | h2.conn.Dequeued | h2.conn.Released)
+                    | Exited(..)
+                    | Arrival(..)
+                    | ListenerLost(..)
+                    | StopAt(..),
+            )
+                | Error(Empty | Closed | Capacity(..)) => return Error(h2.conn.Closed),
         }
     }
 }
@@ -349,7 +358,7 @@ fn drain_group(
             Ok(Exited(_)) => {
                 remaining -= 1
             },
-            Ok(_) => {},
+            Ok(Install(..) | Pool(..) | Arrival(..) | ListenerLost(..) | StopAt(..)) => {},
             Error(_) => break,
         }
     }
@@ -361,7 +370,7 @@ fn drain_group(
     while let Some(take child) = list.pop(mut units) {
         match task.join(take child) {
             Ok(true) => {},
-            _ => {
+            Ok(..) | Error(..) => {
                 failed = true
             },
         }
@@ -448,11 +457,11 @@ pub fn serve[X: cross, S: shareable + send](
             handler,
         )
         let run: fn(take Launch[X, S]) -> bool waits = run_unit
-        let child = match placement {
+        let child: Result[Task[bool], (Capacity, Launch[X, S])] = match placement {
             None => task.try_spawn_unit(tasks, bytes limits.unit_bytes, take launch, run),
             Some(c) => task.try_spawn_unit_on(tasks, c, bytes limits.unit_bytes, take launch, run),
         }
-        match take child {
+        match child {
             Ok(take unit) => list.push(mut units, take unit),
             Error((cap, _)) => return Error(h2.conn.NoRoom(cap)),
         }
@@ -498,7 +507,18 @@ pub fn serve[X: cross, S: shareable + send](
                 reason = Error(
                     match e {
                         TimedOut => h2.conn.Timeout,
-                        _ => h2.conn.Net(e),
+                        Denied
+                            | Refused
+                            | Unreachable
+                            | InUse
+                            | Reset
+                            | Aborted
+                            | Other(..)
+                            | Tls(..)
+                            | BoundNotListening(..)
+                            | Oversize(..)
+                            | Exhausted
+                            | NoSpace => h2.conn.Net(e),
                     },
                 )
                 break
@@ -512,7 +532,12 @@ pub fn serve[X: cross, S: shareable + send](
                 reason = Ok(())
                 break
             },
-            _ => break,
+            Install(..)
+                | Pool(_, h2.conn.Online(..) | h2.conn.Dequeued | h2.conn.Released)
+                | Exited(..)
+                | Arrival(..)
+                | ListenerLost(..)
+                | StopAt(..) => break,
         }
     }
     let deadline = std.order.min(until, int.saturating_add(host.mono_ns(clock), limits.drain_ns))

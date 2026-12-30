@@ -61,7 +61,27 @@ pub fn feed(mut t: Twin, b: Bytes) {
     loop {
         match engine.receive(mut t.c, mut t.pool, b, mut at, mut t.scratch, mut t.out) {
             Ok(NeedMore) => return,
-            Ok(ev) => on_event(mut t, b, ev),
+            Ok(Ignored) => on_event(mut t, b, Ignored),
+            Ok(PeerSettings) => on_event(mut t, b, PeerSettings),
+            Ok(SettingsAcked) => on_event(mut t, b, SettingsAcked),
+            Ok(Head(stream, end_stream)) => on_event(mut t, b, Head(stream, end_stream)),
+            Ok(Informational(stream)) => on_event(mut t, b, Informational(stream)),
+            Ok(Trailers(stream)) => on_event(mut t, b, Trailers(stream)),
+            Ok(
+                Data(stream, lo, hi, end_stream),
+            ) => on_event(mut t, b, Data(stream, lo, hi, end_stream)),
+            Ok(PeerReset(stream, code)) => on_event(mut t, b, PeerReset(stream, code)),
+            Ok(
+                StreamError(stream, code, why),
+            ) => on_event(mut t, b, StreamError(stream, code, why)),
+            Ok(Writable(stream)) => on_event(mut t, b, Writable(stream)),
+            Ok(Pong(data)) => on_event(mut t, b, Pong(data)),
+            Ok(PeerPing) => on_event(mut t, b, PeerPing),
+            Ok(GoAway(last_stream, code)) => on_event(mut t, b, GoAway(last_stream, code)),
+            Ok(Unprocessed(stream)) => on_event(mut t, b, Unprocessed(stream)),
+            Ok(
+                PriorityUpdate(stream, priority),
+            ) => on_event(mut t, b, PriorityUpdate(stream, priority)),
             Error(e) => {
                 flush_run(mut t)
                 string.push(mut t.trace, "conn-error ")

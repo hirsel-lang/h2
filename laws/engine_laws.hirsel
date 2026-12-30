@@ -38,7 +38,27 @@ fn push(mut p: Peer, b: Bytes) {
     loop {
         match engine.receive(mut p.c, mut p.pool, b, mut at, mut p.scratch, mut p.out) {
             Ok(NeedMore) => return,
-            Ok(ev) => list.push(mut p.events, ev),
+            Ok(Ignored) => list.push(mut p.events, Ignored),
+            Ok(PeerSettings) => list.push(mut p.events, PeerSettings),
+            Ok(SettingsAcked) => list.push(mut p.events, SettingsAcked),
+            Ok(Head(stream, end_stream)) => list.push(mut p.events, Head(stream, end_stream)),
+            Ok(Informational(stream)) => list.push(mut p.events, Informational(stream)),
+            Ok(Trailers(stream)) => list.push(mut p.events, Trailers(stream)),
+            Ok(
+                Data(stream, lo, hi, end_stream),
+            ) => list.push(mut p.events, Data(stream, lo, hi, end_stream)),
+            Ok(PeerReset(stream, code)) => list.push(mut p.events, PeerReset(stream, code)),
+            Ok(
+                StreamError(stream, code, why),
+            ) => list.push(mut p.events, StreamError(stream, code, why)),
+            Ok(Writable(stream)) => list.push(mut p.events, Writable(stream)),
+            Ok(Pong(data)) => list.push(mut p.events, Pong(data)),
+            Ok(PeerPing) => list.push(mut p.events, PeerPing),
+            Ok(GoAway(last_stream, code)) => list.push(mut p.events, GoAway(last_stream, code)),
+            Ok(Unprocessed(stream)) => list.push(mut p.events, Unprocessed(stream)),
+            Ok(
+                PriorityUpdate(stream, priority),
+            ) => list.push(mut p.events, PriorityUpdate(stream, priority)),
             Error(e) => {
                 p.err = Some(e)
                 return
@@ -973,7 +993,7 @@ pub fn engine_reservation_is_exact() -> Result[(), String] {
     let short = bound bytes idle_n - 1 {
         match engine.new(Server, h2.limits(), pool) {
             Error(NoRoom(_)) => true,
-            _ => false,
+            Ok(..) | Error(engine.BadLimit(..) | engine.NoRoom(..)) => false,
         }
     }
     if let Ok(true) = short {} else {
@@ -982,7 +1002,7 @@ pub fn engine_reservation_is_exact() -> Result[(), String] {
     let exact = bound bytes idle_n {
         match engine.new(Server, h2.limits(), pool) {
             Ok(_) => true,
-            _ => false,
+            Error(..) => false,
         }
     }
     if let Ok(true) = exact {} else {
@@ -1030,7 +1050,22 @@ pub fn engine_reservation_is_exact() -> Result[(), String] {
                         engine.consumed(mut c, mut pool, s, hi - lo)
                         let _ = engine.write_credit(mut c, mut pool, 1 << 20, mut out)
                     },
-                    Ok(_) => {},
+                    Ok(
+                        engine.Ignored
+                            | engine.PeerSettings
+                            | engine.SettingsAcked
+                            | engine.Head(..)
+                            | engine.Informational(..)
+                            | engine.Trailers(..)
+                            | engine.PeerReset(..)
+                            | engine.StreamError(..)
+                            | engine.Writable(..)
+                            | engine.Pong(..)
+                            | engine.PeerPing
+                            | engine.GoAway(..)
+                            | engine.Unprocessed(..)
+                            | engine.PriorityUpdate(..),
+                    ) => {},
                     Error(_) => break,
                 }
                 engine.drained(mut c)
@@ -1099,7 +1134,8 @@ fn refuses(
     let hi = lo + int.widen(h.length)
     match hpack.decode(mut d, p.out, lo, hi, 65536, mut got_f) {
         Ok(Whole) => {},
-        _ => return fail(label, string.from("the next head does not decode")),
+        Ok(hpack.Whole | hpack.Over(..))
+            | Error(..) => return fail(label, string.from("the next head does not decode")),
     }
     if !same_fields(got_f, ok) {
         return fail(label, string.from("encoder moved on a refusal"))
@@ -1160,7 +1196,16 @@ pub fn engine_field_bytes_are_judged_at_every_place() -> Result[(), String] {
                         let got = match engine.check_terminal_headers(p.c, f, trailers) {
                             Ok(_) => None,
                             Error(Message(fault)) => Some(fault),
-                            Error(_) => return fail("field bytes", string.from("another refusal")),
+                            Error(
+                                engine.Dead
+                                    | engine.GoingAway
+                                    | engine.StreamLimit
+                                    | engine.IdsExhausted
+                                    | engine.NotOpen(..)
+                                    | engine.WrongRole
+                                    | engine.HeaderListTooLarge(..)
+                                    | engine.Phase,
+                            ) => return fail("field bytes", string.from("another refusal")),
                         }
                         if got != want {
                             return fail(
@@ -1363,7 +1408,18 @@ pub fn engine_goaway_reports_unprocessed_streams() -> Result[(), String] {
     }
     match engine.open(mut p.c, mut p.pool, request(), true, mut p.scratch, mut p.out) {
         Error(GoingAway) => {},
-        _ => return fail(string.from("goaway"), string.from("open after GOAWAY not GoingAway")),
+        Ok(..)
+            | Error(
+                engine.Dead
+                    | engine.GoingAway
+                    | engine.StreamLimit
+                    | engine.IdsExhausted
+                    | engine.NotOpen(..)
+                    | engine.WrongRole
+                    | engine.Message(..)
+                    | engine.HeaderListTooLarge(..)
+                    | engine.Phase,
+            ) => return fail(string.from("goaway"), string.from("open after GOAWAY not GoingAway")),
     }
     // Lowering is allowed; raising is a connection PROTOCOL_ERROR.
     list.clear(mut b)
@@ -2050,7 +2106,23 @@ fn check_idle_cap(label: String, l: h2.Limits) -> Result[(), String] {
                 ))
                 let _ = engine.release_stream(mut c, mut pool, 1)
             },
-            Ok(_) => {},
+            Ok(
+                engine.Ignored
+                    | engine.PeerSettings
+                    | engine.SettingsAcked
+                    | engine.Head(..)
+                    | engine.Informational(..)
+                    | engine.Trailers(..)
+                    | engine.Data(..)
+                    | engine.PeerReset(..)
+                    | engine.StreamError(..)
+                    | engine.Writable(..)
+                    | engine.Pong(..)
+                    | engine.PeerPing
+                    | engine.GoAway(..)
+                    | engine.Unprocessed(..)
+                    | engine.PriorityUpdate(..),
+            ) => {},
             Error(_) => return fail(label, string.from("unexpected error serving idle check")),
         }
     }
@@ -3512,12 +3584,28 @@ fn feed_slice(
     loop {
         match engine.receive(mut c, mut pool, chunk, mut at, mut scratch, mut out) {
             Ok(NeedMore) => return Ok(()),
-            Ok(ev) => {
-                if let Data(lo: lo, hi: hi, ..) = ev {
-                    list.append(mut got_data, list.slice(chunk, lo, hi))
-                }
-                list.push(mut events, ev)
+            Ok(Ignored) => list.push(mut events, Ignored),
+            Ok(PeerSettings) => list.push(mut events, PeerSettings),
+            Ok(SettingsAcked) => list.push(mut events, SettingsAcked),
+            Ok(Head(stream, end_stream)) => list.push(mut events, Head(stream, end_stream)),
+            Ok(Informational(stream)) => list.push(mut events, Informational(stream)),
+            Ok(Trailers(stream)) => list.push(mut events, Trailers(stream)),
+            Ok(Data(stream, lo, hi, end_stream)) => {
+                list.append(mut got_data, list.slice(chunk, lo, hi))
+                list.push(mut events, Data(stream, lo, hi, end_stream))
             },
+            Ok(PeerReset(stream, code)) => list.push(mut events, PeerReset(stream, code)),
+            Ok(
+                StreamError(stream, code, why),
+            ) => list.push(mut events, StreamError(stream, code, why)),
+            Ok(Writable(stream)) => list.push(mut events, Writable(stream)),
+            Ok(Pong(data)) => list.push(mut events, Pong(data)),
+            Ok(PeerPing) => list.push(mut events, PeerPing),
+            Ok(GoAway(last_stream, code)) => list.push(mut events, GoAway(last_stream, code)),
+            Ok(Unprocessed(stream)) => list.push(mut events, Unprocessed(stream)),
+            Ok(
+                PriorityUpdate(stream, priority),
+            ) => list.push(mut events, PriorityUpdate(stream, priority)),
             Error(e) => return Error("unexpected connection error \(h2.code_wire(e.code))"),
         }
     }
@@ -3831,7 +3919,70 @@ fn check_mux_script(sc: MuxScript) -> Result[(), String] {
                                     return Error("step \(step): unexpected Ignored on live stream")
                                 }
                             },
-                            _ => return Error("step \(step): unexpected event during DATA"),
+                            engine.NeedMore
+                                | engine.Ignored
+                                | engine.PeerSettings
+                                | engine.SettingsAcked
+                                | engine.Head(..)
+                                | engine.Informational(..)
+                                | engine.Trailers(..)
+                                | engine.Data(..)
+                                | engine.PeerReset(..)
+                                | engine.StreamError(
+                                    stream: _,
+                                    code: h2.NoError
+                                        | h2.Protocol
+                                        | h2.Internal
+                                        | h2.FlowControl
+                                        | h2.SettingsTimeout
+                                        | h2.StreamClosed
+                                        | h2.FrameSize
+                                        | h2.RefusedStream
+                                        | h2.Cancel
+                                        | h2.Compression
+                                        | h2.Connect
+                                        | h2.EnhanceYourCalm
+                                        | h2.InadequateSecurity
+                                        | h2.Http11Required
+                                        | h2.Unknown(..),
+                                    why: engine.Malformed(
+                                        engine.UppercaseName
+                                            | engine.BadName
+                                            | engine.BadValue
+                                            | engine.PseudoAfterRegular
+                                            | engine.UnknownPseudo
+                                            | engine.DuplicatePseudo
+                                            | engine.MissingPseudo
+                                            | engine.WrongDirectionPseudo
+                                            | engine.EmptyPath
+                                            | engine.ConnectionSpecific
+                                            | engine.TeNotTrailers
+                                            | engine.PseudoInTrailers
+                                            | engine.TrailersWithoutEndStream
+                                            | engine.BadContentLength
+                                            | engine.ContentLengthMismatch
+                                            | engine.BadStatus
+                                            | engine.DataBeforeHead
+                                            | engine.HeadAfterEnd,
+                                    )
+                                        | engine.HeaderListTooLarge
+                                        | engine.HalfClosed
+                                        | engine.Closed
+                                        | engine.Refused
+                                        | engine.WindowOverflow
+                                        | engine.ZeroIncrement
+                                        | engine.ReceiveWindow
+                                        | engine.FrameLength
+                                        | engine.SelfDependency,
+                                )
+                                | engine.Writable(..)
+                                | engine.Pong(..)
+                                | engine.PeerPing
+                                | engine.GoAway(..)
+                                | engine.Unprocessed(..)
+                                | engine.PriorityUpdate(
+                                    ..,
+                                ) => return Error("step \(step): unexpected event during DATA"),
                         }
                     }
                     list.append(mut frame_got, got_part)
@@ -4749,7 +4900,23 @@ pub fn engine_goaway_retires_scheduler_and_quiescence_invariants() -> Result[(),
         loop {
             match engine.receive(mut c, mut pool, init_wire, mut at, mut sc, mut out) {
                 Ok(NeedMore) => break,
-                Ok(_) => {},
+                Ok(
+                    engine.Ignored
+                        | engine.PeerSettings
+                        | engine.SettingsAcked
+                        | engine.Head(..)
+                        | engine.Informational(..)
+                        | engine.Trailers(..)
+                        | engine.Data(..)
+                        | engine.PeerReset(..)
+                        | engine.StreamError(..)
+                        | engine.Writable(..)
+                        | engine.Pong(..)
+                        | engine.PeerPing
+                        | engine.GoAway(..)
+                        | engine.Unprocessed(..)
+                        | engine.PriorityUpdate(..),
+                ) => {},
                 Error(_) => return fail("goaway trial \(trial)", "handshake failed"),
             }
         }
@@ -4913,7 +5080,20 @@ pub fn engine_goaway_retires_scheduler_and_quiescence_invariants() -> Result[(),
                         }
                         list.push(mut got_wakes, stream)
                     },
-                    Ok(_) => {},
+                    Ok(
+                        engine.Ignored
+                            | engine.PeerSettings
+                            | engine.SettingsAcked
+                            | engine.Head(..)
+                            | engine.Informational(..)
+                            | engine.Trailers(..)
+                            | engine.Data(..)
+                            | engine.PeerReset(..)
+                            | engine.StreamError(..)
+                            | engine.Pong(..)
+                            | engine.PeerPing
+                            | engine.PriorityUpdate(..),
+                    ) => {},
                     Error(_) => return fail("goaway trial \(trial)", "unexpected conn error"),
                 }
                 engine.drained(mut c)
@@ -5084,7 +5264,10 @@ pub fn engine_malformed_end_stream_content_length_zero_leak_and_isolation() -> R
     remote_headers(mut p_def, 67, with(common("POST"), "content-length: 5\n"), true)
     match p_def.err {
         Some(e) if e.code == EnhanceYourCalm && e.why == MalformedStreams => {},
-        _ => return fail(
+        None
+            | Some(
+                ..,
+            ) => return fail(
             "default rapid-reset isolation",
             "33rd malformed did not report MalformedStreams",
         ),
@@ -5113,7 +5296,23 @@ pub fn engine_malformed_end_stream_content_length_zero_leak_and_isolation() -> R
     loop {
         match engine.receive(mut c, mut pool, init, mut at, mut scratch, mut out) {
             Ok(NeedMore) => break,
-            Ok(_) => {},
+            Ok(
+                engine.Ignored
+                    | engine.PeerSettings
+                    | engine.SettingsAcked
+                    | engine.Head(..)
+                    | engine.Informational(..)
+                    | engine.Trailers(..)
+                    | engine.Data(..)
+                    | engine.PeerReset(..)
+                    | engine.StreamError(..)
+                    | engine.Writable(..)
+                    | engine.Pong(..)
+                    | engine.PeerPing
+                    | engine.GoAway(..)
+                    | engine.Unprocessed(..)
+                    | engine.PriorityUpdate(..),
+            ) => {},
             Error(_) => return fail("zero-leak pool", "handshake failed"),
         }
     }
@@ -5291,14 +5490,14 @@ pub fn engine_content_length_truncation_and_bodyless_matrix() -> Result[(), Stri
                         4 => 1,
                         5 => match cl {
                             Some(n) if n <= 5 => n,
-                            _ => 0,
+                            None | Some(..) => 0,
                         },
                         _ => if bodyless {
                             1
                         } else {
                             match cl {
                                 Some(n) if n <= 5 => n + 1,
-                                _ => 1,
+                                None | Some(..) => 1,
                             }
                         },
                     }
