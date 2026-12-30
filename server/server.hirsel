@@ -292,6 +292,7 @@ fn dispatch(
                 pending = take back
             },
             Error(Closed(..)) => return false,
+            Error(..) => fail("h2_server: a socket is larger than its connection"),
         }
     }
     true

@@ -10,7 +10,7 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/h2_server@2", LockRow(
             kind: Member(
-                version: "2.0.0",
+                version: "2.0.1",
                 dir: "server",
             ),
             edges: ["hirsel.ai/h2@6", "std@1"],
