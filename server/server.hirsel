@@ -47,7 +47,7 @@ type Launch[X: cross, S: shareable + send]: cross {
     life: core.Client[()],
     failures: core.Client[h2.conn.HandlerFailure],
     seed: X,
-    make: fn(take X, u64) -> Option[(h2.conn.Options, S)] waits,
+    make: fn(take X, u64) -> Option[(h2.conn.Options, S)],
     handler: h2.conn.Handler[S],
 }
 
@@ -74,7 +74,7 @@ fn generation(
     events: core.Client[Notice],
     parts: u64,
     room: u64,
-) -> Option[std.https.Server] waits {
+) -> Option[std.https.Server] {
     let opened: Result[
         (core.Client[Material], core.Inbox[Material]),
         Capacity,
@@ -117,13 +117,13 @@ type Watch: send {
     index: u64,
 }
 
-fn watch_end(take watch: Watch) waits {
+fn watch_end(take watch: Watch) {
     let Watch(life: take life, events: take events, index) = take watch
     let _ = conn.receive(life)
     let _ = conn.send(events, Exited(index))
 }
 
-fn report_failures(take job: (Stderr, Clock, core.Inbox[h2.conn.HandlerFailure])) waits {
+fn report_failures(take job: (Stderr, Clock, core.Inbox[h2.conn.HandlerFailure])) {
     let (err, clock, take rx) = take job
     let mut next: Inline[u64, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
     while let Ok(note) = conn.receive(rx) {
@@ -183,7 +183,7 @@ pub fn log_failures(
     }
 }
 
-fn run_unit[X: cross, S: shareable + send](take launch: Launch[X, S]) -> bool waits {
+fn run_unit[X: cross, S: shareable + send](take launch: Launch[X, S]) -> bool {
     let Launch(
         index,
         tasks,
@@ -231,7 +231,7 @@ type AcceptJob: send {
     events: core.Client[Notice],
 }
 
-fn accept_loop(take job: AcceptJob) waits {
+fn accept_loop(take job: AcceptJob) {
     let AcceptJob(listener: take l, events: take events) = take job
     let mut listener = take l
     loop {
@@ -252,7 +252,7 @@ type Shutdown: send {
     events: core.Client[Notice],
 }
 
-fn watch_stop(take job: Shutdown) waits {
+fn watch_stop(take job: Shutdown) {
     if let Ok(until) = channel.receive(job.stop) {
         let at = match until {
             At(_, t) => t,
@@ -303,7 +303,7 @@ fn start_member(
     identities: List[std.https.Identity],
     clock: Clock,
     deadline: u64,
-) -> Result[Member, h2.conn.Error] waits {
+) -> Result[Member, h2.conn.Error] {
     loop {
         if host.mono_ns(clock) >= deadline {
             return Error(h2.conn.Timeout)
@@ -329,7 +329,7 @@ fn start_member(
     }
 }
 
-fn cancel_all(mut children: List[Task[()]]) waits {
+fn cancel_all(mut children: List[Task[()]]) {
     for i in 0u64 .. list.len(children) {
         task.cancel(mut children[i])
     }
@@ -345,7 +345,7 @@ fn drain_group(
     clock: Clock,
     deadline: u64,
     ended: u64,
-) -> Result[(), h2.conn.Error] waits {
+) -> Result[(), h2.conn.Error] {
     let mut remaining = list.len(units) - ended
     let mut failed = false
     for member in members {
@@ -396,9 +396,9 @@ pub fn serve[X: cross, S: shareable + send](
     limits: ServerLimits,
     take control: Control,
     take seeds: List[X],
-    make: fn(take X, u64) -> Option[(h2.conn.Options, S)] waits,
+    make: fn(take X, u64) -> Option[(h2.conn.Options, S)],
     handler: h2.conn.Handler[S],
-) -> Result[(), h2.conn.Error] waits {
+) -> Result[(), h2.conn.Error] {
     if list.len(listeners) == 0
         || limits.units == 0
         || list.len(seeds) != limits.units
@@ -456,7 +456,7 @@ pub fn serve[X: cross, S: shareable + send](
             make,
             handler,
         )
-        let run: fn(take Launch[X, S]) -> bool waits = run_unit
+        let run: fn(take Launch[X, S]) -> bool = run_unit
         let child: Result[Task[bool], (Capacity, Launch[X, S])] = match placement {
             None => task.try_spawn_unit(tasks, bytes limits.unit_bytes, take launch, run),
             Some(c) => task.try_spawn_unit_on(tasks, c, bytes limits.unit_bytes, take launch, run),

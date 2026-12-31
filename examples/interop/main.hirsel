@@ -16,7 +16,7 @@ fn page(body: Bytes, _: h2.hpack.Fields) -> Option[h2.conn.Reply] {
     Some(h2.conn.Reply(head: take head, body: clone(body)))
 }
 
-fn answer(body: Bytes, take s: h2.conn.Stream) waits {
+fn answer(body: Bytes, take s: h2.conn.Stream) {
     loop {
         match h2.conn.next(s) {
             Ok(Head(_, true)) => break,
@@ -50,7 +50,7 @@ type Announce: send {
     out: Stdout,
 }
 
-fn announce(take job: Announce) waits {
+fn announce(take job: Announce) {
     let Ok(()) = channel.receive(job.ready) else {
         return
     }
@@ -60,7 +60,7 @@ fn announce(take job: Announce) waits {
     result.unwrap(stdout.write(job.out, line))
 }
 
-fn make_server(take body: Bytes, _index: u64) -> Option[(h2.conn.Options, Bytes)] waits {
+fn make_server(take body: Bytes, _index: u64) -> Option[(h2.conn.Options, Bytes)] {
     let mut o = h2.conn.options()
     o.task_bytes = 4194304
     o.io_bytes = 262144
@@ -77,7 +77,7 @@ fn serve(
     r: Random,
     out: Stdout,
     tls: bool,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let mut identities: List[std.https.Identity] = list.new()
     if tls {
         let now = host.wall_ms(c) / 1000 * 1000
@@ -150,7 +150,7 @@ fn serve(
     }
 }
 
-fn file(d: Dir, name: String) -> Bytes waits {
+fn file(d: Dir, name: String) -> Bytes {
     let size = result.unwrap(host.stat(d, name)).size
     let mut f = result.unwrap(host.open(d, name, Read))
     let mut data: Bytes = list.with_capacity(size)
@@ -173,7 +173,7 @@ fn get(
     tls: bool,
     name: String,
     roots: String,
-) -> Result[(), h2.conn.Error] waits {
+) -> Result[(), h2.conn.Error] {
     let until = At(c, int.saturating_add(host.mono_ns(c), 10000000000u64))
     let trust: Trust = if tls {
         Roots(file(d, roots))
@@ -245,7 +245,7 @@ pub fn main(
     r: Random,
     out: Stdout,
     argv: Args,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let mode = arg(argv, 0)
     if mode == "serve" {
         return serve(n, c, tasks, reserved, err, d, r, out, arg(argv, 1) == "tls")

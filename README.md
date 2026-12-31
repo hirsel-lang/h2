@@ -40,23 +40,23 @@ hirsel add github:hirsel-lang/h2/server --allow Net,Clock,Tasks,Secret,Cores,Std
 pub fn serve_socket[S: shareable + send](tasks: Tasks, clock: Clock,
     take failures: Option[core.Client[HandlerFailure]], take socket: Socket,
     take server: Option[std.https.Server], take o: Options, take state: Arc[S],
-    handler: Handler[S], take stop: Receiver[Until]) -> Result[(), Error] waits
+    handler: Handler[S], take stop: Receiver[Until]) -> Result[(), Error]
 pub fn serve_connection[S: shareable + send](tasks: Tasks, clock: Clock,
     take failures: Option[core.Client[HandlerFailure]], take r: ReadHalf,
     take w: WriteHalf, take o: Options, take state: S,
-    handler: Handler[S]) -> Result[(), Error] waits
+    handler: Handler[S]) -> Result[(), Error]
 pub fn serve_connection_with_stop[S: shareable + send](tasks: Tasks, clock: Clock,
     take failures: Option[core.Client[HandlerFailure]], take r: ReadHalf,
     take w: WriteHalf, take o: Options, take state: S,
-    handler: Handler[S], take stop: Receiver[Until]) -> Result[(), Error] waits
+    handler: Handler[S], take stop: Receiver[Until]) -> Result[(), Error]
 ```
 
 The handler is one of two:
 
 ```
-pub fn raw[S: shareable + send](run: fn(S, take Stream) waits) -> Handler[S]
-pub fn direct[S: shareable + send](answer: fn(S, hpack.Fields) -> Option[Reply], steps: u64,
-    run: fn(S, take Stream) waits) -> Handler[S]
+pub fn raw[S: shareable + send](run: fn(S, take Stream)) -> Handler[S]
+pub fn direct[S: shareable + send](answer: fn(S, hpack.Fields) -> Option[Reply] nowait, steps: u64,
+    run: fn(S, take Stream)) -> Handler[S]
 ```
 
 `raw` runs each request in its own task, where `run` can wait, stream and send trailers.

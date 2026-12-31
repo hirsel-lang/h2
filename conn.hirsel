@@ -140,18 +140,18 @@ pub type Reply: send {
 type DirectAnswer[
     S: shareable + send,
 ]: shareable + send =
-    Return(fn(S, hpack.Fields) -> Option[Reply], u64)
-    | Into(fn(S, hpack.Fields, hpack.DateCache, mut Reply) -> bool, u64)
+    Return(fn(S, hpack.Fields) -> Option[Reply] nowait, u64)
+    | Into(fn(S, hpack.Fields, hpack.DateCache, mut Reply) -> bool nowait, u64)
 
 /// How a server answers its requests, made by raw, direct, or direct_into.
 pub opaque type Handler[S: shareable + send]: shareable + send {
-    run: fn(S, take Stream) waits,
+    run: fn(S, take Stream),
     answer: Option[DirectAnswer[S]]
 }
 
 /// Runs every request in its own task, with state and the request's stream, whose first piece
 /// is the request head. run may wait, stream both ways and send trailers.
-pub fn raw[S: shareable + send](run: fn(S, take Stream) waits) -> Handler[S] noalloc {
+pub fn raw[S: shareable + send](run: fn(S, take Stream)) -> Handler[S] noalloc {
     Handler(run, answer: None)
 }
 
@@ -178,9 +178,9 @@ pub fn raw[S: shareable + send](run: fn(S, take Stream) waits) -> Handler[S] noa
 /// answer picks its requests with None. A passed deadline and a failure send what Options says,
 /// a reset unless set, and not 503 and 500. A request with a body always goes to run.
 pub fn direct[S: shareable + send](
-    answer: fn(S, hpack.Fields) -> Option[Reply],
+    answer: fn(S, hpack.Fields) -> Option[Reply] nowait,
     steps: u64,
-    run: fn(S, take Stream) waits,
+    run: fn(S, take Stream),
 ) -> Handler[S] noalloc {
     Handler(run, answer: Some(Return(answer, steps)))
 }
@@ -190,9 +190,9 @@ pub fn direct[S: shareable + send](
 /// reply.body and returns true to send the reply, or returns false before having any effect to
 /// leave the request to run. Reusable buffers are released when the connection goes idle.
 pub fn direct_into[S: shareable + send](
-    answer: fn(S, hpack.Fields, hpack.DateCache, mut Reply) -> bool,
+    answer: fn(S, hpack.Fields, hpack.DateCache, mut Reply) -> bool nowait,
     steps: u64,
-    run: fn(S, take Stream) waits,
+    run: fn(S, take Stream),
 ) -> Handler[S] noalloc {
     Handler(run, answer: Some(Into(answer, steps)))
 }
@@ -257,14 +257,14 @@ type Inbox: send =
     | Silent
     | Closing(Until, Done)
 
-fn submit(tx: Sender[Inbox], take command: Inbox) -> Result[(), Error] waits {
+fn submit(tx: Sender[Inbox], take command: Inbox) -> Result[(), Error] {
     match channel.send(tx, take command) {
         Ok(()) => Ok(()),
         Error(_) => Error(Closed),
     }
 }
 
-fn await_reply[T: send](rx: Receiver[Result[T, Error]], until: Until) -> Result[T, Error] waits {
+fn await_reply[T: send](rx: Receiver[Result[T, Error]], until: Until) -> Result[T, Error] {
     match channel.receive_until(rx, until) {
         Ok(take result) => take result,
         Error(Empty) => Error(Timeout),
@@ -288,7 +288,7 @@ pub fn open(
     head: hpack.Fields,
     end_stream: bool,
     until: Until,
-) -> Result[Stream, Error] waits {
+) -> Result[Stream, Error] {
     let (
         take tx,
         take rx,
@@ -298,7 +298,7 @@ pub fn open(
 }
 
 /// A server's response head, or a 1xx before it.
-pub fn respond(s: Stream, head: hpack.Fields, end_stream: bool) -> Result[(), Error] waits {
+pub fn respond(s: Stream, head: hpack.Fields, end_stream: bool) -> Result[(), Error] {
     let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
     submit(s.tx, Writing(s.id, SendHead(clone(head), end_stream), take tx))?
     await_reply(rx, s.until)
@@ -309,7 +309,7 @@ pub fn respond(s: Stream, head: hpack.Fields, end_stream: bool) -> Result[(), Er
 /// for what is left of it goes out in parts, each copied after the one before has left,
 /// so body can be larger than Options.handler_bytes. NoRoom means that not even a small
 /// part fit; the parts before it may have gone out.
-pub fn write(s: Stream, body: Bytes, end_stream: bool) -> Result[(), Error] waits {
+pub fn write(s: Stream, body: Bytes, end_stream: bool) -> Result[(), Error] {
     let end = list.len(body)
     let mut most = end
     let mut at: u64 = 0
@@ -345,7 +345,7 @@ pub fn write(s: Stream, body: Bytes, end_stream: bool) -> Result[(), Error] wait
 }
 
 /// Ends the stream with trailers.
-pub fn finish(s: Stream, trailers: hpack.Fields) -> Result[(), Error] waits {
+pub fn finish(s: Stream, trailers: hpack.Fields) -> Result[(), Error] {
     let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
     submit(s.tx, Writing(s.id, SendHead(clone(trailers), true), take tx))?
     await_reply(rx, s.until)
@@ -360,7 +360,7 @@ pub fn finish_with(
     take head: Option[hpack.Fields],
     take body: Bytes,
     take trailers: hpack.Fields,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
     let tail = if hpack.count(trailers) == 0 {
         None
@@ -389,7 +389,7 @@ pub fn finish_with(
 /// that waits for the rest of something large should give up; one that waits for something new
 /// calls next again. If it still holds room and the peer falls behind once more, the stream is
 /// reset.
-pub fn next(s: Stream) -> Result[Piece, Error] waits {
+pub fn next(s: Stream) -> Result[Piece, Error] {
     loop {
         match channel.receive_until(s.rx, s.until) {
             Ok(Got(Body(take data, end))) => {
@@ -438,7 +438,7 @@ fn can_hold(n: u64) -> bool {
 }
 
 /// A copy of data in the caller's budget, widened if it has to be. data is freed.
-fn own(s: Stream, take data: Bytes) -> Option[Bytes] waits {
+fn own(s: Stream, take data: Bytes) -> Option[Bytes] {
     let n = list.len(data)
     let mut body: Bytes = list.new()
     if let Error(_) = list.try_reserve(mut body, n) {
@@ -457,7 +457,7 @@ fn own(s: Stream, take data: Bytes) -> Option[Bytes] waits {
 }
 
 /// Returns n unused bytes of the handler's budget to the connection task.
-fn hand_back(s: Stream, n: u64) waits {
+fn hand_back(s: Stream, n: u64) {
     let given = match task.give_back(bytes n) {
         Ok(()) => n,
         Error(_) => 0,
@@ -473,7 +473,7 @@ pub fn stream_deadline(s: Stream) -> Until {
 /// Tightens the stream deadline to an absolute time on the connection's monotonic clock.
 /// The earliest deadline wins. At an equal time the new response replaces the old one.
 /// A client can only choose Reset(Cancel).
-pub fn set_deadline(mut s: Stream, at_ns: u64, take expiry: Expiry) -> Result[(), Error] waits {
+pub fn set_deadline(mut s: Stream, at_ns: u64, take expiry: Expiry) -> Result[(), Error] {
     let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
     submit(s.tx, Deadline(s.id, at_ns, take expiry, take tx))?
     await_reply(rx, s.until)?
@@ -497,7 +497,7 @@ pub fn set_deadline(mut s: Stream, at_ns: u64, take expiry: Expiry) -> Result[()
 /// While others wait for the room, a stream whose peer falls 20 seconds behind reading as many
 /// bytes as the handler holds in half an hour is reset with ENHANCE_YOUR_CALM; next says what
 /// happens to one whose peer does not send.
-pub fn widen(s: Stream, n: u64) -> Result[(), Error] waits {
+pub fn widen(s: Stream, n: u64) -> Result[(), Error] {
     let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
     submit(s.tx, Widening(s.id, n, take tx))?
     await_reply(rx, s.until)
@@ -516,7 +516,7 @@ pub fn stream_priority(s: Stream) -> http_wire.priority.Priority {
 
 /// Updates the stream's RFC 9218 urgency and incremental flag for DATA scheduling. On a
 /// client stream, also emits a PRIORITY_UPDATE frame (0x10).
-pub fn set_priority(s: Stream, prio: http_wire.priority.Priority) -> Result[(), Error] waits {
+pub fn set_priority(s: Stream, prio: http_wire.priority.Priority) -> Result[(), Error] {
     let (take tx, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
     submit(s.tx, Reprioritize(s.id, prio, take tx))?
     await_reply(rx, s.until)
@@ -524,13 +524,13 @@ pub fn set_priority(s: Stream, prio: http_wire.priority.Priority) -> Result[(), 
 
 /// Resets the stream with CANCEL (RFC 9113 §8.7) and returns its unread bytes to the
 /// connection window. Late frames for it get minimal processing.
-pub fn cancel(take s: Stream) waits {
+pub fn cancel(take s: Stream) {
     let _ = channel.send(s.tx, Cancelling(s.id))
 }
 
 /// Sends GOAWAY(NO_ERROR), lets live streams finish until until, then closes the
 /// transport and returns the connection's end.
-pub fn close(take c: Connection, until: Until) -> Result[(), Error] waits {
+pub fn close(take c: Connection, until: Until) -> Result[(), Error] {
     let Connection(tx: take tx, engine: take worker) = take c
     let (take ack, take rx): (Done, Receiver[Result[(), Error]]) = channel.new(1)
     if let Ok(()) = submit(tx, Closing(until, take ack)) {
@@ -587,7 +587,7 @@ fn net_error(error: NetError) -> Error {
 
 /// Waits for the peer without a buffer and lends the connection task the half to read with,
 /// so queued input cannot exhaust any budget but the connection's.
-fn read_loop(take job: ReadJob) -> Option[ReadHalf] waits {
+fn read_loop(take job: ReadJob) -> Option[ReadHalf] {
     let ReadJob(read: take start, tx: take tx, halves: take halves) = take job
     let mut read = take start
     loop {
@@ -653,7 +653,7 @@ fn read_loop(take job: ReadJob) -> Option[ReadHalf] waits {
     }
 }
 
-fn write_all(mut w: WriteHalf, b: Bytes, until: Until) -> Result[(), NetError] waits {
+fn write_all(mut w: WriteHalf, b: Bytes, until: Until) -> Result[(), NetError] {
     let end = list.len(b)
     let empty = list.slice(b, end, end)
     let mut at: u64 = 0
@@ -682,7 +682,7 @@ fn write_all(mut w: WriteHalf, b: Bytes, until: Until) -> Result[(), NetError] w
     Ok(())
 }
 
-fn write_loop(take job: WriteJob) -> Option[WriteHalf] waits {
+fn write_loop(take job: WriteJob) -> Option[WriteHalf] {
     let WriteJob(tx: take tx, rx: take rx) = take job
     while let Ok(WritePacket(write: take w, body: take b, at, until)) = channel.receive(rx) {
         let mut half = take w
@@ -744,7 +744,7 @@ fn finish_link(
     secured: bool,
     clock: Clock,
     deadline: u64,
-) waits {
+) {
     let Link(reader: take r, writer: take w, output: take tx) = take link
     let _ = take tx
     let mut read = take held_read
@@ -1350,7 +1350,7 @@ fn settle(mut m: Machine, i: u64) -> bool {
 }
 
 /// Whether the budget holds n more, borrowing from the server what it lacks.
-fn fund(mut m: Machine, n: u64) -> bool waits {
+fn fund(mut m: Machine, n: u64) -> bool {
     if m.used + n <= m.room {
         return true
     }
@@ -1379,7 +1379,7 @@ fn fund(mut m: Machine, n: u64) -> bool waits {
 }
 
 /// Gives back what was borrowed for streams that have ended since.
-fn unfund(mut m: Machine) waits {
+fn unfund(mut m: Machine) {
     let n = std.order.min(m.borrowed, int.saturating_sub(m.room, m.used))
     if n > 0 && return_room(m, n, Window) {
         m.room -= n
@@ -1445,7 +1445,7 @@ fn unused() -> u64 {
 }
 
 /// Asks the server for n bytes more. A connection without a server has them already.
-fn borrow_room(m: Machine, n: u64, use: Use) -> Result[(), Error] waits {
+fn borrow_room(m: Machine, n: u64, use: Use) -> Result[(), Error] {
     let Some(l) = m.lender else {
         return Ok(())
     }
@@ -1453,7 +1453,7 @@ fn borrow_room(m: Machine, n: u64, use: Use) -> Result[(), Error] waits {
 }
 
 /// Gives n borrowed bytes back to the server; false while they are in use.
-fn return_room(m: Machine, n: u64, use: Use) -> bool waits {
+fn return_room(m: Machine, n: u64, use: Use) -> bool {
     if let Some(l) = m.lender {
         if let Error(_) = task.give_back(bytes n) {
             return false
@@ -1464,7 +1464,7 @@ fn return_room(m: Machine, n: u64, use: Use) -> bool waits {
 }
 
 /// Gives back what handlers that have ended were lent.
-fn give_back(mut m: Machine) waits {
+fn give_back(mut m: Machine) {
     if m.idle == 0 {
         return
     }
@@ -1486,7 +1486,7 @@ fn handler_of(m: Machine, id: u32) -> Option[u64] {
 }
 
 /// Lends n bytes to handler j.
-fn lend(mut m: Machine, j: u64, n: u64) -> Result[(), Error] waits {
+fn lend(mut m: Machine, j: u64, n: u64) -> Result[(), Error] {
     let left = m.lend_max - m.lent
     if n > left {
         return Error(NoRoom(Capacity(requested: n, available: left)))
@@ -1509,7 +1509,7 @@ fn lend(mut m: Machine, j: u64, n: u64) -> Result[(), Error] waits {
 
 /// Lends n bytes to stream id's handler, now or in its turn. Only a handler that was lent
 /// nothing waits, and only for those that were.
-fn ask(mut m: Machine, id: u32, n: u64, take done: Done) waits {
+fn ask(mut m: Machine, id: u32, n: u64, take done: Done) {
     give_back(mut m)
     let Some(j) = handler_of(m, id) else {
         reply(done, Error(Closed))
@@ -1555,7 +1555,7 @@ fn returned(mut m: Machine, id: u32, n: u64) {
 }
 
 /// Lends to the handlers that wait, in their order, as far as the room goes.
-fn serve_asks(mut m: Machine) waits {
+fn serve_asks(mut m: Machine) {
     while list.len(m.asks) > 0 {
         let Some(j) = handler_of(m, m.asks[0].id) else {
             let _ = list.remove(mut m.asks, 0)
@@ -1628,7 +1628,7 @@ fn late(mut s: Pace, room: u64) -> bool {
 }
 
 /// Ends slot i, whose peer keeps room that others want by standing still.
-fn calm(mut m: Machine, i: u64) waits {
+fn calm(mut m: Machine, i: u64) {
     let id = m.streams[i].id
     let _ = engine.reset(mut m.c, mut m.pool, id, EnhanceYourCalm, mut m.out)
     end_live(mut m, i, Stream(id, EnhanceYourCalm))
@@ -1669,7 +1669,7 @@ fn late_handler(
 /// Once a second: looks for peers that keep room others want by standing still. One that
 /// does not read its response is seen here. Whether one that sends nothing holds up its
 /// handler, or the handler is at work, only the handler can say.
-fn hurry(mut m: Machine, t: u64) waits {
+fn hurry(mut m: Machine, t: u64) {
     if m.role == Client {
         return
     }
@@ -1717,7 +1717,7 @@ fn hurry(mut m: Machine, t: u64) waits {
 }
 
 /// Stream id's handler waits in next, and did when the last second ended.
-fn waiting(mut m: Machine, id: u32) waits {
+fn waiting(mut m: Machine, id: u32) {
     let Some(i) = find(m, id) else {
         return
     }
@@ -1847,7 +1847,7 @@ fn report(mut m: Machine, reason: FailureReason, site: u64, requested: u64, avai
 }
 
 /// Cancels and joins a handler, which returns its allowance; true when it had failed.
-fn cancel_handler(mut m: Machine, take worker: Task[()]) -> bool waits {
+fn cancel_handler(mut m: Machine, take worker: Task[()]) -> bool {
     let mut handler = take worker
     task.cancel(mut handler)
     failed(mut m, task.join(take handler))
@@ -1855,7 +1855,7 @@ fn cancel_handler(mut m: Machine, take worker: Task[()]) -> bool waits {
 
 /// An early end refuses queued output, cancels and joins the server handler, and only
 /// then releases its stream credit. A client can still read queued pieces first.
-fn end_live(mut m: Machine, i: u64, error: Error) waits {
+fn end_live(mut m: Machine, i: u64, error: Error) {
     let id = m.streams[i].id
     engine.unschedule_stream(mut m.c, mut m.pool, id)
     if m.role == Server {
@@ -1880,7 +1880,7 @@ fn end_live(mut m: Machine, i: u64, error: Error) waits {
 
 /// The application dropped slot i's receiver or cancelled it. A completed server
 /// response is followed by NO_ERROR if the request side is still open (RFC 9113 §8.1).
-fn abandon(mut m: Machine, i: u64) waits {
+fn abandon(mut m: Machine, i: u64) {
     let id = m.streams[i].id
     let state = engine.state(m.c, m.pool, id)
     if state != Closed {
@@ -1955,7 +1955,7 @@ fn slim(mut m: Machine) {
     }
 }
 
-fn end_stream(mut m: Machine, id: u32, error: Error) waits {
+fn end_stream(mut m: Machine, id: u32, error: Error) {
     if let Some(i) = find_direct(m, id) {
         drop_direct(mut m, i)
     } else if let Some(i) = find(m, id) {
@@ -1968,7 +1968,7 @@ fn on_event[S: shareable + send](
     serving: Option[Serving[S]],
     ev: engine.Event,
     chunk: Bytes,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     match ev {
         Head(stream, end_stream) => {
             if let Some(i) = find(m, stream) {
@@ -2107,7 +2107,7 @@ resource type Running: send {
     let _ = channel.try_send(r.tx, HandlerDone(r.id))
 }
 
-fn run_handler[S: shareable + send](take job: HandlerJob[S]) waits {
+fn run_handler[S: shareable + send](take job: HandlerJob[S]) {
     let HandlerJob(serving: take serving, stream: take s, id, tx: take tx) = take job
     let Ok(take running) = Running(tx: take tx, id) else {
         return
@@ -2132,7 +2132,7 @@ fn accept_stream[S: shareable + send](
     serving: Serving[S],
     id: u32,
     end_stream: bool,
-) waits {
+) {
     if list.len(m.handlers) + list.len(m.direct) >= m.handler_slots {
         refuse_stream(mut m, id)
         return
@@ -2336,7 +2336,7 @@ fn refresh_date(mut m: Machine) {
 fn answer_direct_into[S: shareable + send](
     mut m: Machine,
     state: Arc[S],
-    answer: fn(S, hpack.Fields, hpack.DateCache, mut Reply) -> bool,
+    answer: fn(S, hpack.Fields, hpack.DateCache, mut Reply) -> bool nowait,
     steps: u64,
 ) -> Option[(bool, Reply)] {
     refresh_date(mut m)
@@ -2383,7 +2383,7 @@ fn feed[S: shareable + send](
     chunk: Bytes,
     mut at: u64,
     streams: u64,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     while m.fed < streams {
         match engine.receive(mut m.c, mut m.pool, chunk, mut at, mut m.scratch, mut m.out) {
             Ok(NeedMore) => {
@@ -2432,7 +2432,7 @@ fn take_chunk[S: shareable + send](
     take data: Bytes,
     from: u64,
     streams: u64,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let mut at = from
     let got = list.len(data)
     let fed = feed(mut m, serving, data, mut at, streams)
@@ -2691,7 +2691,7 @@ fn holds_reply(mut batch: Held, mut s: ServerLive) -> bool {
 /// streams that were each answered again in this round, or whose handler is still ready to
 /// run, and that have more to answer. So no reply waits for anything but its own handler's
 /// next one, nor for a handler that waits.
-fn hold_output(mut m: Machine, t: u64) -> bool waits {
+fn hold_output(mut m: Machine, t: u64) -> bool {
     let n = m.held.streams
     if writing(m) {
         return false
@@ -2753,7 +2753,7 @@ type WatchJob: send {
 
 /// A spawned task runs after every woken one that is ready, so this one stays queued while
 /// handlers go on answering.
-fn tell_silence(take job: WatchJob) waits {
+fn tell_silence(take job: WatchJob) {
     let WatchJob(armed: take armed, tx: take tx) = take job
     if let Error(Empty) = channel.try_receive(armed) {
         let _ = channel.send(tx, Silent)
@@ -2762,7 +2762,7 @@ fn tell_silence(take job: WatchJob) waits {
 
 /// Sees to it that Silent comes when the handlers have had their turn. False when no task can
 /// be started for it.
-fn watch_handlers(mut m: Machine) -> bool waits {
+fn watch_handlers(mut m: Machine) -> bool {
     if let Some(_) = m.held.armed {
         return true
     }
@@ -2780,7 +2780,7 @@ fn watch_handlers(mut m: Machine) -> bool waits {
 }
 
 /// The task may wait for room in the inbox, which only this one makes.
-fn end_watch(mut m: Machine) waits {
+fn end_watch(mut m: Machine) {
     m.held.armed = None
     if let Some(take last) = replace(mut m.held.watch, None) {
         let mut watch = take last
@@ -2827,7 +2827,7 @@ fn read_buffer(mut m: Machine) -> Bytes {
 const READ_NS: u64 = 1000000
 
 /// Reads with a lent half: what arrived, empty at the peer's end, or None when nothing had.
-fn read_lent(mut m: Machine, mut half: ReadHalf) -> Result[Option[Bytes], NetError] waits {
+fn read_lent(mut m: Machine, mut half: ReadHalf) -> Result[Option[Bytes], NetError] {
     let until = At(m.clock, int.saturating_add(now(m), READ_NS))
     let mut data = read_buffer(mut m)
     match host.recv_bounded(mut half, mut data, m.o.read_chunk, until) {
@@ -2863,7 +2863,7 @@ fn read_some[S: shareable + send](
     mut m: Machine,
     serving: Option[Serving[S]],
     take lent: ReadHalf,
-) -> Result[Step, Error] waits {
+) -> Result[Step, Error] {
     let mut half = take lent
     let got = read_lent(mut m, mut half)
     m.read = Some(take half)
@@ -2889,7 +2889,7 @@ fn on_command[S: shareable + send](
     mut m: Machine,
     serving: Option[Serving[S]],
     take command: Inbox,
-) -> Result[Step, Error] waits {
+) -> Result[Step, Error] {
     match take command {
         Readable(take lent) => {
             return read_some(mut m, serving, take lent)
@@ -3068,7 +3068,7 @@ fn client_keepalive(mut m: Machine, t: u64) -> Result[(), Error] {
 
 /// Timers: tick, the SETTINGS ACK deadline (RFC 9113 §6.5.3), keepalive, stream
 /// deadlines, and streams whose application side was dropped.
-fn on_time(mut m: Machine, t: u64) -> Result[(), Error] waits {
+fn on_time(mut m: Machine, t: u64) -> Result[(), Error] {
     if t >= m.tick_at {
         engine.tick(mut m.c)
         m.tick_at = int.saturating_add(t, TICK_NS)
@@ -3096,7 +3096,7 @@ fn on_time(mut m: Machine, t: u64) -> Result[(), Error] waits {
     Ok(())
 }
 
-fn expire_streams(mut m: Machine, t: u64) waits {
+fn expire_streams(mut m: Machine, t: u64) {
     let mut i: u64 = 0
     while i < list.len(m.direct) {
         if t >= m.direct[i].until {
@@ -3132,7 +3132,7 @@ fn expire_streams(mut m: Machine, t: u64) waits {
 /// and a failed handler: the stream's Expiry (a failed handler's is
 /// Options.on_handler_failure) goes out unless the stream is already closed, the
 /// handler is cancelled and joined, and its queued output is dropped.
-fn terminate(mut m: Machine, i: u64, handler_failed: bool) waits {
+fn terminate(mut m: Machine, i: u64, handler_failed: bool) {
     let id = m.streams[i].id
     if engine.state(m.c, m.pool, id) != Closed {
         if handler_failed {
@@ -3198,7 +3198,7 @@ fn send_expiry(
 
 /// Streams whose Stream value was dropped. A handler still registered for one is joined
 /// here: its end notice found the inbox full, or it dropped the stream and ran on.
-fn reap(mut m: Machine) waits {
+fn reap(mut m: Machine) {
     let mut i: u64 = 0
     while i < list.len(m.streams) {
         if let Error(Closed) = channel.try_receive(m.streams[i].alive) {
@@ -3262,7 +3262,7 @@ fn nothing(take _: ()) {}
 
 /// Lets every ready handler run before the output is written, so the answers to one read
 /// share a write. A woken task runs ahead of its siblings; a spawned one runs after them.
-fn give_way(mut m: Machine) waits {
+fn give_way(mut m: Machine) {
     if let Ok(take last) = task.try_spawn(m.tasks, bytes 0, (), nothing) {
         let _ = task.join(take last)
     }
@@ -3290,7 +3290,7 @@ fn keep_output(mut m: Machine, take sent: Bytes) {
 /// deadline, confirming that any buffered TLS ciphertext reached the socket before clearing
 /// out. Whatever does not leave immediately goes to the writer. On a supplied clock a past
 /// deadline sends nothing. Returns true if all of out went here, so no Written follows.
-fn flush(mut m: Machine, link: Link, t: u64, until: Until) -> Result[bool, Error] waits {
+fn flush(mut m: Machine, link: Link, t: u64, until: Until) -> Result[bool, Error] {
     let end = list.len(m.out)
     if end == 0 {
         return Ok(false)
@@ -3403,7 +3403,7 @@ fn run_machine[S: shareable + send](
     serving: Option[Serving[S]],
     link: Link,
     inbox: Receiver[Inbox],
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let mut t = now(m)
     m.now_ns = t
     loop {
@@ -3521,7 +3521,7 @@ fn refuse(take command: Inbox) {
 /// Lets the writer finish what it holds and what out holds until deadline, while draining
 /// unread peer input so a blocked peer can finish writing and read our GOAWAY before the
 /// socket closes.
-fn settle_writer(mut m: Machine, link: Link, inbox: Receiver[Inbox], deadline: u64) waits {
+fn settle_writer(mut m: Machine, link: Link, inbox: Receiver[Inbox], deadline: u64) {
     let mut drained_bytes: u64 = 0
     m.rest = None
     loop {
@@ -3595,7 +3595,7 @@ fn settle_writer(mut m: Machine, link: Link, inbox: Receiver[Inbox], deadline: u
 
 /// Ends every stream with error, writes what out holds under a grace deadline, closes the
 /// transport and ends the handlers.
-fn wind_down(mut m: Machine, take link: Link, inbox: Receiver[Inbox], error: Error) waits {
+fn wind_down(mut m: Machine, take link: Link, inbox: Receiver[Inbox], error: Error) {
     end_watch(mut m)
     while list.len(m.direct) > 0 {
         let last = list.len(m.direct) - 1
@@ -3648,7 +3648,7 @@ type StopJob: send {
     tx: Sender[Inbox]
 }
 
-fn forward_stop(take job: StopJob) waits {
+fn forward_stop(take job: StopJob) {
     let StopJob(stop: take stop, tx: take tx) = take job
     if let Ok(until) = channel.receive(stop) {
         let (take ack, _): (Done, Receiver[Result[(), Error]]) = channel.new(1)
@@ -3689,7 +3689,7 @@ fn prepare_engine(
     Ok((take c, take pool))
 }
 
-fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] waits {
+fn drive[S: shareable + send](take start: Start[S]) -> Result[(), Error] {
     let Start(
         role,
         limits,
@@ -4041,7 +4041,7 @@ fn client_on(
     take w: WriteHalf,
     take o: Options,
     until: Until,
-) -> Result[(Connection, Client), Error] waits {
+) -> Result[(Connection, Client), Error] {
     let budget = o.task_bytes
     let (take ack, take accepted): (Done, Receiver[Result[(), Error]]) = channel.new(1)
     let limits = base_limits(o)
@@ -4085,7 +4085,7 @@ pub fn connect(
     t: Target,
     take o: Options,
     until: Until,
-) -> Result[(Connection, Client), Error] waits {
+) -> Result[(Connection, Client), Error] {
     let socket = match host.connect(n, t.addr, until) {
         Ok(take s) => take s,
         Error(e) => return Error(net_error(e)),
@@ -4111,7 +4111,7 @@ pub fn connect_cleartext(
     t: Target,
     take o: Options,
     until: Until,
-) -> Result[(Connection, Client), Error] waits {
+) -> Result[(Connection, Client), Error] {
     let socket = match host.connect(n, t.addr, until) {
         Ok(take s) => take s,
         Error(e) => return Error(net_error(e)),
@@ -4138,7 +4138,7 @@ pub fn serve_connection[S: shareable + send](
     take o: Options,
     take state: S,
     handler: Handler[S],
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let limits = funded_limits(o, handler, true)
     let lend_max = beyond(o)
     let serving = Serving(state: arc.new(take state), handler)
@@ -4171,7 +4171,7 @@ pub fn serve_connection_with_stop[S: shareable + send](
     take state: S,
     handler: Handler[S],
     take stop: Receiver[Until],
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let limits = funded_limits(o, handler, true)
     let lend_max = beyond(o)
     let serving = Serving(state: arc.new(take state), handler)
@@ -4209,7 +4209,7 @@ fn serve_transport[S: shareable + send](
     take stop: Option[Receiver[Until]],
     take lender: Option[Lender],
     lend_max: u64,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let (
         take start,
         take tx,
@@ -4237,7 +4237,7 @@ fn accept_h2(
     take s: Socket,
     server: std.https.Server,
     until: Until,
-) -> Result[(ReadHalf, WriteHalf), Error] waits {
+) -> Result[(ReadHalf, WriteHalf), Error] {
     let hello = match tls.hello(take s, until) {
         Ok(take h) => take h,
         Error(e) => return Error(net_error(e)),

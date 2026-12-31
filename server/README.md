@@ -10,8 +10,8 @@ A program adds this package and [`h2`](../README.md#which-package-to-add), whose
 pub fn serve[X: cross, S: shareable + send](take listeners: List[Listener], clock: Clock,
     tasks: Tasks, err: Stderr, take identities: List[std.https.Identity], limits: ServerLimits,
     take control: Control, take seeds: List[X],
-    make: fn(take X, u64) -> Option[(h2.conn.Options, S)] waits,
-    handler: h2.conn.Handler[S]) -> Result[(), h2.conn.Error] waits
+    make: fn(take X, u64) -> Option[(h2.conn.Options, S)],
+    handler: h2.conn.Handler[S]) -> Result[(), h2.conn.Error]
 ```
 
 Give `serve` one seed per unit. The plain function `make` receives the seed and its zero-based index

@@ -10,12 +10,12 @@ type LawLink: send {
     config: std.sim.net.Config
 }
 
-fn law_clock(take initial: std.sim.world.World) waits {
+fn law_clock(take initial: std.sim.world.World) {
     let mut world = take initial
     std.sim.world.run(mut world)
 }
 
-fn law_network(take link: LawLink) waits {
+fn law_network(take link: LawLink) {
     let LawLink(port: take port, tasks, net, clock, plan: take initial, config) = take link
     let mut plan = take initial
     let mut network = std.sim.net.new(config)
@@ -101,7 +101,7 @@ type Frame {
     payload: Bytes
 }
 
-fn read_exact(mut r: ReadHalf, n: u64) -> Result[Bytes, NetError] waits {
+fn read_exact(mut r: ReadHalf, n: u64) -> Result[Bytes, NetError] {
     let mut b: Bytes = list.with_capacity(n)
     while list.len(b) < n {
         match host.recv_bounded(mut r, mut b, n - list.len(b), Never) {
@@ -113,7 +113,7 @@ fn read_exact(mut r: ReadHalf, n: u64) -> Result[Bytes, NetError] waits {
     Ok(take b)
 }
 
-fn read_frame(mut r: ReadHalf) -> Result[Frame, NetError] waits {
+fn read_frame(mut r: ReadHalf) -> Result[Frame, NetError] {
     let head = read_exact(mut r, 9)?
     let mut n: u64 = 0
     for i in 0u64 .. 3 {
@@ -129,11 +129,11 @@ fn read_frame(mut r: ReadHalf) -> Result[Frame, NetError] waits {
     ))
 }
 
-fn put(mut w: WriteHalf, b: Bytes) -> Result[(), NetError] waits {
+fn put(mut w: WriteHalf, b: Bytes) -> Result[(), NetError] {
     write_all(mut w, b, Never)
 }
 
-fn accept_one(mut l: Listener) -> Result[(ReadHalf, WriteHalf), NetError] waits {
+fn accept_one(mut l: Listener) -> Result[(ReadHalf, WriteHalf), NetError] {
     let (take socket, _) = host.accept(mut l, Never)?
     Ok(net.split(take socket))
 }
@@ -146,13 +146,13 @@ type ServeJob: send {
     handler: Handler[Clock]
 }
 
-fn serve_one(take job: ServeJob) -> Result[(), Error] waits {
+fn serve_one(take job: ServeJob) -> Result[(), Error] {
     serve_reported((take job, None))
 }
 
 fn serve_reported(
     take input: (ServeJob, Option[core.Client[HandlerFailure]]),
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let (take job, take failures) = take input
     let ServeJob(listener: take l, clock, tasks, o: take o, handler) = take job
     let mut listener = take l
@@ -163,7 +163,7 @@ fn serve_reported(
     serve_connection(tasks, clock, take failures, take r, take w, take o, clock, handler)
 }
 
-fn listen_law(n: Net) -> Result[(Listener, Addr), String] waits {
+fn listen_law(n: Net) -> Result[(Listener, Addr), String] {
     match host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 1) {
         Ok(take pair) => Ok(take pair),
         Error(_) => Error("the scripted listener could not listen"),
@@ -179,7 +179,7 @@ type SilentServer: send {
 
 /// Reads the client's preface and frames, answers with SETTINGS but never with an ACK;
 /// returns the time the GOAWAY arrived and its error code, after EOF.
-fn never_acks(take job: SilentServer) -> Result[(u64, u32), NetError] waits {
+fn never_acks(take job: SilentServer) -> Result[(u64, u32), NetError] {
     let SilentServer(listener: take l, clock) = take job
     let mut listener = take l
     let (take r, take w) = accept_one(mut listener)?
@@ -207,7 +207,7 @@ fn never_acks(take job: SilentServer) -> Result[(u64, u32), NetError] waits {
 @test
 fn a_missed_settings_ack_closes_with_settings_timeout_at_ten_seconds(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let peer = task.spawn(
@@ -273,7 +273,7 @@ fn wide_open_get() -> Bytes {
 
 /// Opens the connection as a client that never reads: windows to 2^31-1, GET / on
 /// stream 1, then, once the response is under way, 200 PINGs.
-fn deaf_client(mut w: WriteHalf, clock: Clock) waits {
+fn deaf_client(mut w: WriteHalf, clock: Clock) {
     if let Error(_) = put(mut w, wide_open_get()) {
         return
     }
@@ -290,7 +290,7 @@ fn deaf_client(mut w: WriteHalf, clock: Clock) waits {
 
 const PIECE: u64 = 65536
 
-fn eight_mebibytes(_clock: Clock, take s: Stream) waits {
+fn eight_mebibytes(_clock: Clock, take s: Stream) {
     let Ok(Head(..)) = next(s) else {
         return
     }
@@ -313,7 +313,7 @@ fn eight_mebibytes(_clock: Clock, take s: Stream) waits {
 @test
 fn a_peer_that_stops_reading_is_calmed_within_the_connection_budget(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     // The connection funds its engine, its reader and writer and the one handler, plus a
@@ -382,7 +382,7 @@ fn page_byte(i: u64) -> u8 {
     int.truncate(i * 2654435761 / 65536)
 }
 
-fn page_handler(page: Page, take s: Stream) waits {
+fn page_handler(page: Page, take s: Stream) {
     let Ok(Head(..)) = next(s) else {
         return
     }
@@ -394,7 +394,7 @@ fn page_handler(page: Page, take s: Stream) waits {
     let _ = write(s, page.body, true)
 }
 
-fn serve_page(take job: PageServer) -> Result[(), Error] waits {
+fn serve_page(take job: PageServer) -> Result[(), Error] {
     let PageServer(listener: take l, clock, tasks, o: take o, page: take page) = take job
     let mut listener = take l
     let (take r, take w) = match accept_one(mut listener) {
@@ -417,7 +417,7 @@ fn read_page(
     mut w: WriteHalf,
     size: u64,
     opened: u64,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut got: u64 = 0
     let mut window = opened
     loop {
@@ -464,7 +464,7 @@ fn read_page(
 @test
 fn a_shared_body_larger_than_the_handler_budget_arrives_whole(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     for size in [
         0u64,
         1u64,
@@ -524,7 +524,7 @@ fn a_shared_body_larger_than_the_handler_budget_arrives_whole(
 // the socket did not take. The body is one write far larger than out_max, no input arrives to
 // wake the connection between its parts, and the peer starts to read only once the socket is
 // full. The socket takes all or nothing of a small output buffer and a part of a large one.
-fn late_reader(tasks: Tasks, n: Net, clock: Clock, out_max: u64) -> Result[(), String] waits {
+fn late_reader(tasks: Tasks, n: Net, clock: Clock, out_max: u64) -> Result[(), String] {
     let size: u64 = 8 * MIB
     let (take listener, addr) = listen_law(n)?
     let mut o = options()
@@ -561,7 +561,7 @@ fn a_body_larger_than_the_socket_takes_arrives_whole_on_the_host_clock(
     tasks: Tasks,
     n: Net,
     clock: Clock,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     late_reader(tasks, n, clock, 65536)?
     late_reader(tasks, n, clock, MIB)
 }
@@ -594,7 +594,7 @@ type EchoServer: send {
     way: Way
 }
 
-fn echo_each(e: Echo, take s: Stream) waits {
+fn echo_each(e: Echo, take s: Stream) {
     let Ok(Head(..)) = next(s) else {
         return
     }
@@ -626,7 +626,7 @@ fn echo_each(e: Echo, take s: Stream) waits {
     }
 }
 
-fn serve_echo(take job: EchoServer) -> Result[(), Error] waits {
+fn serve_echo(take job: EchoServer) -> Result[(), Error] {
     let EchoServer(
         listener: take l,
         clock,
@@ -688,7 +688,7 @@ type RelayJob: send {
     server: Addr
 }
 
-fn copy_all(take halves: (ReadHalf, WriteHalf)) waits {
+fn copy_all(take halves: (ReadHalf, WriteHalf)) {
     let (take r, take w) = take halves
     let mut from = take r
     let mut to = take w
@@ -705,7 +705,7 @@ fn copy_all(take halves: (ReadHalf, WriteHalf)) waits {
 
 /// Passes one connection on to server and returns how many TLS records of type
 /// application_data (RFC 8446 §5.1) the server sent. A write of up to 16 KiB is one record.
-fn count_records(take job: RelayJob) -> u64 waits {
+fn count_records(take job: RelayJob) -> u64 {
     let RelayJob(listener: take l, net: n, tasks, server) = take job
     let mut listener = take l
     let Ok((take near, _)) = host.accept(mut listener, Never) else {
@@ -758,7 +758,7 @@ fn echo_peer(
     clock: Clock,
     way: Way,
     size: u64,
-) -> Result[EchoPeer, String] waits {
+) -> Result[EchoPeer, String] {
     let (take listener, addr) = listen_law(n)?
     let mut o = options()
     o.task_bytes = engine.reservation(h2.limits()) + 2 * o.io_bytes + 2 * o.handler_bytes + MIB
@@ -818,7 +818,7 @@ fn message(stream: u32, byte: u8) -> Bytes {
 }
 
 /// The next reply on any stream: its stream and byte. DATA must hold whole replies of one byte.
-fn next_reply(mut p: EchoPeer, size: u64) -> Result[(u32, u8), String] waits {
+fn next_reply(mut p: EchoPeer, size: u64) -> Result[(u32, u8), String] {
     loop {
         let Ok(take f) = read_frame(mut p.r) else {
             return Error("the connection ended before a reply")
@@ -843,7 +843,7 @@ fn next_reply(mut p: EchoPeer, size: u64) -> Result[(u32, u8), String] waits {
 
 /// Stream 1's handler has a second message but sleeps on it: its first reply may not wait for
 /// the second, nor for stream 3, which always has more to answer.
-fn first_reply_leaves(tasks: Tasks, n: Net, clock: Clock, way: Way) -> Result[(), String] waits {
+fn first_reply_leaves(tasks: Tasks, n: Net, clock: Clock, way: Way) -> Result[(), String] {
     let mut p = echo_peer(tasks, n, clock, way, 20)?
     let mut start = echo_start(2)
     for _ in 0u64 .. 12 {
@@ -887,7 +887,7 @@ fn a_reply_leaves_while_its_handler_waits_and_another_stream_is_busy(
     tasks: Tasks,
     n: Net,
     clock: Clock,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world_with(
         tasks,
         std.sim.net.Config(queue_bytes: 65536, fragment_bytes: 65536, latency_ns: 0),
@@ -904,7 +904,7 @@ fn replies_to_messages_already_here_share_writes(
     tasks: Tasks,
     n: Net,
     clock: Clock,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut p = echo_peer(tasks, n, clock, Relayed, 20)?
     if let Error(_) = put(mut p.w, echo_start(1)) {
         return Error("the peer could not write its request")
@@ -947,7 +947,7 @@ fn slow_echo(
     clock: Clock,
     way: Way,
     returns: bool,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let size: u64 = 1000
     let count: u64 = 16384
     let mut p = echo_peer(tasks, n, clock, way, size)?
@@ -992,7 +992,7 @@ fn small_replies_to_a_slow_or_stopped_reader_stay_bounded_and_in_order(
     tasks: Tasks,
     n: Net,
     clock: Clock,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     for returns in [true, false] {
         slow_echo(tasks, n, clock, Clear, returns)?
         slow_echo(tasks, n, clock, Secure, returns)?
@@ -1007,7 +1007,7 @@ fn small_replies_to_a_slow_or_stopped_reader_stay_bounded_and_in_order(
 // RFC 9113 §5.1, "closed": the server resets a stream with CANCEL while the client's
 // DATA and trailers for it are already on the way. They get minimal processing; the
 // connection lives and answers the next request.
-fn cancel_first(_clock: Clock, take s: Stream) waits {
+fn cancel_first(_clock: Clock, take s: Stream) {
     if stream_id(s) == 1 {
         cancel(take s)
         return
@@ -1021,7 +1021,7 @@ fn cancel_first(_clock: Clock, take s: Stream) waits {
 }
 
 /// Frames until one on stream with kind; a GOAWAY first is an error.
-fn await_frame(mut r: ReadHalf, kind: u8, stream: u32) -> Result[Frame, String] waits {
+fn await_frame(mut r: ReadHalf, kind: u8, stream: u32) -> Result[Frame, String] {
     loop {
         let Ok(take f) = read_frame(mut r) else {
             return Error("the server closed the connection")
@@ -1038,7 +1038,7 @@ fn await_frame(mut r: ReadHalf, kind: u8, stream: u32) -> Result[Frame, String] 
     }
 }
 
-fn racing_client(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
+fn racing_client(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] {
     let mut b: Bytes = client_preface()
     list.append(mut b, raw_frame(4, 0, 0, b""))
     list.append(mut b, raw_frame(4, 1, 0, b""))
@@ -1066,7 +1066,7 @@ fn racing_client(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits 
 @test
 fn a_cancel_racing_in_flight_trailers_keeps_the_connection(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let server = task.spawn(
@@ -1099,7 +1099,7 @@ fn a_cancel_racing_in_flight_trailers_keeps_the_connection(
 
 // RFC 9113 §5.1.2: streams up to the advertised limit can run at once. The
 // next stream is refused while all handler reservations remain in use.
-fn hold_handler(_clock: Clock, take s: Stream) waits {
+fn hold_handler(_clock: Clock, take s: Stream) {
     let Ok(Head(..)) = next(s) else {
         return
     }
@@ -1110,7 +1110,7 @@ fn hold_handler(_clock: Clock, take s: Stream) waits {
     }
 }
 
-fn advertised_streams(mut r: ReadHalf) -> Result[u32, String] waits {
+fn advertised_streams(mut r: ReadHalf) -> Result[u32, String] {
     let settings = await_frame(mut r, 4, 0)?
     for entry in 0u64 .. list.len(settings.payload) / 6 {
         let at = 6 * entry
@@ -1129,7 +1129,7 @@ fn burst_past_the_limit(
     mut r: ReadHalf,
     mut w: WriteHalf,
     expected: u64,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut start = client_preface()
     list.append(mut start, raw_frame(4, 0, 0, b""))
     if let Error(_) = put(mut w, start) {
@@ -1177,7 +1177,7 @@ fn burst_past_the_limit(
 @test
 fn a_burst_past_the_limit_is_refused_whatever_the_reader_budget(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let mut o = options()
@@ -1217,7 +1217,7 @@ fn a_burst_past_the_limit_is_refused_whatever_the_reader_budget(
 // order received, so every body comes back whole and in order.
 const CROWD: u64 = 9
 
-fn collect_handler(_clock: Clock, take s: Stream) waits {
+fn collect_handler(_clock: Clock, take s: Stream) {
     let Ok(Head(..)) = next(s) else {
         return
     }
@@ -1253,7 +1253,7 @@ fn crowd_piece(i: u64, late: bool) -> Bytes {
     take piece
 }
 
-fn crowd_one_read(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
+fn crowd_one_read(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] {
     let mut start = client_preface()
     list.append(mut start, raw_frame(4, 0, 0, b""))
     if let Error(_) = put(mut w, start) {
@@ -1308,7 +1308,7 @@ fn crowd_one_read(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits
 @test
 fn a_read_with_more_requests_than_one_turn_keeps_every_stream_in_order(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world_with(
         tasks,
         std.sim.net.Config(queue_bytes: 65536, fragment_bytes: 65536, latency_ns: 0),
@@ -1349,7 +1349,7 @@ const HANDLER_WAKE: u64 = 60000000000
 
 const SHORT_DEADLINE: u64 = 100000000
 
-fn blocked_handler(clock: Clock, take s: Stream) waits {
+fn blocked_handler(clock: Clock, take s: Stream) {
     let Ok(Head(..)) = next(s) else {
         return
     }
@@ -1364,7 +1364,7 @@ fn blocked_handler(clock: Clock, take s: Stream) waits {
     }
 }
 
-fn deadline_from_head(clock: Clock, take initial: Stream) waits {
+fn deadline_from_head(clock: Clock, take initial: Stream) {
     if stream_id(initial) != 1 {
         blocked_handler(clock, take initial)
         return
@@ -1403,7 +1403,7 @@ fn request_head() -> hpack.Fields {
 @test
 fn peer_cancellation_releases_the_clock_blocked_handlers_slot(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let o = single_handler_options()
@@ -1457,7 +1457,7 @@ fn peer_cancellation_releases_the_clock_blocked_handlers_slot(
 // leaves its requests alone. A fatal GOAWAY or transport loss ends the handler.
 type EarlyEnd: key = PeerGoAway | LostTransport | ConfiguredDeadline | HeaderDeadline
 
-fn start_request(mut w: WriteHalf) -> Result[(), String] waits {
+fn start_request(mut w: WriteHalf) -> Result[(), String] {
     let mut start = client_preface()
     list.append(mut start, raw_frame(4, 0, 0, b""))
     list.append(mut start, raw_frame(4, 1, 0, b""))
@@ -1468,7 +1468,7 @@ fn start_request(mut w: WriteHalf) -> Result[(), String] waits {
     Ok(())
 }
 
-fn finish_early(tasks: Tasks, cause: EarlyEnd) -> Result[(), String] waits {
+fn finish_early(tasks: Tasks, cause: EarlyEnd) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let mut o = single_handler_options()
@@ -1576,7 +1576,7 @@ fn finish_early(tasks: Tasks, cause: EarlyEnd) -> Result[(), String] waits {
 @test
 fn early_stream_ends_cancel_handlers_waiting_outside_stream_io(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     finish_early(tasks, PeerGoAway)?
     finish_early(tasks, LostTransport)?
     finish_early(tasks, ConfiguredDeadline)?
@@ -1600,7 +1600,7 @@ fn grpc_deadline() -> Expiry {
 // queued behind the window; its deadline comes from set_deadline. /in-once hands the same
 // response over in one call. Any other path waits on the clock without answering, under
 // the configured deadline.
-fn grpc_deadline_handler(clock: Clock, take initial: Stream) waits {
+fn grpc_deadline_handler(clock: Clock, take initial: Stream) {
     if stream_id(initial) != 1 {
         blocked_handler(clock, take initial)
         return
@@ -1641,7 +1641,7 @@ fn check_deadline_head(
     mut d: hpack.Decoder,
     first: bool,
     end: bool,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let f = await_frame(mut r, 1, 1)?
     let flags: u8 = if end {
         5
@@ -1686,7 +1686,7 @@ fn expect_grpc_deadline(
     started: bool,
     half_closed: bool,
     in_once: bool,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let mut o = single_handler_options()
@@ -1780,7 +1780,7 @@ fn expect_grpc_deadline(
 }
 
 @test
-fn deadline_before_head_sends_grpc_trailers_only(tasks: Tasks) -> Result[(), String] waits {
+fn deadline_before_head_sends_grpc_trailers_only(tasks: Tasks) -> Result[(), String] {
     expect_grpc_deadline(tasks, false, false, false)?
     expect_grpc_deadline(tasks, false, true, false)
 }
@@ -1788,7 +1788,7 @@ fn deadline_before_head_sends_grpc_trailers_only(tasks: Tasks) -> Result[(), Str
 @test
 fn deadline_after_data_discards_queued_writes_and_sends_grpc_trailers(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     expect_grpc_deadline(tasks, true, true, false)?
     expect_grpc_deadline(tasks, true, false, false)?
     expect_grpc_deadline(tasks, true, true, true)?
@@ -1800,7 +1800,7 @@ fn deadline_after_data_discards_queued_writes_and_sends_grpc_trailers(
 @test
 fn a_response_handed_over_at_once_resumes_after_its_window_opens(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let mut o = single_handler_options()
@@ -1889,7 +1889,7 @@ fn grpc_internal() -> Expiry {
 
 // Stream 1 fails after reading its request head: at once on /, after a response head
 // and four DATA bytes on /started. Later streams answer, to show the slot came back.
-fn failing_handler(clock: Clock, take s: Stream) waits {
+fn failing_handler(clock: Clock, take s: Stream) {
     if stream_id(s) != 1 {
         blocked_handler(clock, take s)
         return
@@ -1920,7 +1920,7 @@ fn check_internal_headers(
     mut r: ReadHalf,
     mut d: hpack.Decoder,
     after_head: bool,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let f = await_frame(mut r, 1, 1)?
     if f.flags != 5 {
         return Error("the failure response is not one HEADERS frame that ends the stream")
@@ -1962,7 +1962,7 @@ fn expect_handler_failure(
     configured: bool,
     started: bool,
     half_closed: bool,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let mut o = single_handler_options()
@@ -2055,7 +2055,7 @@ fn expect_handler_failure(
     Ok(())
 }
 
-fn exceed_budget(clock: Clock, take s: Stream) waits {
+fn exceed_budget(clock: Clock, take s: Stream) {
     let id = stream_id(s)
     if id == 9 {
         blocked_handler(clock, take s)
@@ -2074,7 +2074,7 @@ fn exceed_budget(clock: Clock, take s: Stream) waits {
 @test
 fn a_handler_over_budget_is_reported_once_and_the_connection_continues(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let (
@@ -2141,7 +2141,7 @@ fn a_handler_over_budget_is_reported_once_and_the_connection_continues(
     Ok(())
 }
 
-fn cancelled(mut r: ReadHalf, id: u32) -> Result[(), String] waits {
+fn cancelled(mut r: ReadHalf, id: u32) -> Result[(), String] {
     let reset = await_frame(mut r, 3, id)?
     if get_u32(reset.payload, 0) != 8 {
         return Error("the peer did not receive CANCEL")
@@ -2152,7 +2152,7 @@ fn cancelled(mut r: ReadHalf, id: u32) -> Result[(), String] waits {
 @test
 fn a_failed_handler_ends_its_stream_with_the_configured_response(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     expect_handler_failure(tasks, true, false, false)?
     expect_handler_failure(tasks, true, false, true)?
     expect_handler_failure(tasks, true, true, false)?
@@ -2202,7 +2202,7 @@ fn verdict(clock: Clock, head: hpack.Fields) -> Option[Reply] {
     Some(Reply(head: take fields, body: b"sentqueued output"))
 }
 
-fn left_over(_: Clock, take s: Stream) waits {
+fn left_over(_: Clock, take s: Stream) {
     while let Ok(take item) = next(s) {
         let ended = match item {
             Head(_, end) => end,
@@ -2238,7 +2238,7 @@ fn expect_status(
     stream: u32,
     status: Bytes,
     end: bool,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let f = await_frame(mut r, 1, stream)?
     let mut fields = result.unwrap(hpack.fields(256, 8))
     if let Ok(
@@ -2252,7 +2252,7 @@ fn expect_status(
     Ok(())
 }
 
-fn expect_data(mut r: ReadHalf, stream: u32, data: Bytes, end: bool) -> Result[(), String] waits {
+fn expect_data(mut r: ReadHalf, stream: u32, data: Bytes, end: bool) -> Result[(), String] {
     let f = await_frame(mut r, 0, stream)?
     if f.payload != data || (f.flags & 1 == 1) != end {
         return Error("stream \(stream) got the wrong DATA")
@@ -2263,7 +2263,7 @@ fn expect_data(mut r: ReadHalf, stream: u32, data: Bytes, end: bool) -> Result[(
 // RFC 9113 §6.9.1 and §8.1: what the window does not take waits for WINDOW_UPDATE while other
 // streams go on, the last frame of the body ends the stream, and a reset frees the stream's place.
 @test
-fn a_reply_made_without_a_task_waits_for_its_window(tasks: Tasks) -> Result[(), String] waits {
+fn a_reply_made_without_a_task_waits_for_its_window(tasks: Tasks) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let mut o = options()
@@ -2319,7 +2319,7 @@ fn a_reply_made_without_a_task_waits_for_its_window(tasks: Tasks) -> Result[(), 
     Ok(())
 }
 
-fn mixed_fallback(_: Clock, take s: Stream) waits {
+fn mixed_fallback(_: Clock, take s: Stream) {
     let Ok(Head(_, true)) = next(s) else {
         return
     }
@@ -2330,7 +2330,7 @@ fn mixed_fallback(_: Clock, take s: Stream) waits {
     let _ = finish_with(s, Some(take head), b"taskrest", take tail)
 }
 
-fn mixed_replies(tasks: Tasks, into: bool) -> Result[(), String] waits {
+fn mixed_replies(tasks: Tasks, into: bool) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let mut o = options()
@@ -2425,7 +2425,7 @@ fn mixed_replies(tasks: Tasks, into: bool) -> Result[(), String] waits {
 @test
 fn mixed_replies_recover_both_slots_across_backpressure_and_terminal_responses(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     mixed_replies(tasks, false)?
     mixed_replies(tasks, true)
 }
@@ -2436,7 +2436,7 @@ fn expect_no_reply(
     tasks: Tasks,
     path: Bytes,
     reason: Option[FailureReason],
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let (
@@ -2496,7 +2496,7 @@ fn expect_no_reply(
 @test
 fn a_reply_that_cannot_be_made_ends_its_stream_as_a_failed_handler_does(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let cases: Inline[
         (Bytes, Option[FailureReason]),
         5,
@@ -2523,7 +2523,7 @@ fn a_reply_made_after_its_deadline_is_not_sent(
     tasks: Tasks,
     n: Net,
     clock: Clock,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let endless: u64 = 1000000000000
     for (
         path,
@@ -2585,7 +2585,7 @@ fn a_reply_made_after_its_deadline_is_not_sent(
 // The peer sends the whole request (RFC 9113 §8.1: HEADERS, DATA, trailing HEADERS)
 // before the handler starts reading. With a one-piece channel the head fills it, so
 // reading the head must make room for the DATA, and reading that for the trailers.
-fn read_queued_request(clock: Clock, take s: Stream) waits {
+fn read_queued_request(clock: Clock, take s: Stream) {
     host.sleep_until(clock, SHORT_DEADLINE)
     let Ok(Head(take head, false)) = next(s) else {
         return
@@ -2621,7 +2621,7 @@ fn read_queued_request(clock: Clock, take s: Stream) waits {
 @test
 fn reading_a_queued_head_unblocks_data_and_request_trailers(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let mut o = single_handler_options()
@@ -2667,7 +2667,7 @@ fn reading_a_queued_head_unblocks_data_and_request_trailers(
 
 /// Waits for a connection control frame, skipping initial WINDOW_UPDATE and SETTINGS
 /// traffic when it is legal to receive it before the expected frame.
-fn await_control(mut r: ReadHalf, kind: u8, flags: u8) -> Result[Frame, String] waits {
+fn await_control(mut r: ReadHalf, kind: u8, flags: u8) -> Result[Frame, String] {
     loop {
         let Ok(take f) = read_frame(mut r) else {
             return Error("the peer closed before sending the control frame")
@@ -2684,7 +2684,7 @@ fn await_control(mut r: ReadHalf, kind: u8, flags: u8) -> Result[Frame, String] 
 @test
 fn peer_ping_interval_tolerates_two_strikes_then_sends_debug_goaway(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let mut o = single_handler_options()
@@ -2757,7 +2757,7 @@ const KEEPALIVE_INTERVAL: u64 = 100000000
 
 const OPEN_AT: u64 = 400000000
 
-fn expect_silence(mut r: ReadHalf, until: Until) -> Result[(), String] waits {
+fn expect_silence(mut r: ReadHalf, until: Until) -> Result[(), String] {
     let mut byte: Bytes = list.with_capacity(1)
     match host.recv_bounded(mut r, mut byte, 1, until) {
         Error(TimedOut) => Ok(()),
@@ -2780,7 +2780,7 @@ fn expect_silence(mut r: ReadHalf, until: Until) -> Result[(), String] waits {
     }
 }
 
-fn keepalive_peer(take job: SilentServer) -> Result[(), String] waits {
+fn keepalive_peer(take job: SilentServer) -> Result[(), String] {
     let SilentServer(listener: take l, clock) = take job
     let mut listener = take l
     let Ok((take r, take w)) = accept_one(mut listener) else {
@@ -2825,7 +2825,7 @@ fn keepalive_peer(take job: SilentServer) -> Result[(), String] waits {
 }
 
 @test
-fn client_keepalive_runs_only_while_a_stream_is_active(tasks: Tasks) -> Result[(), String] waits {
+fn client_keepalive_runs_only_while_a_stream_is_active(tasks: Tasks) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let peer = task.spawn(
@@ -2866,7 +2866,7 @@ fn client_keepalive_runs_only_while_a_stream_is_active(tasks: Tasks) -> Result[(
 // - RFC 9113 §6.4: RST_STREAM carries its error code; REFUSED_STREAM is 0x7.
 // - RFC 9113 §6.8: GOAWAY names the last stream the server acted on. A stream above it
 //   was not processed; a stream at or below it completes.
-fn status_peer(take job: SilentServer) -> Result[(), String] waits {
+fn status_peer(take job: SilentServer) -> Result[(), String] {
     let SilentServer(listener: take l, ..) = take job
     let mut listener = take l
     let Ok((take r, take w)) = accept_one(mut listener) else {
@@ -2910,7 +2910,7 @@ fn status_peer(take job: SilentServer) -> Result[(), String] waits {
     }
 }
 
-fn read_statuses(client: Client, clock: Clock, until: Until) -> Result[(), String] waits {
+fn read_statuses(client: Client, clock: Clock, until: Until) -> Result[(), String] {
     let head = request_head()
     let Ok(take first) = open(client, head, false, until) else {
         return Error("the client could not open the first request")
@@ -2970,7 +2970,7 @@ fn read_statuses(client: Client, clock: Clock, until: Until) -> Result[(), Strin
 
 /// Peer that sends a fatal GOAWAY(last_stream: 1, ENHANCE_YOUR_CALM) while stream 1 is
 /// still open, and holds the socket open until the client closes it.
-fn fatal_goaway_peer(take job: SilentServer) -> Result[(), String] waits {
+fn fatal_goaway_peer(take job: SilentServer) -> Result[(), String] {
     let SilentServer(listener: take l, ..) = take job
     let mut listener = take l
     let Ok((take r, take w)) = accept_one(mut listener) else {
@@ -2999,7 +2999,7 @@ fn fatal_goaway_peer(take job: SilentServer) -> Result[(), String] waits {
     }
 }
 
-fn check_client_fatal_goaway(tasks: Tasks) -> Result[(), String] waits {
+fn check_client_fatal_goaway(tasks: Tasks) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let peer = task.spawn(
@@ -3101,7 +3101,7 @@ fn check_client_fatal_goaway(tasks: Tasks) -> Result[(), String] waits {
 @test
 fn a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let peer = task.spawn(
@@ -3143,7 +3143,7 @@ fn a_client_keeps_a_complete_response_and_reads_reset_and_goaway_codes(
 //   reset last), ENHANCE_YOUR_CALM (0xb), and the debug text frame_flood.
 const RESET_FLOOD: u64 = 400
 
-fn clock_blocked(clock: Clock, take s: Stream) waits {
+fn clock_blocked(clock: Clock, take s: Stream) {
     let Ok(Head(..)) = next(s) else {
         return
     }
@@ -3164,7 +3164,7 @@ type ServeTwice: send {
 }
 
 /// Serves two connections, one after the other, from one task's budget.
-fn serve_twice(take job: ServeTwice) -> (Result[(), Error], Result[(), Error]) waits {
+fn serve_twice(take job: ServeTwice) -> (Result[(), Error], Result[(), Error]) {
     let ServeTwice(listener: take l, clock, tasks, o: take o, handler) = take job
     let mut listener = take l
     let first = match accept_one(mut listener) {
@@ -3183,7 +3183,7 @@ fn serve_twice(take job: ServeTwice) -> (Result[(), Error], Result[(), Error]) w
 }
 
 /// The next frame on stream; a GOAWAY first is an error.
-fn stream_frame(mut r: ReadHalf, stream: u32) -> Result[Frame, String] waits {
+fn stream_frame(mut r: ReadHalf, stream: u32) -> Result[Frame, String] {
     loop {
         let Ok(take f) = read_frame(mut r) else {
             return Error("the server closed the connection before the flood bound")
@@ -3198,7 +3198,7 @@ fn stream_frame(mut r: ReadHalf, stream: u32) -> Result[Frame, String] waits {
 }
 
 /// Opens a complete GET on stream and waits for its handler's response head.
-fn open_blocked(mut r: ReadHalf, mut w: WriteHalf, stream: u32) -> Result[(), String] waits {
+fn open_blocked(mut r: ReadHalf, mut w: WriteHalf, stream: u32) -> Result[(), String] {
     if let Error(_) = put(mut w, raw_frame(1, 5, stream, get_head())) {
         return Error("the client could not open a stream")
     }
@@ -3212,7 +3212,7 @@ fn open_blocked(mut r: ReadHalf, mut w: WriteHalf, stream: u32) -> Result[(), St
     Ok(())
 }
 
-fn reset_flood(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
+fn reset_flood(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] {
     let mut start = client_preface()
     list.append(mut start, raw_frame(4, 0, 0, b""))
     list.append(mut start, raw_frame(4, 1, 0, b""))
@@ -3270,7 +3270,7 @@ fn reset_flood(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
 @test
 fn a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let o = options()
@@ -3341,7 +3341,7 @@ fn a_reset_flood_refunds_every_handler_and_ends_calm_at_the_bound(
 
 // Flush race: a peer that floods 500 HEADERS+RST_STREAM frames in one write without
 // reading first must still receive the server's GOAWAY(ENHANCE_YOUR_CALM) before EOF.
-fn blocked_flood_writer(mut w: WriteHalf) waits {
+fn blocked_flood_writer(mut w: WriteHalf) {
     let mut flood = client_preface()
     list.append(mut flood, raw_frame(4, 0, 0, b""))
     list.append(mut flood, raw_frame(4, 1, 0, b""))
@@ -3356,7 +3356,7 @@ fn blocked_flood_writer(mut w: WriteHalf) waits {
 @test
 fn goaway_is_flushed_while_peer_is_blocked_writing_a_reset_flood(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let mut o = options()
@@ -3427,7 +3427,7 @@ type ServeStopJob: send {
     stop: Receiver[Until]
 }
 
-fn serve_one_with_stop(take job: ServeStopJob) -> Result[(), Error] waits {
+fn serve_one_with_stop(take job: ServeStopJob) -> Result[(), Error] {
     let ServeStopJob(listener: take l, clock, tasks, o: take o, handler, stop: take stop) = take job
     let mut listener = take l
     let (take r, take w) = match accept_one(mut listener) {
@@ -3447,7 +3447,7 @@ fn serve_one_with_stop(take job: ServeStopJob) -> Result[(), Error] waits {
     )
 }
 
-fn delayed_ok_handler(clock: Clock, take s: Stream) waits {
+fn delayed_ok_handler(clock: Clock, take s: Stream) {
     let Ok(Head(..)) = next(s) else {
         return
     }
@@ -3462,7 +3462,7 @@ fn delayed_ok_handler(clock: Clock, take s: Stream) waits {
     let _ = respond(s, head, true)
 }
 
-fn check_two_phase(tasks: Tasks, ack_ping: bool) -> Result[(), String] waits {
+fn check_two_phase(tasks: Tasks, ack_ping: bool) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let (take stop_tx, take stop_rx): (Sender[Until], Receiver[Until]) = channel.new(1)
@@ -3551,13 +3551,13 @@ fn check_two_phase(tasks: Tasks, ack_ping: bool) -> Result[(), String] waits {
 @test
 fn two_phase_goaway_completes_accepted_streams_and_caps_ping_at_one_second(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     check_two_phase(tasks, true)?
     check_two_phase(tasks, false)
 }
 
 // RFC 9218 extensible priorities order DATA frames on the wire.
-fn prio_body_handler(_clock: Clock, take s: Stream) waits {
+fn prio_body_handler(_clock: Clock, take s: Stream) {
     let Ok(Head(..)) = next(s) else {
         return
     }
@@ -3569,7 +3569,7 @@ fn prio_body_handler(_clock: Clock, take s: Stream) waits {
 }
 
 @test
-fn rfc9218_priority_orders_data_on_the_wire(tasks: Tasks) -> Result[(), String] waits {
+fn rfc9218_priority_orders_data_on_the_wire(tasks: Tasks) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let o = options()
@@ -3653,7 +3653,7 @@ fn rfc9218_priority_orders_data_on_the_wire(tasks: Tasks) -> Result[(), String] 
 // One-way TCP black hole (std.sim.net.black_hole) on a persistent multiplexed connection:
 // local writes are accepted and dropped in one direction while the reverse direction and
 // other connections remain live.
-fn bh_read_until_eof(mut r: ReadHalf) waits {
+fn bh_read_until_eof(mut r: ReadHalf) {
     loop {
         if let Error(_) = read_frame(mut r) {
             return
@@ -3661,7 +3661,7 @@ fn bh_read_until_eof(mut r: ReadHalf) waits {
     }
 }
 
-fn bh_handshake_server(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
+fn bh_handshake_server(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] {
     let Ok(take preface) = read_exact(mut r, 24) else {
         return Error("the client did not send its preface")
     }
@@ -3676,7 +3676,7 @@ fn bh_handshake_server(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] 
     Ok(())
 }
 
-fn bh_handshake_server_sync(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] waits {
+fn bh_handshake_server_sync(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] {
     let Ok(take preface) = read_exact(mut r, 24) else {
         return Error("the client did not send its preface")
     }
@@ -3693,7 +3693,7 @@ fn bh_handshake_server_sync(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), Str
     Ok(())
 }
 
-fn bh_respond_ok(mut w: WriteHalf, stream: u32, body: Bytes) -> Result[(), String] waits {
+fn bh_respond_ok(mut w: WriteHalf, stream: u32, body: Bytes) -> Result[(), String] {
     let mut frames = raw_frame(1, 4, stream, b"\x88")
     list.append(mut frames, raw_frame(0, 1, stream, body))
     if let Error(_) = put(mut w, frames) {
@@ -3713,7 +3713,7 @@ type BhPrimaryJob: send {
     check_done: Receiver[()]
 }
 
-fn bh_primary_peer(take job: BhPrimaryJob) -> Result[(), String] waits {
+fn bh_primary_peer(take job: BhPrimaryJob) -> Result[(), String] {
     let BhPrimaryJob(
         listener: take l,
         net: n,
@@ -3758,7 +3758,7 @@ type BhFollowupJob: send {
     listener_rx: Receiver[Listener]
 }
 
-fn bh_serve_one_ok(mut listener: Listener, body: Bytes) -> Result[(), String] waits {
+fn bh_serve_one_ok(mut listener: Listener, body: Bytes) -> Result[(), String] {
     let Ok((take r, take w)) = accept_one(mut listener) else {
         return Error("follow-up peer could not accept")
     }
@@ -3772,7 +3772,7 @@ fn bh_serve_one_ok(mut listener: Listener, body: Bytes) -> Result[(), String] wa
     Ok(())
 }
 
-fn bh_followup_peer(take job: BhFollowupJob) -> Result[(), String] waits {
+fn bh_followup_peer(take job: BhFollowupJob) -> Result[(), String] {
     let BhFollowupJob(listener_rx: take rx) = take job
     let Ok(take l) = channel.receive(rx) else {
         return Error("follow-up peer did not receive listener")
@@ -3784,7 +3784,7 @@ fn bh_followup_peer(take job: BhFollowupJob) -> Result[(), String] waits {
     Ok(())
 }
 
-fn bh_read_stream_body(s: Stream, expected: Bytes) -> Result[(), String] waits {
+fn bh_read_stream_body(s: Stream, expected: Bytes) -> Result[(), String] {
     let Ok(Head(take head, false)) = next(s) else {
         return Error("stream did not receive response HEADERS")
     }
@@ -3817,7 +3817,7 @@ fn bh_round_trip(
     target: Target,
     until: Until,
     expected: Bytes,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut o = options()
     o.task_bytes = 8388608
     let Ok(
@@ -3840,7 +3840,7 @@ fn bh_round_trip(
 @test
 fn one_way_black_hole_honors_deadline_keeps_reverse_and_concurrent_streams_and_recovers(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world(tasks)
     let Ok(
         (take listener, addr),
@@ -3966,7 +3966,7 @@ type BhFailFastJob: send {
     ready: Sender[()]
 }
 
-fn bh_fail_fast_peer(take job: BhFailFastJob) -> Result[(), String] waits {
+fn bh_fail_fast_peer(take job: BhFailFastJob) -> Result[(), String] {
     let BhFailFastJob(listener: take l, net: n, clock, reverse_bh, ready: take ready) = take job
     let mut listener = take l
     let Ok((take socket, from)) = host.accept(mut listener, Never) else {
@@ -4014,7 +4014,7 @@ fn bh_fail_fast_peer(take job: BhFailFastJob) -> Result[(), String] waits {
 @test
 fn one_way_black_hole_keepalive_and_abort_fail_fast_and_recover(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     // Reverse (server -> client) black hole detected by client keepalive before stream deadline.
     let world = law_world(tasks)
     let Ok(
@@ -4199,7 +4199,7 @@ const SECOND: u64 = 1000000000
 /// and answers y, or n for NoRoom; d sets a deadline a second away; w writes 128 KiB of w; s
 /// works for 20 seconds and answers s; - is only read; x fails; a dot ends the response. Trailers end it too, and the handler then goes on for three seconds and 10 ms
 /// for each stream id.
-fn room_handler(clock: Clock, take initial: Stream) waits {
+fn room_handler(clock: Clock, take initial: Stream) {
     let mut s = take initial
     let Ok(Head(..)) = next(s) else {
         return
@@ -4285,7 +4285,7 @@ type RoomPeer: send {
     write: WriteHalf
 }
 
-fn room_peer(n: Net, addr: Addr) -> Result[RoomPeer, String] waits {
+fn room_peer(n: Net, addr: Addr) -> Result[RoomPeer, String] {
     let Ok(take socket) = host.connect(n, addr, Never) else {
         return Error("a new connection was refused")
     }
@@ -4306,7 +4306,7 @@ fn give_order(
     stream: u32,
     first: bool,
     orders: Bytes,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut out: Bytes = list.new()
     if first {
         list.append(mut out, raw_frame(1, 4, stream, get_head()))
@@ -4319,7 +4319,7 @@ fn give_order(
 }
 
 /// The next answer on any stream: a DATA byte, ! for a reset, or . for the response's end.
-fn next_answer(mut p: RoomPeer) -> Result[(u32, u8), String] waits {
+fn next_answer(mut p: RoomPeer) -> Result[(u32, u8), String] {
     loop {
         let Ok(take f) = read_frame(mut p.read) else {
             return Error("the connection ended before an answer")
@@ -4342,7 +4342,7 @@ fn next_answer(mut p: RoomPeer) -> Result[(u32, u8), String] waits {
 }
 
 /// Sends orders as give_order does; returns that stream's next answer.
-fn order(mut p: RoomPeer, stream: u32, first: bool, orders: Bytes) -> Result[u8, String] waits {
+fn order(mut p: RoomPeer, stream: u32, first: bool, orders: Bytes) -> Result[u8, String] {
     give_order(mut p, stream, first, orders)?
     loop {
         let (id, answer) = next_answer(mut p)?
@@ -4359,7 +4359,7 @@ fn expect_order(
     orders: Bytes,
     want: u8,
     step: String,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let got = order(mut p, stream, first, orders)?
     if got == want {
         Ok(())
@@ -4378,7 +4378,7 @@ type Loopback {
     ticker: Task[()]
 }
 
-fn tick_loopback(take job: (ClockHand, Receiver[u64], Sender[()])) waits {
+fn tick_loopback(take job: (ClockHand, Receiver[u64], Sender[()])) {
     let (take initial, take requests, take done) = take job
     let mut hand = take initial
     let mut now = 0u64
@@ -4410,7 +4410,7 @@ fn loopback(tasks: Tasks, n: Net) -> Loopback {
     Loopback(clock, net: n, advance: take advance, done: take done, ticker: take ticker)
 }
 
-fn advance(world: Loopback, by: u64) waits {
+fn advance(world: Loopback, by: u64) {
     result.unwrap(channel.send(world.advance, host.mono_ns(world.clock) + by))
     result.unwrap(channel.receive(world.done))
 }
@@ -4420,7 +4420,7 @@ fn room_config() -> std.sim.net.Config {
 }
 
 /// A client whose handler holds 4 MiB of room.
-fn caller(world: Loopback, addr: Addr, who: String) -> Result[RoomPeer, String] waits {
+fn caller(world: Loopback, addr: Addr, who: String) -> Result[RoomPeer, String] {
     let mut peer = room_peer(world.net, addr)?
     advance(world, SECOND / 4)
     expect_order(mut peer, 1, true, b"4", b'y', who)?
@@ -4433,7 +4433,7 @@ fn caller(world: Loopback, addr: Addr, who: String) -> Result[RoomPeer, String] 
 @test
 fn a_connection_on_its_own_lends_only_what_its_caller_holds_beyond_task_bytes(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = law_world_with(tasks, room_config())
     let (take listener, addr) = listen_law(world.net)?
     let o = options()
@@ -4466,7 +4466,7 @@ fn a_connection_on_its_own_lends_only_what_its_caller_holds_beyond_task_bytes(
 }
 
 /// Steps the clock until no timer is left, or until limit steps have passed.
-fn law_clock_stops(take job: (std.sim.world.World, u64)) -> bool waits {
+fn law_clock_stops(take job: (std.sim.world.World, u64)) -> bool {
     let (take initial, limit) = take job
     let mut world = take initial
     for _ in 0u64 .. limit {
@@ -4481,7 +4481,7 @@ fn law_clock_stops(take job: (std.sim.world.World, u64)) -> bool waits {
 /// its quiet connections than on the busy one. A minute is far beyond the ten seconds of
 /// the SETTINGS timer (RFC 9113 §6.5.3), the last thing a quiet connection waits for.
 @test
-fn a_quiet_connection_leaves_no_timer_and_still_answers(tasks: Tasks) -> Result[(), String] waits {
+fn a_quiet_connection_leaves_no_timer_and_still_answers(tasks: Tasks) -> Result[(), String] {
     let (take initial, clock) = std.sim.world.new(7, 0, 0)
     let mut world = take initial
     let plan = std.sim.world.detach(mut world)
@@ -4530,7 +4530,7 @@ fn a_quiet_connection_leaves_no_timer_and_still_answers(tasks: Tasks) -> Result[
     Ok(())
 }
 
-fn trap_after_loan(take job: SocketJob[Clock]) waits {
+fn trap_after_loan(take job: SocketJob[Clock]) {
     if job.lender.index >= 3 {
         run_socket(take job)
         return
@@ -4562,7 +4562,7 @@ fn no_tls(_server: Option[std.https.Server]) -> Option[std.https.Server] {
 
 /// Two connections of 2 MiB and 8 MiB to lend fit in 16 MiB, so a loan that a trap kept would
 /// refuse the next one.
-fn trapping_unit(take job: TrapJob) -> Result[(), Error] waits {
+fn trapping_unit(take job: TrapJob) -> Result[(), Error] {
     let TrapJob(tasks, clock, events: take events, index) = take job
     run_pool(
         tasks,
@@ -4580,7 +4580,7 @@ fn trapping_unit(take job: TrapJob) -> Result[(), Error] waits {
     )
 }
 
-fn receive_large_call(_clock: Clock, take stream: Stream) waits {
+fn receive_large_call(_clock: Clock, take stream: Stream) {
     let Ok(Head(_, false)) = next(stream) else {
         return
     }
@@ -4609,7 +4609,7 @@ fn large_call(
     clock: Clock,
     take r: ReadHalf,
     take w: WriteHalf,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let until = At(clock, 5000000000)
     let (
         take owner,
@@ -4654,7 +4654,7 @@ fn large_call(
 fn trapped_connections_release_their_slots_and_loans_in_each_unit(
     tasks: Tasks,
     n: Net,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let world = loopback(tasks, n)
     let (take l, addr) = listen_law(world.net)?
     let mut listener = take l
@@ -4711,7 +4711,7 @@ fn trapped_connections_release_their_slots_and_loans_in_each_unit(
     Ok(())
 }
 
-fn read_exact_until(mut r: ReadHalf, n: u64, until: Until) -> Result[Bytes, NetError] waits {
+fn read_exact_until(mut r: ReadHalf, n: u64, until: Until) -> Result[Bytes, NetError] {
     let mut b: Bytes = list.with_capacity(n)
     while list.len(b) < n {
         match host.recv_bounded(mut r, mut b, n - list.len(b), until) {
@@ -4723,7 +4723,7 @@ fn read_exact_until(mut r: ReadHalf, n: u64, until: Until) -> Result[Bytes, NetE
     Ok(take b)
 }
 
-fn read_frame_until(mut r: ReadHalf, until: Until) -> Result[Frame, NetError] waits {
+fn read_frame_until(mut r: ReadHalf, until: Until) -> Result[Frame, NetError] {
     let head = read_exact_until(mut r, 9, until)?
     let mut n: u64 = 0
     for i in 0u64 .. 3 {
@@ -4830,7 +4830,7 @@ fn tls_flush_direct(_: (), fields: hpack.Fields) -> Option[Reply] {
     Some(Reply(head: take head, body: tls_law_fill(tag, 0, size)))
 }
 
-fn tls_flush_raw(_: (), take s: Stream) waits {
+fn tls_flush_raw(_: (), take s: Stream) {
     let Ok(Head(take fields, _)) = next(s) else {
         return
     }
@@ -4877,7 +4877,7 @@ type TlsFlushServer: send {
     via_serve_connection: bool
 }
 
-fn serve_tls_flush(take job: TlsFlushServer) -> Result[(), Error] waits {
+fn serve_tls_flush(take job: TlsFlushServer) -> Result[(), Error] {
     let TlsFlushServer(
         listener: take l,
         clock,
@@ -4953,7 +4953,7 @@ fn drain_expected(
     mut expected: List[ExpectedStream],
     total: u64,
     pause_every: u64,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut remaining = total
     let mut frames_seen: u64 = 0
     while remaining > 0 {
@@ -5048,7 +5048,7 @@ fn run_tls_flush_case(
     clock: Clock,
     via_serve_connection: bool,
     tight_buffers: bool,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut tcp = net.tcp_defaults()
     if tight_buffers {
         tcp.send_bytes = 4096
@@ -5268,7 +5268,7 @@ fn tls_inline_flush_and_writer_handoff_preserve_frames_without_stalling(
     tasks: Tasks,
     n: Net,
     clock: Clock,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     run_tls_flush_case(tasks, n, clock, false, true)?;
     run_tls_flush_case(tasks, n, clock, true, true)?;
     run_tls_flush_case(tasks, n, clock, false, false)
@@ -5354,7 +5354,7 @@ fn direct_into_answer(
     false
 }
 
-fn direct_into_fallback(_clock: Clock, take s: Stream) waits {
+fn direct_into_fallback(_clock: Clock, take s: Stream) {
     loop {
         match next(s) {
             Ok(Head(_, true)) | Ok(Body(_, true)) | Ok(Tail(_)) => break,
@@ -5372,7 +5372,7 @@ fn read_headers_decoded(
     mut d: hpack.Decoder,
     stream: u32,
     want_end: bool,
-) -> Result[hpack.Fields, String] waits {
+) -> Result[hpack.Fields, String] {
     let f = await_frame(mut r, 1, stream)?
     if (f.flags & 1 != 0) != want_end {
         return Error("unexpected END_STREAM on HEADERS")
@@ -5384,7 +5384,7 @@ fn read_headers_decoded(
     Ok(take out)
 }
 
-fn read_stream_body(mut r: ReadHalf, stream: u32) -> Result[Bytes, String] waits {
+fn read_stream_body(mut r: ReadHalf, stream: u32) -> Result[Bytes, String] {
     let mut body: Bytes = list.new()
     loop {
         let f = await_frame(mut r, 0, stream)?
@@ -5413,7 +5413,7 @@ fn expect_header_value(fields: hpack.Fields, nm: Bytes, want: Bytes) -> Result[(
 fn direct_into_reuses_buffers_falls_back_isolates_faults_and_slims_when_idle(
     tasks: Tasks,
     net_cap: Net,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     // 1735140000500 ms == Wed, 25 Dec 2024 15:20:00.500 GMT.
     let start_wall_ms: u64 = 1735140000500
     let (take initial, clock) = std.sim.world.new(11, 0, start_wall_ms)

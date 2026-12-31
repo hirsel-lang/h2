@@ -11,7 +11,7 @@ pub fn serve_socket[S: shareable + send](
     take state: Arc[S],
     handler: Handler[S],
     take stop: Receiver[Until],
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     socket_on(
         tasks,
         clock,
@@ -37,7 +37,7 @@ fn socket_on[S: shareable + send](
     handler: Handler[S],
     take stop: Receiver[Until],
     take lender: Option[Lender],
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let limits = funded_limits(o, handler, option.is_none(lender))
     let secured = option.is_some(server)
     let (take r, take w) = match take server {
@@ -107,7 +107,7 @@ pub fn pool_drain(at_ns: u64) -> PoolWork {
 /// says a socket left the queue, Released that its connection is over and its place free.
 pub type PoolEvent: cross = Online(core.Client[PoolWork]) | Dequeued | Released
 
-fn adjust(l: Lender, take change: PoolWork) -> Result[(), Error] waits {
+fn adjust(l: Lender, take change: PoolWork) -> Result[(), Error] {
     if let Error(_) = conn.send(l.tx, take change) {
         return Error(Closed)
     }
@@ -124,7 +124,7 @@ type Watch[T: cross]: send {
     notice: T,
 }
 
-fn watch_end[T: cross](take watch: Watch[T]) waits {
+fn watch_end[T: cross](take watch: Watch[T]) {
     let Watch(life: take life, events: take events, notice: take notice) = take watch
     let _ = conn.receive(life)
     let _ = conn.send(events, take notice)
@@ -143,7 +143,7 @@ type SocketJob[S: shareable + send]: send {
     life: core.Client[()],
 }
 
-fn run_socket[S: shareable + send](take job: SocketJob[S]) waits {
+fn run_socket[S: shareable + send](take job: SocketJob[S]) {
     let SocketJob(
         socket: take socket,
         server: take server,
@@ -263,7 +263,7 @@ pub fn serve_pool[N: cross, S: shareable + send](
     take events: core.Client[N],
     index: u64,
     note: fn(u64, take PoolEvent) -> N,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     run_pool(
         tasks,
         clock,
@@ -292,8 +292,8 @@ fn run_pool[N: cross, S: shareable + send](
     index: u64,
     note: fn(u64, take PoolEvent) -> N,
     share_server: fn(Option[std.https.Server]) -> Option[std.https.Server],
-    run: fn(take SocketJob[S]) waits,
-) -> Result[(), Error] waits {
+    run: fn(take SocketJob[S]),
+) -> Result[(), Error] {
     let _ = funded_limits(o, serving.handler, false)
     let budget = int.saturating_add(o.task_bytes, int.saturating_mul(4, o.io_bytes))
     if limits.connections == 0 || limits.connections >= CONNECTIONS_MAX {
