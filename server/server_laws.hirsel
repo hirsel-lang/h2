@@ -330,12 +330,7 @@ fn room_peer(n: Net, addr: Addr) -> Result[RoomPeer, String] {
 }
 
 /// Sends orders on stream, after its request head if first.
-fn give_order(
-    mut p: RoomPeer,
-    stream: u32,
-    first: bool,
-    orders: Bytes,
-) -> Result[(), String] {
+fn give_order(mut p: RoomPeer, stream: u32, first: bool, orders: Bytes) -> Result[(), String] {
     let mut out: Bytes = list.new()
     if first {
         list.append(mut out, raw_frame(1, 4, stream, get_head()))
@@ -1169,12 +1164,7 @@ fn send_some(
 
 /// Uploads count bodies of size bytes at once and checks every answer. One refused as
 /// unprocessed is sent again when another has finished. Returns how many were refused.
-fn upload_all(
-    world: Loopback,
-    mut p: RoomPeer,
-    count: u64,
-    size: u64,
-) -> Result[u64, String] {
+fn upload_all(world: Loopback, mut p: RoomPeer, count: u64, size: u64) -> Result[u64, String] {
     let mut open: List[Upload] = list.new()
     let mut window: u64 = 65535
     let mut id: u32 = 1

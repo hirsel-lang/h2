@@ -70,11 +70,7 @@ fn install_generation(to: core.Client[Material], identities: List[std.https.Iden
     true
 }
 
-fn generation(
-    events: core.Client[Notice],
-    parts: u64,
-    room: u64,
-) -> Option[std.https.Server] {
+fn generation(events: core.Client[Notice], parts: u64, room: u64) -> Option[std.https.Server] {
     let opened: Result[
         (core.Client[Material], core.Inbox[Material]),
         Capacity,

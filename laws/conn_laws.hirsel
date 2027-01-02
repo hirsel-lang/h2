@@ -412,12 +412,7 @@ fn page(size: u64) -> Page {
     Page(body: take body)
 }
 
-fn read_page(
-    mut r: ReadHalf,
-    mut w: WriteHalf,
-    size: u64,
-    opened: u64,
-) -> Result[(), String] {
+fn read_page(mut r: ReadHalf, mut w: WriteHalf, size: u64, opened: u64) -> Result[(), String] {
     let mut got: u64 = 0
     let mut window = opened
     loop {
@@ -462,9 +457,7 @@ fn read_page(
 }
 
 @test
-fn a_shared_body_larger_than_the_handler_budget_arrives_whole(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn a_shared_body_larger_than_the_handler_budget_arrives_whole(tasks: Tasks) -> Result[(), String] {
     for size in [
         0u64,
         1u64,
@@ -752,13 +745,7 @@ fn count_records(take job: RelayJob) -> u64 {
 }
 
 /// A peer of an echo server whose connection has a fixed MiB for all it queues.
-fn echo_peer(
-    tasks: Tasks,
-    n: Net,
-    clock: Clock,
-    way: Way,
-    size: u64,
-) -> Result[EchoPeer, String] {
+fn echo_peer(tasks: Tasks, n: Net, clock: Clock, way: Way, size: u64) -> Result[EchoPeer, String] {
     let (take listener, addr) = listen_law(n)?
     let mut o = options()
     o.task_bytes = engine.reservation(h2.limits()) + 2 * o.io_bytes + 2 * o.handler_bytes + MIB
@@ -941,13 +928,7 @@ fn replies_to_messages_already_here_share_writes(
 
 // 16 MB of small replies to a peer that first reads nothing, then a little at a time, then all.
 // The connection has a fixed MiB for what it queues, so output kept past out_max ends it.
-fn slow_echo(
-    tasks: Tasks,
-    n: Net,
-    clock: Clock,
-    way: Way,
-    returns: bool,
-) -> Result[(), String] {
+fn slow_echo(tasks: Tasks, n: Net, clock: Clock, way: Way, returns: bool) -> Result[(), String] {
     let size: u64 = 1000
     let count: u64 = 16384
     let mut p = echo_peer(tasks, n, clock, way, size)?
@@ -1064,9 +1045,7 @@ fn racing_client(mut r: ReadHalf, mut w: WriteHalf) -> Result[(), String] {
 }
 
 @test
-fn a_cancel_racing_in_flight_trailers_keeps_the_connection(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn a_cancel_racing_in_flight_trailers_keeps_the_connection(tasks: Tasks) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let server = task.spawn(
@@ -1125,11 +1104,7 @@ fn advertised_streams(mut r: ReadHalf) -> Result[u32, String] {
 // and each of the three is refused with REFUSED_STREAM while the handlers hold their
 // reservations. The reader's budget is below one read chunk: the connection budget funds
 // the read buffer, so chunks waiting in the inbox cannot fail the reader.
-fn burst_past_the_limit(
-    mut r: ReadHalf,
-    mut w: WriteHalf,
-    expected: u64,
-) -> Result[(), String] {
+fn burst_past_the_limit(mut r: ReadHalf, mut w: WriteHalf, expected: u64) -> Result[(), String] {
     let mut start = client_preface()
     list.append(mut start, raw_frame(4, 0, 0, b""))
     if let Error(_) = put(mut w, start) {
@@ -1401,9 +1376,7 @@ fn request_head() -> hpack.Fields {
 }
 
 @test
-fn peer_cancellation_releases_the_clock_blocked_handlers_slot(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn peer_cancellation_releases_the_clock_blocked_handlers_slot(tasks: Tasks) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let o = single_handler_options()
@@ -1574,9 +1547,7 @@ fn finish_early(tasks: Tasks, cause: EarlyEnd) -> Result[(), String] {
 }
 
 @test
-fn early_stream_ends_cancel_handlers_waiting_outside_stream_io(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn early_stream_ends_cancel_handlers_waiting_outside_stream_io(tasks: Tasks) -> Result[(), String] {
     finish_early(tasks, PeerGoAway)?
     finish_early(tasks, LostTransport)?
     finish_early(tasks, ConfiguredDeadline)?
@@ -2432,11 +2403,7 @@ fn mixed_replies_recover_both_slots_across_backpressure_and_terminal_responses(
 
 /// Stream 1 asks for path with room for one request at a time: it ends as a failed handler does,
 /// and only then does stream 3 get its answer.
-fn expect_no_reply(
-    tasks: Tasks,
-    path: Bytes,
-    reason: Option[FailureReason],
-) -> Result[(), String] {
+fn expect_no_reply(tasks: Tasks, path: Bytes, reason: Option[FailureReason]) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let (
@@ -2619,9 +2586,7 @@ fn read_queued_request(clock: Clock, take s: Stream) {
 }
 
 @test
-fn reading_a_queued_head_unblocks_data_and_request_trailers(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn reading_a_queued_head_unblocks_data_and_request_trailers(tasks: Tasks) -> Result[(), String] {
     let world = law_world(tasks)
     let (take listener, addr) = listen_law(world.net)?
     let mut o = single_handler_options()
@@ -4301,12 +4266,7 @@ fn room_peer(n: Net, addr: Addr) -> Result[RoomPeer, String] {
 }
 
 /// Sends orders on stream, after its request head if first.
-fn give_order(
-    mut p: RoomPeer,
-    stream: u32,
-    first: bool,
-    orders: Bytes,
-) -> Result[(), String] {
+fn give_order(mut p: RoomPeer, stream: u32, first: bool, orders: Bytes) -> Result[(), String] {
     let mut out: Bytes = list.new()
     if first {
         list.append(mut out, raw_frame(1, 4, stream, get_head()))
